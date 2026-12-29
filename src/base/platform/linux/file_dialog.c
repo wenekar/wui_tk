@@ -560,7 +560,17 @@ static wui_tk_status parse_response_signal(
                         char *decoded = decode_file_uri(uri);
                         if (decoded) {
                             if (count == cap) {
+                                if (cap > SIZE_MAX / 2u) {
+                                    free(decoded);
+                                    free_paths(paths, count);
+                                    return WUI_TK_ERR_OUT_OF_MEMORY;
+                                }
                                 size_t next = cap ? cap * 2u : 4u;
+                                if (next > SIZE_MAX / sizeof(*paths)) {
+                                    free(decoded);
+                                    free_paths(paths, count);
+                                    return WUI_TK_ERR_OUT_OF_MEMORY;
+                                }
                                 char **grown = realloc(paths, next * sizeof(*grown));
                                 if (!grown) {
                                     free(decoded);
@@ -831,9 +841,15 @@ wui_tk_status wui_tk_file_dialog_platform_show(const wui_tk_file_dialog_request 
     }
 
     if (strcmp(req_path, expected_path) != 0) {
-        snprintf(match_rule, sizeof(match_rule),
-                 "type='signal',sender='%s',interface='%s',member='Response',path='%s'",
-                 PORTAL_DEST, PORTAL_REQUEST_IFACE, req_path);
+        int mn = snprintf(match_rule, sizeof(match_rule),
+                          "type='signal',sender='%s',interface='%s',member='Response',path='%s'",
+                          PORTAL_DEST, PORTAL_REQUEST_IFACE, req_path);
+        if (mn < 0 || (size_t)mn >= sizeof(match_rule)) {
+            free(req_path);
+            dbus->connection_close(conn);
+            dbus->connection_unref(conn);
+            return WUI_TK_ERR_IO;
+        }
         dbus->bus_add_match(conn, match_rule, &err);
         if (dbus->error_is_set(&err)) {
             dbus->error_free(&err);

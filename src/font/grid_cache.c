@@ -36,6 +36,13 @@ void wui_tk_grid_cache_clear(wui_tk_font_system *sys) {
     }
 }
 
+static float grid_sanitize_size_px(float size_px) {
+    if (!isfinite(size_px) || !(size_px > 0.0f)) {
+        return WUI_TK_FONT_DEFAULT_SIZE_PX;
+    }
+    return size_px > 4096.0f ? 4096.0f : size_px;
+}
+
 void wui_tk_grid_cache_refresh_uvs(wui_tk_font_system *sys) {
     if (!sys) {
         return;
@@ -44,11 +51,30 @@ void wui_tk_grid_cache_refresh_uvs(wui_tk_font_system *sys) {
     if (!slots) {
         return;
     }
+    bool parallel = atomic_load_explicit(&sys->parallel_mode, memory_order_acquire);
     for (uint32_t i = 0u; i < WUI_TK_FONT_GRID_SLOTS; i++) {
         wui_tk_grid_entry *e = atomic_load_explicit(&slots[i].entry, memory_order_acquire);
-        if (e && (e->glyph.flags & WUI_TK_GLYPH_VISIBLE) != 0u) {
+        if (!e || (e->glyph.flags & WUI_TK_GLYPH_VISIBLE) == 0u) {
+            continue;
+        }
+        if (!parallel) {
             wui_tk_atlas_fill_uv(&sys->atlas, e->glyph.atlas_x, e->glyph.atlas_y,
                                  e->glyph.atlas_width, e->glyph.atlas_height, &e->glyph);
+            continue;
+        }
+        /* Publish a fresh copy and defer retirement so lock-free readers never see torn UVs. */
+        wui_tk_grid_entry *fresh = (wui_tk_grid_entry *)malloc(sizeof(*fresh));
+        if (fresh) {
+            *fresh = *e;
+            fresh->next_deferred = NULL;
+            wui_tk_atlas_fill_uv(&sys->atlas, fresh->glyph.atlas_x, fresh->glyph.atlas_y,
+                                 fresh->glyph.atlas_width, fresh->glyph.atlas_height, &fresh->glyph);
+        }
+        wui_tk_grid_entry *prev = atomic_exchange_explicit(
+            &slots[i].entry, fresh, memory_order_acq_rel);
+        if (prev) {
+            prev->next_deferred = sys->deferred_head;
+            sys->deferred_head = prev;
         }
     }
 }
@@ -89,7 +115,7 @@ wui_tk_status wui_tk_font_fetch_grid_glyph(
     }
     memset(out_glyph, 0, sizeof(*out_glyph));
 
-    float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    float eff_size = grid_sanitize_size_px(size_px);
     int32_t size_key = (int32_t)lroundf(eff_size * 16.0f);
     if (size_key < 16) {
         size_key = 16;
@@ -222,7 +248,7 @@ wui_tk_status wui_tk_font_shape_grid_run(
     if (out_count) {
         *out_count = 0u;
     }
-    if (!sys || role >= WUI_TK_FONT_ROLE_COUNT) {
+    if (!sys || role >= WUI_TK_FONT_ROLE_COUNT || (out_cap > 0u && !out_glyphs)) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     if (count == 0u) {
@@ -232,7 +258,7 @@ wui_tk_status wui_tk_font_shape_grid_run(
         return WUI_TK_ERR_INVALID_ARG;
     }
 
-    float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    float eff_size = grid_sanitize_size_px(size_px);
     uint8_t masked_phase = (uint8_t)(phase & 3u);
 
     /* Attempt single-face HarfBuzz ligature/grid shaping when >= 2 code points share one face. */
@@ -267,21 +293,28 @@ wui_tk_status wui_tk_font_shape_grid_run(
 
     if (shared_src > 0u) {
         const wui_tk_font_source *src = &sys->sources[shared_src - 1u];
+        if (count > UINT32_MAX / 2u) {
+            wui_tk_font_mutex_unlock(&sys->mutex);
+            return WUI_TK_ERR_OVERFLOW;
+        }
         if (!WUI_TK_GROW(sys->scratch_shaped, sys->scratch_shaped_cap, count * 2u)) {
             wui_tk_font_mutex_unlock(&sys->mutex);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
         uint32_t shaped_count = 0u;
-        if (sys->backend->shape_run(sys, src->be_face, cps, count, style_flags, true,
-                                    sys->scratch_shaped, sys->scratch_shaped_cap, &shaped_count)) {
-            if (shaped_count > sys->scratch_shaped_cap) {
-                if (!WUI_TK_GROW(sys->scratch_shaped, sys->scratch_shaped_cap, shaped_count)) {
-                    wui_tk_font_mutex_unlock(&sys->mutex);
-                    return WUI_TK_ERR_OUT_OF_MEMORY;
-                }
-                sys->backend->shape_run(sys, src->be_face, cps, count, style_flags, true,
-                                        sys->scratch_shaped, sys->scratch_shaped_cap, &shaped_count);
+        bool shaped_ok = sys->backend->shape_run(
+            sys, src->be_face, cps, count, style_flags, true,
+            sys->scratch_shaped, sys->scratch_shaped_cap, &shaped_count);
+        if (shaped_ok && shaped_count > sys->scratch_shaped_cap) {
+            if (!WUI_TK_GROW(sys->scratch_shaped, sys->scratch_shaped_cap, shaped_count)) {
+                wui_tk_font_mutex_unlock(&sys->mutex);
+                return WUI_TK_ERR_OUT_OF_MEMORY;
             }
+            shaped_ok = sys->backend->shape_run(
+                sys, src->be_face, cps, count, style_flags, true,
+                sys->scratch_shaped, sys->scratch_shaped_cap, &shaped_count);
+        }
+        if (shaped_ok && shaped_count <= sys->scratch_shaped_cap) {
 
             float unit_scale = wui_tk_font_unit_scale(sys, role, src, bucket->scaled_size_px);
             float layout_scale = unit_scale * (float)src->units_per_em / (float)WUI_TK_FONT_REF_SIZE_PX;

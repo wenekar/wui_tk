@@ -35,8 +35,9 @@ static wui_tk_rect2i content_rect(const wui_tk_input *in) {
 }
 
 int32_t wui_tk_input_text_inset(const wui_tk_input *in) {
-    return in ? wui_tk_widget_border_insets(&in->widget).left +
-                wui_tk_css_ctx_inset(input_scale(in), in->widget.style.padding.edges[3], 0)
+    return in ? wui_tk_sat_i32(
+                    (int64_t)wui_tk_widget_border_insets(&in->widget).left +
+                    wui_tk_css_ctx_inset(input_scale(in), in->widget.style.padding.edges[3], 0))
               : 0;
 }
 
@@ -183,10 +184,11 @@ static void sync_text_input(wui_tk_input *in, bool bump_revision) {
     int32_t text_y = wui_tk_ui_text_center_y(&font, content.y, content.height, false);
     int32_t local_x = wui_tk_sat_i32(
         (int64_t)content.x + caret_x(in, &font, in->state.select.caret) - in->state.scroll_x);
+    int64_t max_local = (int64_t)content.x + content.width;
     if (local_x < content.x) {
         local_x = content.x;
-    } else if (local_x > content.x + content.width) {
-        local_x = content.x + content.width;
+    } else if ((int64_t)local_x > max_local) {
+        local_x = wui_tk_sat_i32(max_local);
     }
     int32_t caret_w = caret_width(in);
     float scale = input_scale(in)->dpi_scale > 0.0f ? input_scale(in)->dpi_scale : 1.0f;
@@ -199,8 +201,8 @@ static void sync_text_input(wui_tk_input *in, bool bump_revision) {
         .selection_begin = lo,
         .selection_end = hi,
         .revision = in->state.ime_revision,
-        .caret_x = (float)(in->widget.bounds.x + local_x) / scale,
-        .caret_y = (float)(in->widget.bounds.y + text_y) / scale,
+        .caret_x = (float)(((double)in->widget.bounds.x + (double)local_x) / (double)scale),
+        .caret_y = (float)(((double)in->widget.bounds.y + (double)text_y) / (double)scale),
         .caret_width = (float)caret_w / scale,
         .caret_height = (float)(ch > 0 ? ch : 1) / scale,
     };
@@ -653,7 +655,15 @@ bool wui_tk_input_can_command(const wui_tk_input *in, wui_tk_edit_command comman
                wui_tk_surface_can_copy(surface);
     case WUI_TK_EDIT_PASTE: return wui_tk_surface_can_paste(surface);
     case WUI_TK_EDIT_SELECT_ALL: return in->state.len > 0u;
-    default: return true;
+    case WUI_TK_EDIT_YANK:
+    case WUI_TK_EDIT_DELETE_BACK:
+    case WUI_TK_EDIT_DELETE_FORWARD:
+    case WUI_TK_EDIT_KILL_START:
+    case WUI_TK_EDIT_KILL_END:
+    case WUI_TK_EDIT_KILL_WORD:
+    case WUI_TK_EDIT_TRANSPOSE:
+        return true;
+    default: return false;
     }
 }
 
@@ -922,6 +932,9 @@ static bool handle_pointer(
         }
         if (p->button == 2u) {
             wui_tk_widget_focus(widget);
+            if (widget->impl.destroyed) {
+                return true;
+            }
             wui_tk_action act = {0};
             act.kind = WUI_TK_ACTION_MENU;
             act.index = -1;
@@ -934,6 +947,9 @@ static bool handle_pointer(
             return false;
         }
         wui_tk_widget_focus(widget);
+        if (widget->impl.destroyed) {
+            return true;
+        }
         wui_tk_widget_capture_pointer(widget);
         in->state.edit_group = 0;
         wui_tk_text_select_click click = {
@@ -1068,13 +1084,27 @@ static bool input_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             return false;
         }
         clear_preedit(in);
-        in->state.select.anchor = (size_t)ime->begin;
-        in->state.select.caret = (size_t)ime->end;
+        wui_tk_str cur = wui_tk_str_from(wui_tk_input_text(in), in->state.len);
+        size_t begin = wui_tk_utf8_clamp_boundary(cur, (size_t)ime->begin);
+        size_t end = wui_tk_utf8_clamp_boundary(cur, (size_t)ime->end);
+        if (end < begin) {
+            end = begin;
+        }
+        in->state.select.anchor = begin;
+        in->state.select.caret = end;
         if (ime->len == 0u || !ime->data) {
-            delete_range(in, (size_t)ime->begin, (size_t)ime->end, 0u);
+            if (begin < end) {
+                delete_range(in, begin, end, 0u);
+            } else {
+                caret_moved(in);
+            }
             return true;
         }
-        return input_insert_text(in, ime->data, ime->len, 1, 0u);
+        if (!input_insert_text(in, ime->data, ime->len, 1, 0u)) {
+            caret_moved(in);
+            return false;
+        }
+        return true;
     }
     case WUI_TK_EVENT_COMPOSITION: {
         const wui_tk_ime_text_event *ime = &event->data.ime;
@@ -1171,12 +1201,14 @@ static uint64_t input_tick(wui_tk_widget *widget, uint64_t now_ms) {
         return 0u;
     }
     if (in->state.blink_at == 0u) {
-        in->state.blink_at = now_ms + WUI_TK_INPUT_BLINK_MS;
+        in->state.blink_at = now_ms > UINT64_MAX - WUI_TK_INPUT_BLINK_MS
+            ? UINT64_MAX : now_ms + WUI_TK_INPUT_BLINK_MS;
     } else if (now_ms >= in->state.blink_at) {
         in->state.blink_on = !in->state.blink_on;
-        while (now_ms >= in->state.blink_at) {
-            in->state.blink_at += WUI_TK_INPUT_BLINK_MS;
-        }
+        uint64_t cur = in->state.blink_at;
+        uint64_t steps = (now_ms - cur) / WUI_TK_INPUT_BLINK_MS + 1u;
+        in->state.blink_at = steps > (UINT64_MAX - cur) / WUI_TK_INPUT_BLINK_MS
+            ? UINT64_MAX : cur + steps * WUI_TK_INPUT_BLINK_MS;
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     return in->state.blink_at;
@@ -1190,8 +1222,8 @@ static wui_tk_vec2i input_measure(
     wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(&in->widget));
     wui_tk_ui_font font = input_font(in);
     wui_tk_vec2i size = wui_tk_vec2i_make(
-        8 * wui_tk_widget_cell_w(&in->widget) + pad.left + pad.right + border.x,
-        font.line_h + pad.top + pad.bottom + border.y);
+        wui_tk_sat_i32((int64_t)8 * wui_tk_widget_cell_w(&in->widget) + pad.left + pad.right + border.x),
+        wui_tk_sat_i32((int64_t)font.line_h + pad.top + pad.bottom + border.y));
     return wui_tk_constraints_clamp(constraints, size);
 }
 
@@ -1296,7 +1328,7 @@ static void input_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
         }
         wui_tk_paint_rect(
             paint,
-            wui_tk_rect2i_make(pre_x, text_y + ch - ul_h, pre_w, ul_h),
+            wui_tk_rect2i_make(pre_x, wui_tk_sat_i32((int64_t)text_y + ch - ul_h), pre_w, ul_h),
             fg);
     } else if (in->state.blink_on && wui_tk_widget_has_focus(widget)) {
         wui_tk_color color = part_color(widget, input_parts()->caret, true, (wui_tk_color){0});
@@ -1327,7 +1359,9 @@ static void input_destroy(wui_tk_widget *widget) {
     in->state.buf = NULL;
     in->state.placeholder = NULL;
     in->state.kill = NULL;
+    in->state.len = 0u;
     in->state.capacity = 0u;
+    wui_tk_text_select_clear(&in->state.select);
 }
 
 static const wui_tk_widget_ops INPUT_OPS = {

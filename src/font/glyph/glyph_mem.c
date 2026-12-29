@@ -7,6 +7,9 @@
 #include <string.h>
 
 bool wui_tk_glyph_reset(wui_tk_glyph *g, unsigned width, unsigned rows) {
+    if (!g) {
+        return false;
+    }
     void *r = g->raster;
     void *c = g->color;
     uint8_t **s = g->subpx;
@@ -25,7 +28,7 @@ bool wui_tk_glyph_reset(wui_tk_glyph *g, unsigned width, unsigned rows) {
 }
 
 bool wui_tk_glyph_color_plane(wui_tk_glyph *g) {
-    if (!g) {
+    if (!g || !g->width || !wui_tk_glyph_rows(g)) {
         return false;
     }
     size_t needed = (size_t)wui_tk_glyph_rows(g) * (size_t)g->width * sizeof(*g->color);
@@ -45,7 +48,7 @@ bool wui_tk_glyph_color_plane(wui_tk_glyph *g) {
 }
 
 bool wui_tk_glyph_subpx_plane(wui_tk_glyph *g) {
-    if (!g || !g->width) {
+    if (!g || !g->width || !wui_tk_glyph_rows(g)) {
         return false;
     }
     size_t rows = (size_t)wui_tk_glyph_rows(g);

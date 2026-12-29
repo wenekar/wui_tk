@@ -98,8 +98,11 @@ wui_tk_rect2i wui_tk_damage_bounds(const wui_tk_damage *damage) {
     if (!damage || damage->count <= 0) {
         return wui_tk_rect2i_make(0, 0, 0, 0);
     }
+    int32_t count = damage->count > WUI_TK_DAMAGE_MAX_RECTS
+        ? WUI_TK_DAMAGE_MAX_RECTS
+        : damage->count;
     wui_tk_rect2i u = damage->rects[0];
-    for (int32_t i = 1; i < damage->count; i++) {
+    for (int32_t i = 1; i < count; i++) {
         u = wui_tk_rect2i_union(u, damage->rects[i]);
     }
     return u;
@@ -112,7 +115,10 @@ bool wui_tk_damage_intersects(const wui_tk_damage *damage, wui_tk_rect2i rect) {
     if ((damage->flags & WUI_TK_DAMAGE_ALL) != 0u) {
         return true;
     }
-    for (int32_t i = 0; i < damage->count; i++) {
+    int32_t count = damage->count > WUI_TK_DAMAGE_MAX_RECTS
+        ? WUI_TK_DAMAGE_MAX_RECTS
+        : damage->count;
+    for (int32_t i = 0; i < count; i++) {
         if (wui_tk_rect2i_overlaps(damage->rects[i], rect)) {
             return true;
         }

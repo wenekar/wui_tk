@@ -757,6 +757,9 @@ void wui_tk_ft_fc_query_unlock(void) {
 }
 
 bool wui_tk_ft_size_face(FT_Face face, int px) {
+    if (!face) {
+        return false;
+    }
     if (FT_Set_Pixel_Sizes(face, 0u, (FT_UInt)px) == 0) {
         return true;
     }
@@ -1372,9 +1375,10 @@ static void ft_tls_slot_clear(wui_tk_ft_tls_slot *ts) {
 static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts,
                        FT_Face face, struct wui_tk_ft_font_blob *blob, const char *path,
                        int index, bool is_emoji) {
+    bool evict = ts->num_faces == WUI_TK_MAX_FACES;
     int slot = ts->num_faces;
     int px = wui_tk_ft_face_px(ts);
-    if (ts->num_faces == WUI_TK_MAX_FACES) {
+    if (evict) {
         int cfg = wui_tk_ft_configured_faces_count(ft);
         if (cfg >= WUI_TK_MAX_FACES) {
             FT_Done_Face(face);
@@ -1388,27 +1392,31 @@ static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *t
             }
         }
         px = ts->faces[slot].applied_px;
-        release_face(ts, slot);
-    } else {
-        if (!faces_ensure(ts, ts->num_faces + 1)) {
-            FT_Done_Face(face);
-            ft_blob_release(blob);
-            return -1;
-        }
-        slot = ts->num_faces++;
-    }
-
-    wui_tk_ft_face_slot probe = { .applied_px = px };
-    if (!slot_size_face(&probe, face)) {
+    } else if (!faces_ensure(ts, ts->num_faces + 1)) {
         FT_Done_Face(face);
         ft_blob_release(blob);
         return -1;
     }
 
+    wui_tk_ft_face_slot probe = { .applied_px = px };
+    char *path_copy = strdup(path);
+    if (!path_copy || !slot_size_face(&probe, face)) {
+        free(path_copy);
+        FT_Done_Face(face);
+        ft_blob_release(blob);
+        return -1;
+    }
+
+    if (evict) {
+        release_face(ts, slot);
+    } else {
+        slot = ts->num_faces++;
+    }
+
     ts->faces[slot] = (wui_tk_ft_face_slot){
         .styles = { face },
         .blobs = { blob },
-        .path = strdup(path),
+        .path = path_copy,
         .last_used = ++ts->face_stamp,
         .applied_px = px,
         .index = index,
@@ -1454,9 +1462,13 @@ static int defer_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts
     if (!faces_ensure(ts, ts->num_faces + 1)) {
         return -1;
     }
+    char *path_copy = strdup(path);
+    if (!path_copy) {
+        return -1;
+    }
     int slot = ts->num_faces++;
     ts->faces[slot] = (wui_tk_ft_face_slot){
-        .path = strdup(path),
+        .path = path_copy,
         .last_used = ++ts->face_stamp,
         .applied_px = wui_tk_ft_face_px(ts),
         .index = index,

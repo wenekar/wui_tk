@@ -91,6 +91,9 @@ static bool open_submenu(
     const wui_tk_menu_item *items = m->state.submenu
         ? m->state.submenu(m->state.submenu_userdata, it->action, &n)
         : NULL;
+    if (!m->state.open || depth < 0 || depth >= m->state.n_levels) {
+        return false;
+    }
     close_above(m, depth);
     if (!items || n <= 0) {
         return false;
@@ -156,7 +159,7 @@ static void pointer_moved(
     bool child_open = (depth + 1 < m->state.n_levels);
     if (child_open && hovered != m->levels[depth + 1].parent_item) {
         wui_tk_rect2i sub = child_rect(m, depth);
-        int32_t dx = pos.x - m->state.last_pointer.x;
+        int64_t dx = (int64_t)pos.x - m->state.last_pointer.x;
         bool toward = (sub.x > m->state.last_pointer.x && dx > 0) ||
                       (wui_tk_rect2i_end(sub).x < m->state.last_pointer.x && dx < 0);
         if (toward) {
@@ -305,9 +308,13 @@ static bool mnemonic(wui_tk_menu *m, wui_tk_menu_level *top, uint32_t ch, uint32
             if (got != want) {
                 continue;
             }
+            uint32_t flags = it->flags;
             wui_tk_list_select(&top->list, i);
             report_highlight(m);
-            if ((it->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
+            if (!m->state.open || top != top_level(m) || !wui_tk_list_item_at(&top->list, i)) {
+                return true;
+            }
+            if ((flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
                 open_submenu(m, top->depth, i, true);
             } else {
                 activate(m, top, i, modifiers);
@@ -357,11 +364,18 @@ static void menu_key(wui_tk_menu *m, const wui_tk_key_event *key) {
     case WUI_TK_UI_KEY_PAGE_UP:
     case WUI_TK_UI_KEY_PAGE_DOWN: {
         int32_t direction = key->key == WUI_TK_UI_KEY_PAGE_DOWN ? 1 : -1;
+        int32_t count = wui_tk_list_count(&top->list);
         int32_t page = top->list.widget.bounds.height;
-        int32_t row = wui_tk_list_item_rect(&top->list, selected).height;
+        int32_t row = wui_tk_list_item_rect(&top->list, selected >= 0 ? selected : 0).height;
+        if (row <= 0) {
+            row = wui_tk_list_row_height(&top->list);
+        }
         int32_t steps = row > 0 ? page / row : 1;
         if (steps < 1) {
             steps = 1;
+        }
+        if (count > 0 && steps > count) {
+            steps = count;
         }
         for (int32_t i = 0; i < steps; i++) {
             wui_tk_list_step(&top->list, direction);
@@ -412,6 +426,9 @@ static bool level_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
         menu_key(m, &event->data.key);
         return true;
     case WUI_TK_EVENT_TEXT: {
+        if (!event->data.text.data) {
+            return true;
+        }
         size_t i = 0u;
         while (m->state.open && i < event->data.text.len) {
             uint32_t cp = 0u;
@@ -621,7 +638,7 @@ wui_tk_rect2i wui_tk_menu_level_anchor(const wui_tk_menu *m, int32_t depth) {
     const wui_tk_menu_level *child = &m->levels[depth];
     wui_tk_rect2i row = wui_tk_list_item_rect(
         &m->levels[depth - 1].list, child->parent_item);
-    row.y -= child->list.state.metrics.edge_pad;
+    row.y = wui_tk_sat_i32((int64_t)row.y - child->list.state.metrics.edge_pad);
     return row;
 }
 
@@ -672,6 +689,9 @@ static void layer_prepare(wui_tk_widget *widget) {
     }
     for (wui_tk_widget *c = widget->first_child, *next = NULL; c; c = next) {
         next = c->next_sibling;
+        if (c->ops != &LEVEL_OPS) {
+            continue;
+        }
         int32_t depth = level_of(c)->depth;
         if (depth < first || depth >= count) {
             wui_tk_widget_remove_child(widget, c);

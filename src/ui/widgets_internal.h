@@ -184,6 +184,7 @@ typedef struct wui_tk_dropdown_state {
     int32_t selected;
     int32_t action_id;
     bool open;
+    bool pending_reveal;
 } wui_tk_dropdown_state;
 
 struct wui_tk_dropdown {
@@ -250,6 +251,7 @@ typedef struct wui_tk_cmd_palette_state {
     wui_tk_palette_cmd *cmds;
     int32_t n_cmds;
     int32_t max_rows;
+    uint32_t open_gen;
     bool stale;
 } wui_tk_cmd_palette_state;
 

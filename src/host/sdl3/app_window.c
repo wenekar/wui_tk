@@ -258,6 +258,9 @@ static wui_tk_status sdl3_app_present_cpu(
             return WUI_TK_ERR_IO;
         }
     }
+    if (surface->w <= 0 || surface->h <= 0 || surface->pitch < 0) {
+        return WUI_TK_ERR_IO;
+    }
     bool convert = surface->format != SDL_PIXELFORMAT_XRGB8888 ||
                    (surface->pitch % (int)sizeof(uint32_t)) != 0;
     if (convert) {
@@ -338,6 +341,10 @@ static wui_tk_grid_result sdl3_app_present_gpu(
     wui_tk_framebuffer_history *history,
     const wui_tk_grid_frame *frame,
     const wui_tk_app_geometry *geometry) {
+    if (!window || !frame || !geometry ||
+        geometry->pixels.x <= 0 || geometry->pixels.y <= 0) {
+        return (wui_tk_grid_result){0};
+    }
     sdl3_app_window *state = window->state;
     if (window->drawable.metal_layer && state->metal_observer) {
         uint32_t refresh_ns = sdl3_app_refresh_ns(state->window);

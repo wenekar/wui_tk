@@ -195,6 +195,10 @@ static id<MTLBuffer> ensure_shared_buffer(id<MTLDevice> dev, id<MTLBuffer> __str
     }
     size_t cap = *buf ? (*buf).length : 4096u;
     while (cap < bytes) {
+        if (cap > SIZE_MAX / 2u) {
+            cap = bytes;
+            break;
+        }
         cap *= 2u;
     }
     id<MTLBuffer> next = [dev newBufferWithLength:cap options:MTLResourceStorageModeShared];
@@ -435,6 +439,14 @@ static void mtl_encode_grid_draws(
 static void mtl_gpu_destroy(wui_tk_gpu_context *ctx) {
     if (ctx->submitted_serial > 0u) {
         (void)wui_tk_gpu_wait_serial(ctx, ctx->submitted_serial, UINT64_MAX);
+    }
+    /* Wait until every in-flight completion handler finishes signaling slot->ready so
+     * no handler still touches ctx, completion_mutex, or a semaphore being released. */
+    for (uint32_t i = 0u; i < WUI_TK_MTL_FRAME_SLOTS; i++) {
+        if (ctx->slots[i].ready) {
+            dispatch_semaphore_wait(ctx->slots[i].ready, DISPATCH_TIME_FOREVER);
+            dispatch_semaphore_signal(ctx->slots[i].ready);
+        }
     }
     for (uint32_t i = 0u; i < ctx->retiring_count; i++) {
         [ctx->retiring[i].texture release];
@@ -687,6 +699,55 @@ static wui_tk_image_handle alloc_mtl_image_slot(wui_tk_gpu_context *ctx) {
     return sh;
 }
 
+static bool mtl_upload_image_pixels(
+    id<MTLTexture> tex, const wui_tk_image_desc *desc, uint32_t bpp) {
+    if (bpp == 0u || (size_t)desc->width > SIZE_MAX / (size_t)bpp) {
+        return false;
+    }
+    size_t row_bytes = (size_t)desc->width * (size_t)bpp;
+    if (desc->height > 0u && row_bytes > SIZE_MAX / (size_t)desc->height) {
+        return false;
+    }
+    size_t total = row_bytes * (size_t)desc->height;
+    size_t src_stride = desc->stride_bytes >= row_bytes ? (size_t)desc->stride_bytes : row_bytes;
+    bool full_direct = desc->pixels.data != NULL && desc->pixels.len >= row_bytes &&
+                       (desc->height <= 1u ||
+                        ((size_t)(desc->height - 1u) <= (desc->pixels.len - row_bytes) / src_stride));
+    if (full_direct) {
+        [tex replaceRegion:MTLRegionMake2D(0u, 0u, desc->width, desc->height)
+               mipmapLevel:0u
+                 withBytes:desc->pixels.data
+               bytesPerRow:src_stride];
+        return true;
+    }
+    uint8_t *copy = (uint8_t *)calloc(1u, total ? total : 1u);
+    if (!copy) {
+        return false;
+    }
+    if (desc->pixels.len > 0u && desc->pixels.data != NULL) {
+        size_t max_rows = desc->pixels.len / row_bytes;
+        if (desc->stride_bytes >= row_bytes && desc->stride_bytes > 0u) {
+            max_rows = (desc->pixels.len + (src_stride - row_bytes)) / src_stride;
+        }
+        uint32_t rows = desc->height;
+        if ((size_t)rows > max_rows) {
+            rows = (uint32_t)max_rows;
+        }
+        for (uint32_t y = 0u; y < rows; y++) {
+            size_t src_off = (size_t)y * src_stride;
+            if (src_off + row_bytes <= desc->pixels.len) {
+                memcpy(copy + (size_t)y * row_bytes, desc->pixels.data + src_off, row_bytes);
+            }
+        }
+    }
+    [tex replaceRegion:MTLRegionMake2D(0u, 0u, desc->width, desc->height)
+           mipmapLevel:0u
+             withBytes:copy
+           bytesPerRow:row_bytes];
+    free(copy);
+    return true;
+}
+
 wui_tk_image_handle wui_tk_gpu_create_image(
     wui_tk_gpu_context *ctx, const wui_tk_image_desc *desc) {
     if (!ctx || !desc || desc->width == 0u || desc->height == 0u) {
@@ -707,13 +768,10 @@ wui_tk_image_handle wui_tk_gpu_create_image(
         wui_tk_slot_pool_free(&ctx->image_pool, sh);
         return wui_tk_image_handle_nil();
     }
-    if (desc->pixels.len > 0u && desc->pixels.data != NULL) {
-        size_t row_bytes = (size_t)desc->width * (size_t)bpp;
-        size_t stride = desc->stride_bytes >= row_bytes ? (size_t)desc->stride_bytes : row_bytes;
-        [tex replaceRegion:MTLRegionMake2D(0u, 0u, desc->width, desc->height)
-               mipmapLevel:0u
-                 withBytes:desc->pixels.data
-               bytesPerRow:stride];
+    if (!mtl_upload_image_pixels(tex, desc, bpp)) {
+        [tex release];
+        wui_tk_slot_pool_free(&ctx->image_pool, sh);
+        return wui_tk_image_handle_nil();
     }
 
     ctx->image_slots[sh.index] = (wui_tk_mtl_image_slot){
@@ -744,13 +802,9 @@ wui_tk_status wui_tk_gpu_update_image(
     if (!tex) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    if (desc->pixels.len > 0u && desc->pixels.data != NULL) {
-        size_t row_bytes = (size_t)desc->width * (size_t)bpp;
-        size_t stride = desc->stride_bytes >= row_bytes ? (size_t)desc->stride_bytes : row_bytes;
-        [tex replaceRegion:MTLRegionMake2D(0u, 0u, desc->width, desc->height)
-               mipmapLevel:0u
-                 withBytes:desc->pixels.data
-               bytesPerRow:stride];
+    if (!mtl_upload_image_pixels(tex, desc, bpp)) {
+        [tex release];
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     retire_mtl_objects(ctx, ctx->image_slots[idx].texture, nil);
     ctx->image_slots[idx] = (wui_tk_mtl_image_slot){
@@ -1520,7 +1574,8 @@ static wui_tk_status render_into_texture(
 
         wui_tk_xform identity_xf = wui_tk_xform_identity();
         const wui_tk_xform *src_xforms = scene->xform_count > 0u ? scene->xforms : &identity_xf;
-        size_t tf_bytes = (size_t)xform_count * sizeof(wui_tk_mtl_transform_gpu);
+        uint32_t tf_slots = xform_count > 256u ? xform_count : 256u;
+        size_t tf_bytes = (size_t)tf_slots * sizeof(wui_tk_mtl_transform_gpu);
         tf_buf = ensure_shared_buffer(ctx->device, &slot->transforms, tf_bytes);
         if (!tf_buf) {
             dispatch_semaphore_signal(slot->ready);
@@ -1547,22 +1602,35 @@ static wui_tk_status render_into_texture(
                 .extra = { xf.dx, xf.dy, wui_tk_xform_opacity(xf), min_scale },
             };
         }
+        const wui_tk_mtl_transform_gpu id_gpu = {
+            .mat = { 0.0f, 0.0f, 0.0f, 0.0f },
+            .extra = { 0.0f, 0.0f, 1.0f, 1.0f },
+        };
+        for (uint32_t i = xform_count; i < tf_slots; i++) {
+            dst_tf[i] = id_gpu;
+        }
 
         uint32_t clip_count = scene->clip_count > 0u ? scene->clip_count : 1u;
-        size_t clip_bytes = (size_t)clip_count * sizeof(wui_tk_clip_rect);
+        uint32_t clip_slots = clip_count > 256u ? clip_count : 256u;
+        size_t clip_bytes = (size_t)clip_slots * sizeof(wui_tk_clip_rect);
         clip_buf = ensure_shared_buffer(ctx->device, &slot->clips, clip_bytes);
         if (!clip_buf) {
             dispatch_semaphore_signal(slot->ready);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
+        wui_tk_clip_rect *dst_clips = (wui_tk_clip_rect *)clip_buf.contents;
+        const wui_tk_clip_rect full = { 0.0f, 0.0f, 32768.0f, 32768.0f };
         if (scene->clip_count > 0u) {
-            memcpy(clip_buf.contents, scene->clips, clip_bytes);
+            memcpy(dst_clips, scene->clips, (size_t)clip_count * sizeof(wui_tk_clip_rect));
         } else {
-            wui_tk_clip_rect full = { 0.0f, 0.0f, 32768.0f, 32768.0f };
-            memcpy(clip_buf.contents, &full, sizeof(full));
+            dst_clips[0] = full;
+        }
+        for (uint32_t i = clip_count; i < clip_slots; i++) {
+            dst_clips[i] = full;
         }
     }
 
+    float safe_dpr = (isfinite(dpr) && dpr > 0.0f) ? dpr : 1.0f;
     float clear_cc[4] = {
         (float)clear.r / 255.0f, (float)clear.g / 255.0f,
         (float)clear.b / 255.0f, (float)clear.a / 255.0f
@@ -1571,13 +1639,21 @@ static wui_tk_status render_into_texture(
     size_t px_offsets[WUI_TK_GPU_ST_COUNT];
     size_t px_up_bytes = 0u;
     if (has_px) {
+        if (width > (uint32_t)INT32_MAX || height > (uint32_t)INT32_MAX) {
+            dispatch_semaphore_signal(slot->ready);
+            return WUI_TK_ERR_OVERFLOW;
+        }
         g = mtl_grid_ensure(ctx);
         if (!g) {
             dispatch_semaphore_signal(slot->ready);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
-        long scaled = lroundf((dpr > 0.0f ? dpr : 1.0f) * 120.0f);
-        wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
+        double clamped_dpr = safe_dpr > 1024.0f ? 1024.0 : (double)safe_dpr;
+        uint32_t scale_120 = (uint32_t)floor(clamped_dpr * 120.0 + 0.5);
+        if (scale_120 == 0u) {
+            scale_120 = 120u;
+        }
+        wui_tk_grid_font ui_font = { .scale_120 = scale_120 };
         wui_tk_vec2i canvas_px = wui_tk_vec2i_make((int32_t)width, (int32_t)height);
         if (!wui_tk_gpu_build_scene(
                 &g->build, scene, ctx->fonts, &ui_font, canvas_px)) {
@@ -1625,7 +1701,6 @@ static wui_tk_status render_into_texture(
     }
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (inst_count > 0u) {
-        float safe_dpr = dpr > 0.0f ? dpr : 1.0f;
         float logical_w = (float)width / safe_dpr;
         float logical_h = (float)height / safe_dpr;
         wui_tk_push_constants push = {
@@ -1664,10 +1739,11 @@ static wui_tk_status render_into_texture(
     }
     [enc endEncoding];
 
+    dispatch_semaphore_t ready_sem = slot->ready;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         mtl_record_gpu_duration(ctx, done);
         mtl_publish_completed(ctx, serial);
-        dispatch_semaphore_signal(slot->ready);
+        dispatch_semaphore_signal(ready_sem);
     }];
 
     if (trace) {
@@ -1680,6 +1756,7 @@ static wui_tk_status render_into_texture(
         trace->timing->commit_ns = wui_tk_time_now_ns();
     }
     [cb commit];
+    slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     for (uint32_t w = 0u; w < wait_count; w++) {
         ctx->image_slots[ctx->scratch_waits[w]].wait_pending = false;
@@ -1819,6 +1896,9 @@ static wui_tk_status mtl_render_offscreen_at(
     if (!ctx || !scene || width == 0u || height == 0u || !out_rgba8) {
         return WUI_TK_ERR_INVALID_ARG;
     }
+    if ((uint64_t)width * (uint64_t)height > (uint64_t)(SIZE_MAX / 4u)) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
     size_t required = (size_t)width * (size_t)height * 4u;
     if (out_bytes < required || !wui_tk_scene_is_valid(scene)) {
         return WUI_TK_ERR_INVALID_ARG;
@@ -1904,6 +1984,7 @@ struct wui_tk_mtl_grid_surface {
     id<MTLTexture> pixels;
     wui_tk_vec2i pixels_size;
     id<MTLTexture> retained;
+    const wui_tk_font_session *retained_fonts;
     uint64_t retained_font_epoch;
     wui_tk_grid_font retained_font;
     uint32_t retained_base;
@@ -1950,6 +2031,13 @@ static id<MTLRenderPipelineState> mtl_make_grid_pipeline(
         color.sourceAlphaBlendFactor = MTLBlendFactorOne;
         color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
         color.alphaBlendOperation = MTLBlendOperationAdd;
+    } else if (blend == -2) {
+        /* Rounded-clip BLEND_NONE blends src.rgb over dst using rclip_cov in alpha. */
+        color.blendingEnabled = YES;
+        color.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     } else {
         color.blendingEnabled = (blend >= 0 && blend != WUI_TK_GPU_BLEND_NONE);
         color.sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -1993,7 +2081,8 @@ static bool mtl_init_grid_pipelines(
         out->glyph_pipeline[i] = mtl_make_grid_pipeline(
             device, lib, fmt, @"grid_glyph_vertex", @"grid_glyph_fragment", i, false);
         out->glyph_rclip_pipeline[i] = mtl_make_grid_pipeline(
-            device, lib, fmt, @"grid_glyph_vertex", @"grid_glyph_rclip_fragment", i, false);
+            device, lib, fmt, @"grid_glyph_vertex", @"grid_glyph_rclip_fragment",
+            (i == WUI_TK_GPU_BLEND_NONE) ? -2 : i, false);
         ok = ok && out->solid_pipeline[i] && out->fast_glyph_pipeline[i] &&
              out->glyph_pipeline[i] && out->glyph_rclip_pipeline[i];
     }
@@ -3285,6 +3374,20 @@ static uint32_t mtl_wait_oldest_slot(wui_tk_gpu_context *ctx) {
     return oldest;
 }
 
+static bool mtl_scene_has_gpu_images(const wui_tk_scene *scene) {
+    if (!scene) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < scene->op_count; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind == WUI_TK_OP_IMAGE &&
+            !(op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
     struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame) {
@@ -3314,6 +3417,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
         slot_idx = mtl_wait_oldest_slot(ctx);
     }
     wui_tk_mtl_frame_slot *slot = &ctx->slots[slot_idx];
+    wui_tk_gpu_collect_retirements(ctx);
 
     if (!wui_tk_gpu_build_frame(&g->build, frame, fb->size)) {
         dispatch_semaphore_signal(slot->ready);
@@ -3323,8 +3427,10 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     float cc[4];
     wui_tk_gpu_color(frame->base, 1.0f, cc);
     bool has_any_grid = frame->grid || frame->grid_slot_count > 0u;
+    bool has_gpu_images = mtl_scene_has_gpu_images(frame->ui);
     bool may_partial = cache_valid && fb->history && surface && !fb->transaction &&
-        frame->ui && !has_any_grid && !frame->graphics && !frame->behind_cells && !frame->behind_text &&
+        frame->ui && !has_any_grid && !has_gpu_images &&
+        !frame->graphics && !frame->behind_cells && !frame->behind_text &&
         frame->ui_damage && !wui_tk_damage_is_all(frame->ui_damage) && !frame->repaint && !fb->fresh;
     if (frame->ui && !has_any_grid) {
         mtl_grid_optimize_and_cull(&g->build, fb->size, !may_partial, cc);
@@ -3376,7 +3482,8 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
     /* Only pure UI frames have a damage contract for the entire frame. For
      * large changes a direct render wins over reading back the cached color. */
     if (fb->history && surface && !drawable.texture.framebufferOnly && !fb->transaction &&
-        frame->ui && !has_any_grid && !frame->graphics && !frame->behind_cells && !frame->behind_text &&
+        frame->ui && !has_any_grid && !has_gpu_images &&
+        !frame->graphics && !frame->behind_cells && !frame->behind_text &&
         frame->ui_damage && !wui_tk_damage_is_all(frame->ui_damage) && !frame->repaint && !fb->fresh) {
         wui_tk_rect2i dirty = wui_tk_rect2i_intersect(wui_tk_damage_bounds(frame->ui_damage), canvas);
         if ((int64_t)dirty.width * dirty.height <= (int64_t)canvas.width * canvas.height / 3) {
@@ -3386,7 +3493,8 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
             }
             partial = cache_valid && gs->retained.width == (NSUInteger)fb->size.x &&
                 gs->retained.height == (NSUInteger)fb->size.y && gs->retained_base == frame->base &&
-                gs->retained_font_epoch == font_epoch && gs->retained_font.size_pt == frame->ui_font.size_pt &&
+                gs->retained_fonts == frame->fonts && gs->retained_font_epoch == font_epoch &&
+                gs->retained_font.size_pt == frame->ui_font.size_pt &&
                 gs->retained_font.scale_120 == frame->ui_font.scale_120;
             retain = gs && mtl_grid_retain_color(ctx->device, gs, fb->size);
             if (retain && partial) {
@@ -3437,6 +3545,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
                      toTexture:drawable.texture destinationSlice:0u destinationLevel:0u
              destinationOrigin:origin];
         [copy endEncoding];
+        gs->retained_fonts = frame->fonts;
         gs->retained_font_epoch = font_epoch;
         gs->retained_font = frame->ui_font;
         gs->retained_base = frame->base;
@@ -3498,6 +3607,7 @@ static wui_tk_gpu_grid_status mtl_present_pixels(
     uint32_t slot_idx = (uint32_t)(serial % WUI_TK_MTL_FRAME_SLOTS);
     wui_tk_mtl_frame_slot *slot = &ctx->slots[slot_idx];
     dispatch_semaphore_wait(slot->ready, DISPATCH_TIME_FOREVER);
+    wui_tk_gpu_collect_retirements(ctx);
 
     wui_tk_rect2i rects[WUI_TK_DAMAGE_MAX_RECTS];
     size_t bytes = 0u;

@@ -7,6 +7,9 @@
 #  ifndef _DEFAULT_SOURCE
 #    define _DEFAULT_SOURCE
 #  endif
+#  if defined(__linux__) && !defined(_GNU_SOURCE)
+#    define _GNU_SOURCE
+#  endif
 #endif
 
 #include "wui_tk/platform.h"
@@ -14,10 +17,12 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifndef _WIN32
+#  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #endif
@@ -81,10 +86,17 @@ static FILE *temp_open(const char *path, char *temp, size_t size) {
         errno = ENAMETOOLONG;
         return NULL;
     }
+#ifdef __linux__
+    int fd = mkostemp(temp, O_CLOEXEC);
+#else
     int fd = mkstemp(temp);
+#endif
     if (fd < 0) {
         return NULL;
     }
+#ifndef __linux__
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     FILE *f = fdopen(fd, "w");
     if (!f) {
         int err = errno;
@@ -417,13 +429,22 @@ static void load_file(const wui_tk_opts_spec *spec, void *base, const char *path
 }
 
 static void load_env(const wui_tk_opts_spec *spec, void *base) {
+    const char *prefix = spec->env_prefix ? spec->env_prefix : "";
     for (size_t i = 0; i < spec->count; i++) {
         char name[64];
-        int w = snprintf(name, sizeof(name), "%s", spec->env_prefix);
-        for (const char *k = spec->table[i].key; *k && (size_t)w + 1u < sizeof(name); k++) {
-            name[w++] = *k == '-' ? '_' : (char)toupper((unsigned char)*k);
+        int w = snprintf(name, sizeof(name), "%s", prefix);
+        if (w < 0 || (size_t)w >= sizeof(name)) {
+            continue;
         }
-        name[w] = '\0';
+        size_t pos = (size_t)w;
+        const char *k = spec->table[i].key;
+        for (; *k && pos + 1u < sizeof(name); k++) {
+            name[pos++] = *k == '-' ? '_' : (char)toupper((unsigned char)*k);
+        }
+        if (*k) {
+            continue;
+        }
+        name[pos] = '\0';
         const char *val = getenv(name);
         if (val && val[0]) {
             char origin[80];
@@ -646,18 +667,23 @@ bool wui_tk_options_format(
     const char *key,
     char *out,
     size_t size) {
+    if (!spec || !base || !key || !out || !size) {
+        return false;
+    }
     const wui_tk_opt *o = opt_find(spec, key, strlen(key));
-    if (!o || !size) {
+    if (!o) {
         return false;
     }
     const void *field = field_of_const(o, base);
     if (o->type == &WUI_TK_OPT_TYPE_TEXT) {
         const char *value = *(const char *const *)field;
-        return (size_t)snprintf(out, size, "%s", value ? value : "") < size;
+        int n = snprintf(out, size, "%s", value ? value : "");
+        return n >= 0 && (size_t)n < size;
     }
     char buf[64];
     o->type->format(o, field, buf, sizeof(buf));
-    return (size_t)snprintf(out, size, "%s", buf) < size;
+    int n = snprintf(out, size, "%s", buf);
+    return n >= 0 && (size_t)n < size;
 }
 
 static ptrdiff_t read_line_alloc(char **lineptr, size_t *cap, FILE *stream) {
@@ -673,7 +699,13 @@ static ptrdiff_t read_line_alloc(char **lineptr, size_t *cap, FILE *stream) {
     }
     int c;
     while ((c = fgetc(stream)) != EOF) {
+        if (len >= (size_t)PTRDIFF_MAX - 1u) {
+            return -1;
+        }
         if (len + 2u > *cap) {
+            if (*cap > SIZE_MAX / 2u) {
+                return -1;
+            }
             size_t next_cap = *cap * 2u;
             char *grown = realloc(*lineptr, next_cap);
             if (!grown) {
@@ -703,7 +735,7 @@ bool wui_tk_options_save(
     if (!count) {
         return true;
     }
-    if (!path) {
+    if (!spec || !base || !path || !keys) {
         errno = EINVAL;
         return false;
     }
@@ -721,7 +753,8 @@ bool wui_tk_options_save(
         goto done;
     }
     for (size_t i = 0; i < count; i++) {
-        if (!wui_tk_options_format(spec, base, keys[i], values[i], sizeof(values[i])) ||
+        if (!keys[i] ||
+            !wui_tk_options_format(spec, base, keys[i], values[i], sizeof(values[i])) ||
             strpbrk(values[i], "\r\n") ||
             strlen(keys[i]) + strlen(values[i]) + 4u >= 1024u) {
             goto done;
@@ -733,13 +766,20 @@ bool wui_tk_options_save(
         }
     }
     char target[PATH_MAX];
-    if (snprintf(target, sizeof(target), "%s", path) >= (int)sizeof(target)) {
+    int tn = snprintf(target, sizeof(target), "%s", path);
+    if (tn < 0 || (size_t)tn >= sizeof(target)) {
+        saved_errno = ENAMETOOLONG;
         goto done;
     }
 #ifndef _WIN32
-    char resolved[PATH_MAX];
-    if (realpath(target, resolved)) {
-        snprintf(target, sizeof(target), "%s", resolved);
+    char *resolved = realpath(target, NULL);
+    if (resolved) {
+        int rn = snprintf(target, sizeof(target), "%s", resolved);
+        free(resolved);
+        if (rn < 0 || (size_t)rn >= sizeof(target)) {
+            saved_errno = ENAMETOOLONG;
+            goto done;
+        }
     } else if (errno != ENOENT) {
         goto io_error;
     }
@@ -747,19 +787,36 @@ bool wui_tk_options_save(
     if (!wui_tk_path_mkdir_parents(target)) {
         goto io_error;
     }
-    in = fopen(target, "r");
-    if (!in && errno != ENOENT) {
-        goto io_error;
-    }
 #ifndef _WIN32
-    if (in) {
+    int in_fd = open(target, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (in_fd < 0) {
+        if (errno != ENOENT) {
+            goto io_error;
+        }
+    } else {
         struct stat st;
-        if (fstat(fileno(in), &st) < 0) {
+        if (fstat(in_fd, &st) < 0) {
+            int err = errno;
+            close(in_fd);
+            errno = err;
             goto io_error;
         }
         if (!S_ISREG(st.st_mode)) {
+            close(in_fd);
             goto done;
         }
+        in = fdopen(in_fd, "r");
+        if (!in) {
+            int err = errno;
+            close(in_fd);
+            errno = err;
+            goto io_error;
+        }
+    }
+#else
+    in = fopen(target, "r");
+    if (!in && errno != ENOENT) {
+        goto io_error;
     }
 #endif
     out = temp_open(target, temp, sizeof(temp));

@@ -266,6 +266,7 @@ static bool theme_data_load(
                     section = look_trim_cstr(entry + 1);
                     if (!*section) {
                         data_warning(tag, path, line, "empty data block name", NULL);
+                        section = NULL;
                     }
                 }
             } else {
@@ -685,6 +686,10 @@ wui_tk_status wui_tk_look_init(
         memset(e, 0, sizeof(*e));
         e->name = look_dup_str(pname);
         e->label = look_dup_cstr(builtins[i].label);
+        if (!e->name || !e->label) {
+            wui_tk_look_destroy(look);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
         e->polarity = (uint32_t)builtins[i].polarity;
         e->preset = (uint32_t)builtins[i].preset;
         e->palette = pal;

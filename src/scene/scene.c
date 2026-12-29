@@ -149,17 +149,35 @@ static float clamp01(float v) {
     return v;
 }
 
+static int32_t clamp_double_to_i32(double v) {
+    if (isnan(v)) {
+        return 0;
+    }
+    if (v <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (v >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)v;
+}
+
 static int32_t floor_i32(float v) {
-    int32_t i = (int32_t)v;
-    return v < (float)i ? (i - 1) : i;
+    return clamp_double_to_i32(floor((double)v));
 }
 
 static int32_t ceil_i32(float v) {
-    int32_t i = (int32_t)v;
-    return v > (float)i ? (i + 1) : i;
+    return clamp_double_to_i32(ceil((double)v));
+}
+
+static int32_t round_i32(float v) {
+    return clamp_double_to_i32(round((double)v));
 }
 
 static int8_t quantize_angle_deg2(float angle_deg) {
+    if (isnan(angle_deg)) {
+        return 0;
+    }
     float steps = roundf(angle_deg * 0.5f);
     if (steps < -128.0f) {
         steps = -128.0f;
@@ -393,7 +411,10 @@ static void stream_record_damage(wui_tk_stream_ref s, wui_tk_rect2f local_rect) 
     int32_t y0 = floor_i32(world.y);
     int32_t x1 = ceil_i32(world.x + world.width);
     int32_t y1 = ceil_i32(world.y + world.height);
-    wui_tk_damage_add(s.damage, wui_tk_rect2i_make(x0, y0, x1 - x0, y1 - y0));
+    wui_tk_damage_add(
+        s.damage,
+        wui_tk_rect2i_make(x0, y0, wui_tk_sat_i32((int64_t)x1 - x0),
+                           wui_tk_sat_i32((int64_t)y1 - y0)));
 }
 
 static wui_tk_scene_op *stream_alloc_op(wui_tk_stream_ref s, wui_tk_scene_op_kind kind) {
@@ -436,7 +457,8 @@ static wui_tk_status stream_push_clip(wui_tk_stream_ref s, wui_tk_rect2f clip, b
     if (!stream_ensure_roots(s)) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    if (!WUI_TK_GROW(*s.clip_stack, *s.clip_stack_cap, *s.clip_depth + 1u) ||
+    if (*s.clip_depth == UINT32_MAX || *s.clip_count == UINT32_MAX ||
+        !WUI_TK_GROW(*s.clip_stack, *s.clip_stack_cap, *s.clip_depth + 1u) ||
         !WUI_TK_GROW(*s.clips, *s.clip_cap, *s.clip_count + 1u)) {
         *s.overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -477,7 +499,8 @@ static wui_tk_status stream_push_xform(wui_tk_stream_ref s, wui_tk_xform xf, boo
     if (!stream_ensure_roots(s)) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    if (!WUI_TK_GROW(*s.xform_stack, *s.xform_stack_cap, *s.xform_depth + 1u) ||
+    if (*s.xform_depth == UINT32_MAX || *s.xform_count == UINT32_MAX ||
+        !WUI_TK_GROW(*s.xform_stack, *s.xform_stack_cap, *s.xform_depth + 1u) ||
         !WUI_TK_GROW(*s.xforms, *s.xform_cap, *s.xform_count + 1u)) {
         *s.overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -1068,7 +1091,8 @@ wui_tk_status wui_tk_slice_commit_translated(
     /* 1. Establish destination root clip slot for this slice commit. */
     uint32_t dst_clip_root = dst->current_clip_slot;
     if (!wui_tk_rect2f_is_empty(clip_bounds)) {
-        if (!WUI_TK_GROW(dst->clips, dst->clip_cap, dst->clip_count + 1u)) {
+        if (dst->clip_count == UINT32_MAX ||
+            !WUI_TK_GROW(dst->clips, dst->clip_cap, dst->clip_count + 1u)) {
             dst->overflow = 1u;
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
@@ -1108,7 +1132,8 @@ wui_tk_status wui_tk_slice_commit_translated(
 
     uint32_t dst_xform_root = dst->current_xform_slot;
     if (offset.x != 0.0f || offset.y != 0.0f) {
-        if (!WUI_TK_GROW(dst->xforms, dst->xform_cap, dst->xform_count + 1u)) {
+        if (dst->xform_count == UINT32_MAX ||
+            !WUI_TK_GROW(dst->xforms, dst->xform_cap, dst->xform_count + 1u)) {
             dst->overflow = 1u;
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
@@ -1221,14 +1246,17 @@ wui_tk_status wui_tk_slice_commit_translated(
     if (wui_tk_damage_is_all(&slice->damage)) {
         wui_tk_damage_add_all(&dst->damage);
     } else {
-        wui_tk_vec2i idelta = wui_tk_vec2i_make((int32_t)roundf(offset.x), (int32_t)roundf(offset.y));
+        wui_tk_vec2i idelta = wui_tk_vec2i_make(round_i32(offset.x), round_i32(offset.y));
         bool has_clip_box = !wui_tk_rect2f_is_empty(clip_bounds);
-        wui_tk_rect2i clip_i = has_clip_box
-            ? wui_tk_rect2i_make(
-                  floor_i32(clip_bounds.x), floor_i32(clip_bounds.y),
-                  ceil_i32(clip_bounds.x + clip_bounds.width) - floor_i32(clip_bounds.x),
-                  ceil_i32(clip_bounds.y + clip_bounds.height) - floor_i32(clip_bounds.y))
-            : wui_tk_rect2i_make(0, 0, 0, 0);
+        wui_tk_rect2i clip_i = wui_tk_rect2i_make(0, 0, 0, 0);
+        if (has_clip_box) {
+            int32_t cx0 = floor_i32(clip_bounds.x);
+            int32_t cy0 = floor_i32(clip_bounds.y);
+            int32_t cx1 = ceil_i32(clip_bounds.x + clip_bounds.width);
+            int32_t cy1 = ceil_i32(clip_bounds.y + clip_bounds.height);
+            clip_i = wui_tk_rect2i_make(cx0, cy0, wui_tk_sat_i32((int64_t)cx1 - cx0),
+                                        wui_tk_sat_i32((int64_t)cy1 - cy0));
+        }
         for (int32_t i = 0; i < slice->damage.count; i++) {
             wui_tk_rect2i dr = wui_tk_rect2i_translate(slice->damage.rects[i], idelta);
             if (has_clip_box) {
@@ -1445,7 +1473,8 @@ wui_tk_status wui_tk_slice_add_glyph_audit(
     if (!slice) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    if (!WUI_TK_GROW(slice->glyph_audits, slice->glyph_audit_cap, slice->glyph_audit_count + 1u)) {
+    if (slice->glyph_audit_count == UINT32_MAX ||
+        !WUI_TK_GROW(slice->glyph_audits, slice->glyph_audit_cap, slice->glyph_audit_count + 1u)) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     slice->glyph_audits[slice->glyph_audit_count++] = entry;
@@ -1529,7 +1558,8 @@ static int32_t px_scope_innermost(const wui_tk_scene *s) {
 }
 
 static bool px_scope_push(wui_tk_scene *s, uint64_t key, const void *owner, wui_tk_vec2i origin) {
-    if (!WUI_TK_GROW(s->scope_stack, s->scope_stack_cap, s->scope_depth + 1u) ||
+    if (s->scope_depth == UINT32_MAX || s->scope_count >= (uint32_t)INT32_MAX ||
+        !WUI_TK_GROW(s->scope_stack, s->scope_stack_cap, s->scope_depth + 1u) ||
         !WUI_TK_GROW(s->scopes, s->scope_cap, s->scope_count + 1u)) {
         s->overflow = 1u;
         return false;
@@ -1711,12 +1741,15 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
         op->kind == WUI_TK_OP_RADIAL_GRADIENT) {
         h = px_hash_bytes(h, &op->bounds, sizeof(op->bounds));
         h = px_hash_bytes(h, &op->color1, sizeof(op->color1));
-        h = px_hash_bytes(h, &op->stroke_width, 5u * sizeof(float));
+        const float params[5] = {
+            op->stroke_width, op->param0, op->param1, op->param2, op->param3,
+        };
+        h = px_hash_bytes(h, params, sizeof(params));
         h = px_hash_u64(h, (uint64_t)op->data_count);
         if (op->xform_slot > 0u && op->xform_slot < s->xform_count) {
             h = px_hash_bytes(h, &s->xforms[op->xform_slot], sizeof(s->xforms[op->xform_slot]));
         }
-        if (op->kind == WUI_TK_OP_PATH && op->data_count > 0u &&
+        if (op->kind == WUI_TK_OP_PATH && op->data_count > 0u && s->points &&
             op->data_offset <= s->point_count &&
             op->data_count <= s->point_count - op->data_offset) {
             h = px_hash_bytes(h, s->points + op->data_offset,
@@ -1736,9 +1769,13 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
             h = px_hash_bytes(h, &r->center_y_offset_px, sizeof(r->center_y_offset_px));
             h = px_hash_bytes(h, &r->color, sizeof(r->color));
             h = px_hash_u64(h, (uint64_t)r->family_len);
-            h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
+            if (r->family_len > 0u && s->text_buf) {
+                h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
+            }
             h = px_hash_u64(h, (uint64_t)r->text_len);
-            h = px_hash_bytes(h, s->text_buf + r->text_offset, r->text_len);
+            if (r->text_len > 0u && s->text_buf) {
+                h = px_hash_bytes(h, s->text_buf + r->text_offset, r->text_len);
+            }
         }
     }
     if (op->kind == WUI_TK_OP_GRID_SLOT) {
@@ -1751,7 +1788,8 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
                        ((uint64_t)op->data_count << 16);
         h = px_hash_u64(h, gt0);
         h = px_hash_u64(h, gt1);
-        if (op->data_offset <= s->text_len && op->data_count <= s->text_len - op->data_offset) {
+        if (op->data_count > 0u && s->text_buf &&
+            op->data_offset <= s->text_len && op->data_count <= s->text_len - op->data_offset) {
             h = px_hash_bytes(h, s->text_buf + op->data_offset, op->data_count);
         }
     }
@@ -1799,7 +1837,7 @@ static bool px_copy_array(void *dst_ptr, uint32_t *dst_cap, const void *src, uin
     if (count == 0u) {
         return true;
     }
-    if (!wui_tk_grow(dst_ptr, dst_cap, count, elem)) {
+    if (!src || !wui_tk_grow(dst_ptr, dst_cap, count, elem)) {
         return false;
     }
     void *dst_buf = NULL;
@@ -1849,6 +1887,7 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
         !px_copy_array(&dst->clip_stack, &dst->clip_stack_cap, src->clip_stack, src->clip_depth, sizeof(*src->clip_stack)) ||
         !px_copy_array(&dst->xform_stack, &dst->xform_stack_cap, src->xform_stack, src->xform_depth, sizeof(*src->xform_stack)) ||
         !px_copy_array(&dst->scopes, &dst->scope_cap, src->scopes, src->scope_count, sizeof(*src->scopes)) ||
+        !px_copy_array(&dst->scope_stack, &dst->scope_stack_cap, src->scope_stack, src->scope_depth, sizeof(*src->scope_stack)) ||
         !px_copy_array(&dst->cpu_images, &dst->cpu_image_cap, src->cpu_images, src->cpu_image_count, sizeof(*src->cpu_images)) ||
         !px_copy_array(&dst->pixel_clips, &dst->pixel_clip_cap, src->pixel_clips, src->pixel_clip_depth, sizeof(*src->pixel_clips)) ||
         !px_copy_array(&dst->text_runs, &dst->text_run_cap, src->text_runs, src->text_run_count, sizeof(*src->text_runs)) ||
@@ -1869,6 +1908,7 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
     dst->current_clip_slot = src->current_clip_slot;
     dst->current_xform_slot = src->current_xform_slot;
     dst->scope_count = src->scope_count;
+    dst->scope_depth = src->scope_depth;
     dst->scope_origin = src->scope_origin;
     dst->cpu_image_count = src->cpu_image_count;
     dst->pixel_clip_depth = src->pixel_clip_depth;
@@ -1902,7 +1942,8 @@ wui_tk_status wui_tk_scene_push_rounded_clip_radii_px(
     if (scene->overflow) {
         return WUI_TK_ERR_OVERFLOW;
     }
-    if (!WUI_TK_GROW(scene->pixel_clips, scene->pixel_clip_cap, scene->pixel_clip_depth + 1u)) {
+    if (scene->pixel_clip_depth == UINT32_MAX ||
+        !WUI_TK_GROW(scene->pixel_clips, scene->pixel_clip_cap, scene->pixel_clip_depth + 1u)) {
         scene->overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -2100,11 +2141,14 @@ wui_tk_status wui_tk_scene_add_wavy_underline_px(
                 st = wui_tk_scene_add_rect_px(
                     scene,
                     wui_tk_rect2i_make(x0, wui_tk_sat_i32((int64_t)run.y + y_off),
-                                       x1 - x0, thickness),
+                                       wui_tk_sat_i32((int64_t)x1 - x0), thickness),
                     color);
             }
         }
-        px = next > px ? next : px + 1;
+        if (next <= px) {
+            break;
+        }
+        px = next;
     }
     return st;
 }
@@ -2307,7 +2351,7 @@ wui_tk_status wui_tk_scene_add_rect_f_px(
     if (scene->overflow) {
         return WUI_TK_ERR_OVERFLOW;
     }
-    if (rect.width <= 0.0f || rect.height <= 0.0f) {
+    if (wui_tk_rect2f_is_empty(rect)) {
         return WUI_TK_OK;
     }
     wui_tk_xform xf = style ? style->xform : wui_tk_xform_identity();
@@ -2355,7 +2399,7 @@ wui_tk_status wui_tk_scene_add_path_px(
     wui_tk_vec2f local[64];
     wui_tk_vec2f *tmp = local;
     if (count > (uint32_t)(sizeof(local) / sizeof(local[0]))) {
-        tmp = (wui_tk_vec2f *)malloc((size_t)count * sizeof(*tmp));
+        tmp = (wui_tk_vec2f *)calloc((size_t)count, sizeof(*tmp));
         if (!tmp) {
             scene->overflow = 1u;
             return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -2410,7 +2454,7 @@ static wui_tk_status px_gradient_emit(
     if (scene->overflow) {
         return WUI_TK_ERR_OVERFLOW;
     }
-    if (rect.width <= 0.0f || rect.height <= 0.0f) {
+    if (wui_tk_rect2f_is_empty(rect)) {
         return WUI_TK_OK;
     }
     wui_tk_xform xf = style ? style->xform : wui_tk_xform_identity();
@@ -2615,8 +2659,12 @@ bool wui_tk_scene_text_run_get(
     if (!r) {
         return false;
     }
-    ainfo->text = wui_tk_str_from(scene->text_buf + r->text_offset, r->text_len);
-    ainfo->family = wui_tk_str_from(scene->text_buf + r->family_offset, r->family_len);
+    ainfo->text = wui_tk_str_from(
+        (r->text_len > 0u && scene->text_buf) ? scene->text_buf + r->text_offset : "",
+        r->text_len);
+    ainfo->family = wui_tk_str_from(
+        (r->family_len > 0u && scene->text_buf) ? scene->text_buf + r->family_offset : "",
+        r->family_len);
     ainfo->role = r->role;
     ainfo->weight = r->weight;
     ainfo->italic = r->italic;
@@ -2632,7 +2680,15 @@ wui_tk_rect2i wui_tk_scene_text_run_ink(const wui_tk_scene_op *op) {
     if (!wui_tk_scene_op_is_text_run_px(op) || wui_tk_rect2i_is_empty(op->bounds_px)) {
         return wui_tk_rect2i_make(0, 0, 0, 0);
     }
-    int64_t pad = op->param0 > 0.0f ? (int64_t)ceilf(op->param0) : 0;
+    int64_t pad = 0;
+    if (op->param0 > 0.0f) {
+        double p = ceil((double)op->param0);
+        if (!isfinite(p) || p >= (double)INT32_MAX) {
+            pad = INT32_MAX;
+        } else {
+            pad = (int64_t)p;
+        }
+    }
     return wui_tk_rect2i_make(
         wui_tk_sat_i32((int64_t)op->bounds_px.x - pad),
         wui_tk_sat_i32((int64_t)op->bounds_px.y - pad),

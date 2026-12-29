@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -448,6 +449,41 @@ static void text_run_audits_measure_physical_pixels_test(void) {
     wui_tk_font_done_session(fonts);
 }
 
+static void extreme_bounds_lint_and_audit_nan_test(void) {
+    probe root;
+    probe_init(&root, R(INT32_MIN / 2, INT32_MIN / 2, INT32_MAX, INT32_MAX), 0xFF000000u);
+    root.has_part = true;
+    root.part = R(INT32_MIN / 2, INT32_MIN / 2, INT32_MAX, INT32_MAX);
+    root.text = "row";
+    root.text_at = wui_tk_vec2i_make(INT32_MAX - 8, INT32_MAX - 8);
+
+    traced t = {0};
+    wui_tk_debug_view view = build(&t, &root.widget);
+    wui_tk_debug_lint found[8];
+    (void)wui_tk_debug_lint_scene(&view, found, 8);
+    wui_tk_debug_overlay overlay = {
+        .flags = ~0u, .pointer = { .x = 0, .y = 0 }, .has_pointer = true,
+    };
+    assert(wui_tk_debug_overlay_append(&t.scene, &view, &overlay));
+    assert(wui_tk_scene_is_valid(&t.scene));
+    wui_tk_scene_destroy(&t.scene);
+    wui_tk_widget_destroy(&root.widget);
+
+    /* NaN glyph coordinates must still maintain strict weak ordering in audit qsort. */
+    wui_tk_audit_glyph glyphs[4] = {
+        { 'A', 0u, {0}, { NAN, 10.0f, 8.0f, 14.0f }, { NAN, 10.0f, 8.0f, 14.0f } },
+        { 'B', 0u, {0}, { 20.0f, NAN, 8.0f, 14.0f }, { 20.0f, NAN, 8.0f, 14.0f } },
+        { 'C', 0u, {0}, { 30.0f, 10.0f, 8.0f, 14.0f }, { 30.0f, 10.0f, 8.0f, 14.0f } },
+        { 'D', 0u, {0}, { NAN, NAN, 8.0f, 14.0f }, { NAN, NAN, 8.0f, 14.0f } },
+    };
+    wui_tk_audit_text_run run = { glyphs, 4u, 0, 2, WUI_TK_FONT_REGULAR, 13.0f, WUI_TK_LIT("ABCD") };
+    wui_tk_audit_shape shape = { { 0.0f, 0.0f, 200.0f, 40.0f }, 0, 1, wui_tk_rgb(40, 40, 44) };
+    wui_tk_arena arena = {0};
+    wui_tk_centering_audit ca = {0};
+    assert(wui_tk_audit_pair_runs(&run, 1u, &shape, 1u, 1.0f, &arena, &ca) == WUI_TK_OK);
+    wui_tk_arena_destroy(&arena);
+}
+
 int main(void) {
     text_run_ops_are_described_test();
     text_run_audits_measure_physical_pixels_test();
@@ -461,6 +497,7 @@ int main(void) {
     json_describes_the_tree_test();
     json_writer_escapes_and_nests_test();
 #endif
+    extreme_bounds_lint_and_audit_nan_test();
     wui_tk_ui_shutdown();
     puts("PASS: ui debug tests");
     return 0;

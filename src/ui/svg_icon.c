@@ -19,7 +19,11 @@ int32_t wui_tk_svg_icon_width(wui_tk_svg_icon_id id, int32_t size) {
     if (id <= WUI_TK_SVG_NONE || id >= WUI_TK_SVG_COUNT || size <= 0) {
         return 0;
     }
-    return (int32_t)ceilf(2.0f * svg_icons[id].half_width * (float)size);
+    double width = ceil(2.0 * (double)svg_icons[id].half_width * (double)size);
+    if (!isfinite(width) || width <= 0.0) {
+        return 0;
+    }
+    return width >= (double)INT32_MAX ? INT32_MAX : (int32_t)width;
 }
 
 bool wui_tk_svg_icon_draw(

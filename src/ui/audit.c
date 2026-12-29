@@ -122,12 +122,19 @@ typedef struct audit_ordered_run {
     float min_x;
 } audit_ordered_run;
 
+static int audit_cmp_float_asc(float a, float b) {
+    bool an = isnan(a);
+    bool bn = isnan(b);
+    if (an != bn) return an ? 1 : -1;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
 static int audit_cmp_run_min_x(const void *a, const void *b) {
     const audit_ordered_run *ra = (const audit_ordered_run *)a;
     const audit_ordered_run *rb = (const audit_ordered_run *)b;
-    if (ra->min_x < rb->min_x) return -1;
-    if (ra->min_x > rb->min_x) return 1;
-    return 0;
+    return audit_cmp_float_asc(ra->min_x, rb->min_x);
 }
 
 typedef struct audit_dyn_buf {
@@ -137,10 +144,13 @@ typedef struct audit_dyn_buf {
 } audit_dyn_buf;
 
 static void db_append_bytes(audit_dyn_buf *db, const char *p, size_t n) {
-    if (!p || n == 0u) return;
-    if (db->len + n + 1u > db->cap) {
-        size_t next_cap = db->cap > 0u ? db->cap * 2u : 256u;
-        while (next_cap < db->len + n + 1u) next_cap *= 2u;
+    if (!p || n == 0u || n > SIZE_MAX - 1u - db->len) return;
+    size_t needed = db->len + n + 1u;
+    if (needed > db->cap) {
+        size_t next_cap = db->cap > 0u ? db->cap : 256u;
+        while (next_cap < needed) {
+            next_cap = next_cap > SIZE_MAX / 2u ? needed : next_cap * 2u;
+        }
         char *next = (char *)realloc(db->data, next_cap);
         if (!next) return;
         db->data = next;
@@ -151,6 +161,9 @@ static void db_append_bytes(audit_dyn_buf *db, const char *p, size_t n) {
     db->data[db->len] = '\0';
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
 static void db_appendf(audit_dyn_buf *db, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -244,9 +257,7 @@ static float audit_meas_herr(wui_tk_centering_measurement m) {
 static int audit_cmp_rect_x(const void *a, const void *b) {
     const wui_tk_rect2f *ra = (const wui_tk_rect2f *)a;
     const wui_tk_rect2f *rb = (const wui_tk_rect2f *)b;
-    if (ra->x < rb->x) return -1;
-    if (ra->x > rb->x) return 1;
-    return 0;
+    return audit_cmp_float_asc(ra->x, rb->x);
 }
 
 wui_tk_status wui_tk_audit_pair_runs(
@@ -463,9 +474,7 @@ typedef struct audit_sel_entry {
 static int audit_cmp_sel_desc(const void *a, const void *b) {
     const audit_sel_entry *sa = (const audit_sel_entry *)a;
     const audit_sel_entry *sb = (const audit_sel_entry *)b;
-    if (sa->max_err > sb->max_err) return -1;
-    if (sa->max_err < sb->max_err) return 1;
-    return 0;
+    return audit_cmp_float_asc(sb->max_err, sa->max_err);
 }
 
 wui_tk_status wui_tk_audit_select_off_center(
@@ -1002,7 +1011,8 @@ static wui_tk_status audit_centering_slices_with(
             return st;
         }
         if (s_n > 0u) {
-            if (!WUI_TK_GROW(all_shapes, sc_cap, (uint32_t)(sc_count + s_n))) {
+            if (s_n > UINT32_MAX - sc_count ||
+                !WUI_TK_GROW(all_shapes, sc_cap, (uint32_t)(sc_count + s_n))) {
                 free(all_shapes);
                 free(all_runs);
                 wui_tk_arena_destroy(&scratch);
@@ -1022,7 +1032,8 @@ static wui_tk_status audit_centering_slices_with(
             return st;
         }
         if (r_n > 0u) {
-            if (!WUI_TK_GROW(all_runs, rc_cap, (uint32_t)(rc_count + r_n))) {
+            if (r_n > UINT32_MAX - rc_count ||
+                !WUI_TK_GROW(all_runs, rc_cap, (uint32_t)(rc_count + r_n))) {
                 free(all_shapes);
                 free(all_runs);
                 wui_tk_arena_destroy(&scratch);
@@ -1069,9 +1080,7 @@ static int audit_cmp_btn_err_desc(const void *a, const void *b) {
     }
     float ea = fabsf(ba->difference);
     float eb = fabsf(bb->difference);
-    if (ea > eb) return -1;
-    if (ea < eb) return 1;
-    return 0;
+    return audit_cmp_float_asc(eb, ea);
 }
 
 wui_tk_status wui_tk_audit_button_items(
@@ -1292,21 +1301,23 @@ void wui_tk_scene_lint_report_destroy(wui_tk_scene_lint_report *report) {
 
 static void db_append_escaped_str(audit_dyn_buf *db, wui_tk_str s) {
     db_append_bytes(db, "\"", 1u);
-    for (size_t i = 0u; i < s.len; i++) {
-        unsigned char c = (unsigned char)s.data[i];
-        if (c == '"' || c == '\\') {
-            db_appendf(db, "\\%c", (char)c);
-        } else if (c == '\n') {
-            db_append_bytes(db, "\\n", 2u);
-        } else if (c == '\r') {
-            db_append_bytes(db, "\\r", 2u);
-        } else if (c == '\t') {
-            db_append_bytes(db, "\\t", 2u);
-        } else if (c < 0x20u) {
-            db_appendf(db, "\\u%04x", (unsigned)c);
-        } else {
-            char ch = (char)c;
-            db_append_bytes(db, &ch, 1u);
+    if (s.data) {
+        for (size_t i = 0u; i < s.len; i++) {
+            unsigned char c = (unsigned char)s.data[i];
+            if (c == '"' || c == '\\') {
+                db_appendf(db, "\\%c", (char)c);
+            } else if (c == '\n') {
+                db_append_bytes(db, "\\n", 2u);
+            } else if (c == '\r') {
+                db_append_bytes(db, "\\r", 2u);
+            } else if (c == '\t') {
+                db_append_bytes(db, "\\t", 2u);
+            } else if (c < 0x20u) {
+                db_appendf(db, "\\u%04x", (unsigned)c);
+            } else {
+                char ch = (char)c;
+                db_append_bytes(db, &ch, 1u);
+            }
         }
     }
     db_append_bytes(db, "\"", 1u);
@@ -1442,6 +1453,9 @@ wui_tk_str wui_tk_audit_buttons_to_json(
 static wui_tk_status audit_write_text_atomic(wui_tk_str path, const char *data, size_t len) {
     if (wui_tk_str_is_empty(path)) {
         return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (path.len > SIZE_MAX - 16u) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     char *cpath = (char *)malloc(path.len + 1u);
     char *tmppath = (char *)malloc(path.len + 16u);

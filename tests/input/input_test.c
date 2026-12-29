@@ -910,6 +910,52 @@ int main(void) {
         assert(received == 48u);
     }
 
+    {
+        /* DROP and IME payloads are tracked in q.text_bytes and enforce WUI_TK_TEXT_LIMIT_INPUT. */
+        wui_tk_input_queue q = {0};
+        char *buf = malloc(WUI_TK_TEXT_LIMIT_INPUT);
+        assert(buf);
+        memset(buf, 'd', WUI_TK_TEXT_LIMIT_INPUT);
+        assert(wui_tk_input_queue_push_drop(&q, "application/octet-stream", buf,
+                                            WUI_TK_TEXT_LIMIT_INPUT,
+                                            wui_tk_vec2i_make(1, 2)) == WUI_TK_TEXT_LIMIT_INPUT);
+        assert(q.text_bytes == WUI_TK_TEXT_LIMIT_INPUT);
+        assert(wui_tk_input_queue_push_ime(&q, "x", 1u, 0, 1, 1u, false) == 0u);
+        wui_tk_input_event ev;
+        assert(wui_tk_input_queue_take(&q, &ev));
+        assert(ev.kind == WUI_TK_INPUT_KIND_DROP && q.text_bytes == 0u);
+        wui_tk_input_event_release(&ev);
+
+        assert(wui_tk_input_queue_push_ime(&q, buf, WUI_TK_TEXT_LIMIT_INPUT, 0, 1, 2u, true) ==
+               WUI_TK_TEXT_LIMIT_INPUT);
+        assert(q.text_bytes == WUI_TK_TEXT_LIMIT_INPUT);
+        assert(wui_tk_input_queue_push_paste(&q, "x", 1u) == 0u);
+        wui_tk_input_queue_reset(&q);
+        assert(q.text_bytes == 0u);
+        free(buf);
+
+        /* Invalid codepoints > 0x10FFFF cannot alias scope bits in keymap lookup. */
+        wui_tk_keymap km;
+        wui_tk_keymap_init(&km);
+        assert(wui_tk_keymap_apply_spec(&km, "ctrl+c=copy"));
+        wui_tk_input_key_event bad_cp = {
+            .mods = WUI_TK_INPUT_MOD_CTRL,
+            .codepoint = 0x200000u | (uint32_t)'c',
+        };
+        assert(wui_tk_keymap_lookup(&km, &bad_cp) == WUI_TK_COMMAND_NONE);
+        /* Unbinding the last binding avoids out-of-bounds memmove. */
+        assert(wui_tk_keymap_apply_spec(&km, "ctrl+c=none"));
+        wui_tk_keymap_free(&km);
+
+        /* Overlong WUI_TK_INPUT_CONFIG does not leave a stale config path active. */
+        char overlong[5000];
+        memset(overlong, 'a', sizeof(overlong) - 1u);
+        overlong[sizeof(overlong) - 1u] = '\0';
+        assert(setenv("WUI_TK_INPUT_CONFIG", overlong, 1) == 0);
+        wui_tk_input_config_init(NULL);
+        unsetenv("WUI_TK_INPUT_CONFIG");
+    }
+
     puts("PASS: input queues, keyboard state, and shortcuts");
     return 0;
 }

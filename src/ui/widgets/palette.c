@@ -51,10 +51,10 @@ static int32_t fitting_rows(const wui_tk_cmd_palette *p, int32_t parent_height) 
     if (row <= 0) {
         return WUI_TK_PALETTE_MAX_ROWS;
     }
-    int32_t edge = wui_tk_list_edge_pad(&p->list);
-    int32_t rows = (parent_height / 2 - 2 * edge) / row;
+    int64_t edge = wui_tk_list_edge_pad(&p->list);
+    int64_t rows = ((int64_t)parent_height / 2 - 2 * edge) / row;
     return rows < 1 ? 1
-         : rows > WUI_TK_PALETTE_MAX_ROWS ? WUI_TK_PALETTE_MAX_ROWS : rows;
+         : rows > WUI_TK_PALETTE_MAX_ROWS ? WUI_TK_PALETTE_MAX_ROWS : (int32_t)rows;
 }
 
 static void refilter(wui_tk_cmd_palette *p) {
@@ -92,13 +92,16 @@ static void choose(wui_tk_cmd_palette *p, int32_t index, uint32_t modifiers) {
     if (!item) {
         return;
     }
+    uint32_t open_gen = p->state.open_gen;
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_ACTIVATE;
     act.id = item->action;
     act.index = index;
     act.modifiers = modifiers;
     wui_tk_widget_notify(&p->widget, act);
-    wui_tk_cmd_palette_close(p);
+    if (!wui_tk_widget_is_destroyed(&p->widget) && p->state.open_gen == open_gen) {
+        wui_tk_cmd_palette_close(p);
+    }
 }
 
 static bool input_action(
@@ -208,16 +211,17 @@ static void palette_style_changed(wui_tk_widget *widget) {
 }
 
 static int32_t panel_width(const wui_tk_cmd_palette *p, int32_t parent_width) {
-    int32_t margin = wui_tk_widget_cell_h(&p->widget);
-    int32_t width = parent_width / 2;
-    int32_t min_w = 44 * wui_tk_widget_cell_w(&p->widget);
-    int32_t max_w = parent_width - 2 * margin;
-    if (max_w < 8 * wui_tk_widget_cell_w(&p->widget)) {
+    int64_t margin = wui_tk_widget_cell_h(&p->widget);
+    int64_t cell_w = wui_tk_widget_cell_w(&p->widget);
+    int64_t width = (int64_t)parent_width / 2;
+    int64_t min_w = 44 * cell_w;
+    int64_t max_w = (int64_t)parent_width - 2 * margin;
+    if (max_w < 8 * cell_w) {
         max_w = parent_width;
     }
     if (width < min_w) width = min_w;
     if (width > max_w) width = max_w;
-    return width > 1 ? width : 1;
+    return width > 1 ? wui_tk_sat_i32(width) : 1;
 }
 
 static int32_t empty_line_h(const wui_tk_cmd_palette *p) {
@@ -227,7 +231,7 @@ static int32_t empty_line_h(const wui_tk_cmd_palette *p) {
 }
 
 static int32_t empty_height(const wui_tk_cmd_palette *p) {
-    return empty_line_h(p) + 2 * wui_tk_ctx_px(scale_of(p), 6);
+    return wui_tk_sat_i32((int64_t)empty_line_h(p) + 2 * (int64_t)wui_tk_ctx_px(scale_of(p), 6));
 }
 
 static wui_tk_vec2i palette_measure(
@@ -236,9 +240,10 @@ static wui_tk_vec2i palette_measure(
     wui_tk_cmd_palette *p = palette_of(widget);
     wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(&p->widget));
     int32_t width = panel_width(p, constraints.max.x);
-    int32_t inner = wui_tk_max_i32(0, width - border.x);
+    int64_t inner64 = (int64_t)width - border.x;
+    int32_t inner = inner64 > 0 ? wui_tk_sat_i32(inner64) : 0;
     wui_tk_constraints child = { .max = wui_tk_vec2i_make(inner, constraints.max.y) };
-    int32_t height = border.y + separator_height(p) +
+    int64_t height = (int64_t)border.y + separator_height(p) +
                      wui_tk_widget_measure(&p->input.widget, child).y;
     if (!wui_tk_widget_is_hidden(&p->list.widget)) {
         height += wui_tk_widget_measure(&p->list.widget, child).y;
@@ -247,37 +252,41 @@ static wui_tk_vec2i palette_measure(
         wui_tk_widget_measure(&p->empty.widget, child);
         height += empty_height(p);
     }
-    return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(width, height));
+    return wui_tk_constraints_clamp(
+        constraints, wui_tk_vec2i_make(width, wui_tk_sat_i32(height)));
 }
 
 static void palette_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     wui_tk_cmd_palette *p = palette_of(widget);
     wui_tk_rect2i inner = wui_tk_rect2i_apply_insets(bounds, wui_tk_widget_border_insets(&p->widget));
-    int32_t offset = wui_tk_max_i32(
-        0, wui_tk_list_label_inset(&p->list) - wui_tk_input_text_inset(&p->input));
+    int64_t offset64 = (int64_t)wui_tk_list_label_inset(&p->list) - wui_tk_input_text_inset(&p->input);
+    int32_t offset = offset64 > 0 ? wui_tk_sat_i32(offset64) : 0;
     int32_t input_h = p->input.widget.measured_size.y;
+    int64_t input_w = (int64_t)inner.width - offset;
     wui_tk_widget_place(
         &p->input.widget,
         wui_tk_rect2i_make(
-            inner.x + offset,
+            wui_tk_sat_i32((int64_t)inner.x + offset),
             inner.y,
-            wui_tk_max_i32(0, inner.width - offset),
+            input_w > 0 ? wui_tk_sat_i32(input_w) : 0,
             input_h));
-    int32_t y = inner.y + input_h + separator_height(p);
+    int32_t y = wui_tk_sat_i32((int64_t)inner.y + input_h + separator_height(p));
     wui_tk_widget_place(
         &p->list.widget,
         wui_tk_rect2i_make(inner.x, y, inner.width, p->list.widget.measured_size.y));
     wui_tk_widget_place(
         &p->empty.widget,
         wui_tk_rect2i_make(
-            inner.x + wui_tk_list_label_inset(&p->list),
-            y + (empty_height(p) - empty_line_h(p)) / 2,
+            wui_tk_sat_i32((int64_t)inner.x + wui_tk_list_label_inset(&p->list)),
+            wui_tk_sat_i32((int64_t)y + ((int64_t)empty_height(p) - empty_line_h(p)) / 2),
             p->empty.widget.measured_size.x,
             p->empty.widget.measured_size.y));
 
     struct wui_tk_surface *surface = wui_tk_widget_surface(widget);
-    int32_t rows = fitting_rows(
-        p, surface ? wui_tk_surface_viewport(surface).y : bounds.height * 2);
+    int32_t parent_h = surface
+        ? wui_tk_surface_viewport(surface).y
+        : wui_tk_sat_i32((int64_t)bounds.height * 2);
+    int32_t rows = fitting_rows(p, parent_h);
     if (rows != p->state.max_rows) {
         p->state.max_rows = rows;
         p->state.stale = true;
@@ -294,14 +303,16 @@ static void palette_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
         wui_tk_rect2i_is_empty(fill)) {
         return;
     }
-    int32_t sep_y = fill.y + p->input.widget.measured_size.y;
-    int32_t sep_h = wui_tk_min_i32(separator_height(p), wui_tk_rect2i_end(fill).y - sep_y);
+    int64_t sep_y = (int64_t)fill.y + p->input.widget.measured_size.y;
+    int64_t rem = (int64_t)wui_tk_rect2i_end(fill).y - sep_y;
+    int32_t sep_h = rem > 0 ? wui_tk_min_i32(separator_height(p), wui_tk_sat_i32(rem)) : 0;
     if (sep_h <= 0) {
         return;
     }
     wui_tk_color sep_color = (s->has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u
         ? box_style.border_color : (wui_tk_color){0};
-    wui_tk_paint_rect(paint, wui_tk_rect2i_make(fill.x, sep_y, fill.width, sep_h), sep_color);
+    wui_tk_paint_rect(
+        paint, wui_tk_rect2i_make(fill.x, wui_tk_sat_i32(sep_y), fill.width, sep_h), sep_color);
 }
 
 static void palette_destroy(wui_tk_widget *widget) {
@@ -366,7 +377,7 @@ bool wui_tk_cmd_palette_open(
     wui_tk_cmd_palette *p,
     const wui_tk_palette_cmd *cmds,
     int32_t n) {
-    if (!p || !cmds || n <= 0) {
+    if (!p || p->widget.impl.destroyed || !cmds || n <= 0) {
         return false;
     }
     free_cmds(p);
@@ -381,14 +392,19 @@ bool wui_tk_cmd_palette_open(
         wui_tk_palette_cmd *c = &p->state.cmds[p->state.n_cmds++];
         c->action = cmds[i].action;
         c->label = wui_tk_utf8_sanitize_dup(wui_tk_cstr(cmds[i].label));
-        if (cmds[i].shortcut && cmds[i].shortcut[0]) {
-            c->shortcut = wui_tk_utf8_sanitize_dup(wui_tk_cstr(cmds[i].shortcut));
-        }
         if (!c->label) {
             free_cmds(p);
             return false;
         }
+        if (cmds[i].shortcut && cmds[i].shortcut[0]) {
+            c->shortcut = wui_tk_utf8_sanitize_dup(wui_tk_cstr(cmds[i].shortcut));
+            if (!c->shortcut) {
+                free_cmds(p);
+                return false;
+            }
+        }
     }
+    p->state.open_gen++;
     wui_tk_input_clear(&p->input);
     p->state.stale = true;
     wui_tk_widget_set_hidden(&p->widget, false);

@@ -7,6 +7,8 @@
 #include "wui_tk/scene.h"
 
 #include <assert.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -216,6 +218,111 @@ static void test_pixels_rects_and_pack(void) {
     assert(quad.mode == WUI_TK_GPU_MODE_IMAGE);
 }
 
+struct dbl_decor_grid {
+    wui_tk_grid_cell cells[2][4];
+    wui_tk_grid_line_size sizes[2];
+};
+
+static void dbl_read_row(
+    const void *source, wui_tk_font_session *fonts, int32_t row,
+    int32_t c0, int32_t c1, wui_tk_grid_cell *out) {
+    (void)fonts;
+    const struct dbl_decor_grid *g = (const struct dbl_decor_grid *)source;
+    for (int32_t c = c0; c < c1; c++) {
+        out[c - c0] = g->cells[row][c];
+    }
+}
+
+static wui_tk_grid_line_size dbl_line_size(const void *source, int32_t row) {
+    const struct dbl_decor_grid *g = (const struct dbl_decor_grid *)source;
+    return g->sizes[row];
+}
+
+static uint64_t dbl_row_key(const void *source, int32_t row) {
+    (void)source;
+    return (uint64_t)(row + 1);
+}
+
+static const wui_tk_grid_ops dbl_ops = {
+    .read_row = dbl_read_row,
+    .line_size = dbl_line_size,
+    .row_key = dbl_row_key,
+};
+
+static void test_gpu_build_ub_and_decor_guards(wui_tk_font_session *fonts) {
+    /* Non-finite path vertices and INT32_MAX shape radii build without float-to-int UB. */
+    wui_tk_scene scene = {0};
+    wui_tk_scene_style st = {
+        .color = wui_tk_rgba(200, 100, 50, 255),
+        .blend = WUI_TK_BLEND_ALPHA,
+    };
+    const wui_tk_vec2f bad_poly[3] = {
+        { NAN, 10.0f }, { INFINITY, 20.0f }, { -INFINITY, 30.0f },
+    };
+    assert(wui_tk_scene_add_path_px(&scene, bad_poly, 3u, true, true, 1.0f, &st) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rounded_rect_px(
+               &scene, wui_tk_rect2i_make(4, 4, 24, 24), INT32_MAX,
+               wui_tk_rgba(40, 80, 120, 255)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_circle_px(
+               &scene, wui_tk_vec2i_make(20, 20), INT32_MAX,
+               wui_tk_rgba(80, 120, 40, 255), 255u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_shadow_px(
+               &scene, wui_tk_rect2i_make(8, 8, 20, 20), INT32_MAX, 40,
+               wui_tk_rgba(0, 0, 0, 128)) == WUI_TK_OK);
+
+    struct wui_tk_gpu_build b = {0};
+    assert(wui_tk_gpu_build_init(&b));
+    assert(wui_tk_gpu_build_scene(&b, &scene, NULL, NULL, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
+    wui_tk_gpu_build_commit(&b);
+    wui_tk_scene_destroy(&scene);
+
+    /* DOUBLE_BOTTOM decoration uploads full mask height and emits in-range UVs. */
+    wui_tk_font_instance *fi = wui_tk_grid_font_resolve(fonts, NULL);
+    assert(fi != NULL);
+    const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
+    struct dbl_decor_grid g = {0};
+    g.sizes[0] = WUI_TK_LINE_DOUBLE_TOP;
+    g.sizes[1] = WUI_TK_LINE_DOUBLE_BOTTOM;
+    for (int r = 0; r < 2; r++) {
+        for (int c = 0; c < 4; c++) {
+            g.cells[r][c] = (wui_tk_grid_cell){
+                .fg = 0xFFFFFFFFu,
+                .bg = 0xFF101820u,
+                .text = 'A',
+                .flags = (uint16_t)(WUI_TK_UNDERLINE_CURLY << WUI_TK_CELL_UNDERLINE_SHIFT),
+            };
+        }
+    }
+    wui_tk_grid_view view = {
+        .source = &g,
+        .ops = &dbl_ops,
+        .rect = wui_tk_rect2i_make(0, 0, 4 * m->cell_w * 2, 2 * m->cell_h),
+        .cells = { 4, 2 },
+        .default_fg = 0xFFFFFFFFu,
+        .default_bg = 0xFF101820u,
+        .cursor_color = 0xFFFF8800u,
+    };
+    wui_tk_gpu_grid_frame frame = {
+        .fonts = fonts,
+        .grid = &view,
+    };
+    assert(wui_tk_gpu_build_frame(
+               &b, &frame, wui_tk_vec2i_make(4 * m->cell_w * 2, 2 * m->cell_h)));
+    const struct wui_tk_gpu_stream *deco = &b.streams[WUI_TK_GPU_ST_DECO];
+    assert(deco->n > 0u);
+    assert(b.atlas.size > 0);
+    for (uint32_t i = 0; i < deco->n; i++) {
+        const struct wui_tk_gpu_glyph_inst *in =
+            (const struct wui_tk_gpu_glyph_inst *)(const void *)(
+                deco->data + (size_t)i * sizeof(*in));
+        assert(in->uv[0] >= 0.0f && in->uv[2] <= (float)b.atlas.size && in->uv[0] < in->uv[2]);
+        assert(in->uv[1] >= 0.0f && in->uv[3] <= (float)b.atlas.size && in->uv[1] < in->uv[3]);
+    }
+    wui_tk_gpu_build_commit(&b);
+    wui_tk_gpu_build_release(&b);
+    puts("PASS: GPU build non-finite/overflow and DOUBLE_BOTTOM decor UV guards");
+}
+
 int main(void) {
     wui_tk_srgb_build_luts();
     wui_tk_font_session *fonts = NULL;
@@ -227,6 +334,7 @@ int main(void) {
     test_rounded_stroke_batching();
     test_text_rows(fonts);
     test_pixels_rects_and_pack();
+    test_gpu_build_ub_and_decor_guards(fonts);
     wui_tk_font_done_session(fonts);
     return 0;
 }

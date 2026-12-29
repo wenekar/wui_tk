@@ -25,6 +25,7 @@
 #endif
 
 #include <limits.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -662,7 +663,7 @@ static void clip_windows_opaque_scene(
 
         wui_tk_rect2i opaque_r = wui_tk_rect2i_make(0, 0, 0, 0);
         if (op->kind == WUI_TK_OP_RECT && !(op->flags & WUI_TK_OP_FLAG_RECT_F) &&
-            (int32_t)op->corner_radii[0] <= 0 && op->color0.a == 255u &&
+            isfinite(op->corner_radii[0]) && op->corner_radii[0] < 1.0f && op->color0.a == 255u &&
             (op->blend == WUI_TK_BLEND_PREMUL || op->blend == WUI_TK_BLEND_NONE)) {
             opaque_r = wui_tk_rect2i_intersect(op->bounds_px, active);
         } else if (op->kind == WUI_TK_OP_BLEND_RECT && op->opacity == 255u &&
@@ -671,7 +672,8 @@ static void clip_windows_opaque_scene(
         } else if (op->kind == WUI_TK_OP_IMAGE &&
                    (op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS) != 0u &&
                    (op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0u &&
-                   (int32_t)op->corner_radii[0] <= 0 && op->opacity >= 255u) {
+                   isfinite(op->corner_radii[0]) && op->corner_radii[0] < 1.0f &&
+                   op->opacity >= 255u) {
             uint32_t tint = wui_tk_color_to_argb32(op->color0);
             const wui_tk_image_ref *img = (tint == 0u || tint == 0xFFFFFFFFu)
                 ? wui_tk_scene_op_cpu_image(scene, op)
@@ -986,32 +988,35 @@ static void plan_ui_ink_after(
         if (wui_tk_rect2i_is_empty(ink)) {
             continue;
         }
-        *out_any = true;
-        int32_t x0 = ink.x - aligned_grid.x;
-        int32_t x1 = ink.x + ink.width - aligned_grid.x;
-        if (x0 < 0) {
-            x0 = 0;
+        int64_t grid_x0 = aligned_grid.x;
+        int64_t grid_x1 = (int64_t)aligned_grid.x + aligned_grid.width;
+        int64_t grid_y0 = aligned_grid.y;
+        int64_t ix0 = ink.x;
+        int64_t ix1 = (int64_t)ink.x + ink.width;
+        int64_t iy0 = ink.y;
+        int64_t iy1 = (int64_t)ink.y + ink.height;
+        if (ix1 <= grid_x0 || ix0 >= grid_x1 || iy1 <= grid_y0) {
+            continue;
         }
-        if (x1 > aligned_grid.width) {
-            x1 = aligned_grid.width;
-        }
+        int32_t x0 = (int32_t)(ix0 > grid_x0 ? ix0 - grid_x0 : 0);
+        int32_t x1 = (int32_t)((ix1 < grid_x1 ? ix1 : grid_x1) - grid_x0);
         if (x1 <= x0) {
             continue;
         }
-        int32_t first_r = (ink.y - aligned_grid.y) / ch;
-        int32_t last_r = (ink.y + ink.height - 1 - aligned_grid.y) / ch;
-        if (ink.y < aligned_grid.y) {
-            first_r = 0;
+        *out_any = true;
+        int64_t first64 = iy0 <= grid_y0 ? 0 : (iy0 - grid_y0) / ch;
+        int64_t last64 = (iy1 - 1 - grid_y0) / ch;
+        if (first64 > vis_rows) {
+            first64 = vis_rows;
         }
-        if (first_r > vis_rows) {
-            first_r = vis_rows;
+        if (last64 < 0) {
+            last64 = 0;
         }
-        if (last_r < 0) {
-            last_r = 0;
+        if (last64 > vis_rows) {
+            last64 = vis_rows;
         }
-        if (last_r > vis_rows) {
-            last_r = vis_rows;
-        }
+        int32_t first_r = (int32_t)first64;
+        int32_t last_r = (int32_t)last64;
         for (int32_t r = first_r; r <= last_r; r++) {
             if (wui_tk_plan_span_is_empty(out[r])) {
                 out[r] = (wui_tk_plan_span){ x0, x1 };
@@ -1037,12 +1042,12 @@ static bool slot_scratch_ensure(struct wui_tk_grid_renderer *gr, size_t need_px)
 }
 
 static bool slot_row_needs_scratch(
-    wui_tk_rect2i grid_rect, int32_t grid_w, int32_t row_y, int32_t ch,
+    wui_tk_rect2i grid_rect, int32_t grid_w, int64_t row_y, int32_t ch,
     wui_tk_rect2i clip, wui_tk_vec2i canvas) {
     return grid_rect.x < 0 ||
            (int64_t)grid_rect.x + grid_w > canvas.x ||
            row_y < clip.y ||
-           (int64_t)row_y + ch > (int64_t)clip.y + clip.height;
+           row_y + ch > (int64_t)clip.y + clip.height;
 }
 
 static int32_t slot_render_clipped_row(
@@ -1064,18 +1069,22 @@ static int32_t slot_render_clipped_row(
         *out_failed = true;
         return 0;
     }
-    int32_t row_y = grid_rect.y + job->row * base_rf->ch;
-    int32_t y0 = wui_tk_max_i32(row_y, clip.y);
-    int32_t y1 = wui_tk_min_i32(row_y + base_rf->ch, clip.y + clip.height);
-    int32_t x0 = wui_tk_max_i32(grid_rect.x + wui_tk_max_i32(job->x0, 0), clip.x);
-    int32_t x1 = wui_tk_min_i32(
-        grid_rect.x + wui_tk_min_i32(job->x1, grid_w), clip.x + clip.width);
-    if (x0 < x1 && y0 < y1) {
-        size_t copy_bytes = (size_t)(x1 - x0) * sizeof(*px);
-        for (int32_t y = y0; y < y1; y++) {
+    int64_t row_y = (int64_t)grid_rect.y + (int64_t)job->row * base_rf->ch;
+    int64_t clip_y1 = (int64_t)clip.y + clip.height;
+    int64_t clip_x1 = (int64_t)clip.x + clip.width;
+    int64_t y0_64 = row_y > clip.y ? row_y : clip.y;
+    int64_t y1_64 = row_y + base_rf->ch < clip_y1 ? row_y + base_rf->ch : clip_y1;
+    int64_t jx0 = (int64_t)grid_rect.x + wui_tk_max_i32(job->x0, 0);
+    int64_t jx1 = (int64_t)grid_rect.x + wui_tk_min_i32(job->x1, grid_w);
+    int64_t x0_64 = jx0 > clip.x ? jx0 : clip.x;
+    int64_t x1_64 = jx1 < clip_x1 ? jx1 : clip_x1;
+    if (x0_64 < x1_64 && y0_64 < y1_64) {
+        size_t copy_bytes = (size_t)(x1_64 - x0_64) * sizeof(*px);
+        size_t src_x = (size_t)(x0_64 - grid_rect.x);
+        for (int64_t y = y0_64; y < y1_64; y++) {
             const uint32_t *src =
-                gr->slot_scratch + (size_t)(y - row_y) * (size_t)grid_w + (size_t)(x0 - grid_rect.x);
-            uint32_t *dst = px + (size_t)y * (size_t)stride + (size_t)x0;
+                gr->slot_scratch + (size_t)(y - row_y) * (size_t)grid_w + src_x;
+            uint32_t *dst = px + (size_t)y * (size_t)stride + (size_t)x0_64;
             memcpy(dst, src, copy_bytes);
         }
     }
@@ -1216,8 +1225,10 @@ static bool slot_paint_region(
     }
 
     int32_t grid_w = gv->rect.width;
-    int32_t x0 = wui_tk_max_i32(0, fill.x - gv->rect.x);
-    int32_t x1 = wui_tk_min_i32(grid_w, fill.x + fill.width - gv->rect.x);
+    int64_t x0_64 = (int64_t)fill.x - gv->rect.x;
+    int64_t x1_64 = (int64_t)fill.x + fill.width - gv->rect.x;
+    int32_t x0 = x0_64 <= 0 ? 0 : (x0_64 >= grid_w ? grid_w : (int32_t)x0_64);
+    int32_t x1 = x1_64 <= 0 ? 0 : (x1_64 >= grid_w ? grid_w : (int32_t)x1_64);
     if (x0 >= x1) {
         return true;
     }
@@ -1237,7 +1248,7 @@ static bool slot_paint_region(
     long cells = 0;
 
     for (int32_t row = r0; row < r1; row++) {
-        int32_t row_y = gv->rect.y + row * ch;
+        int64_t row_y = (int64_t)gv->rect.y + (int64_t)row * ch;
         int reach = full_x ? 0
                   : (have_reach ? (int)sh->surface.reach[row - sh->r0] : grid_w);
         struct wui_tk_raster_job job = {
@@ -1289,13 +1300,14 @@ static bool slot_paint_region(
             gr->cache_workers, n_cache);
         /* Anchor origin at the first direct row so pointer math stays within fb->pixels. */
         int32_t origin_row0 = gr->jobs[0].row;
+        int64_t origin_y = (int64_t)gv->rect.y + (int64_t)origin_row0 * ch;
         struct wui_tk_raster_frame rf = {
             .font = gfont,
             .grid = gv,
             .decor = decor,
             .cache = klass,
             .font_version = font_version,
-            .origin = px + (size_t)(gv->rect.y + origin_row0 * ch) * (size_t)stride + gv->rect.x,
+            .origin = px + (size_t)origin_y * (size_t)stride + (size_t)gv->rect.x,
             .stride = stride,
             .cw = cw,
             .ch = ch,
@@ -1397,7 +1409,8 @@ static bool rect_contains_rect(wui_tk_rect2i outer, wui_tk_rect2i inner) {
 }
 
 static bool slot_update_incremental(
-    struct wui_tk_grid_renderer *gr, const wui_tk_grid_frame *frame,
+    struct wui_tk_grid_renderer *gr, const wui_tk_cpu_image_source *images,
+    const wui_tk_grid_frame *frame,
     const struct slot_entry *entry, struct slot_history *sh,
     uint32_t *px, wui_tk_vec2i canvas, int32_t stride,
     struct slot_cb_ctx *cb_ctx, wui_tk_damage *out_damage) {
@@ -1421,8 +1434,17 @@ static bool slot_update_incremental(
         return false;
     }
 
+    int64_t ag_y = (int64_t)gv->rect.y + (int64_t)r0 * ch;
+    int64_t ag_h = (int64_t)vis_rows * ch;
+    if (ag_y < INT32_MIN || ag_y > INT32_MAX || ag_h < 0 || ag_h > INT32_MAX) {
+        if (sh) {
+            wui_tk_grid_surface_invalidate(&sh->surface);
+            sh->has_meta = false;
+        }
+        return false;
+    }
     wui_tk_rect2i aligned_grid = wui_tk_rect2i_make(
-        gv->rect.x, gv->rect.y + r0 * ch, gv->rect.width, vis_rows * ch);
+        gv->rect.x, (int32_t)ag_y, gv->rect.width, (int32_t)ag_h);
     wui_tk_grid_surface_key key = slot_surface_key_make(
         canvas, gv, entry->slot_clip, gfont, cw, ch, frame->base);
     bool key_ok = sh && sh->has_meta && sh->surface.valid &&
@@ -1440,8 +1462,8 @@ static bool slot_update_incremental(
     wui_tk_damage empty_ui = {0};
     wui_tk_plan_input in = {
         .canvas = wui_tk_vec2i_make(
-            wui_tk_max_i32(canvas.x, aligned_grid.x + aligned_grid.width),
-            wui_tk_max_i32(canvas.y, aligned_grid.y + aligned_grid.height)),
+            wui_tk_max_i32(canvas.x, wui_tk_sat_i32((int64_t)aligned_grid.x + aligned_grid.width)),
+            wui_tk_max_i32(canvas.y, wui_tk_sat_i32((int64_t)aligned_grid.y + aligned_grid.height))),
         .grid = aligned_grid,
         .old_keys = sh ? sh->surface.keys : NULL,
         .new_keys = gr->keys,
@@ -1456,7 +1478,9 @@ static bool slot_update_incremental(
         .moves = gr->moves,
         .windows = gr->windows,
     };
-    if (in.grid.x < 0 || in.grid.y < 0) {
+    if (in.grid.x < 0 || in.grid.y < 0 ||
+        (int64_t)aligned_grid.x + aligned_grid.width > INT32_MAX ||
+        (int64_t)aligned_grid.y + aligned_grid.height > INT32_MAX) {
         in.invalid = true;
     }
     wui_tk_grid_plan_frame(&in, &out);
@@ -1489,7 +1513,7 @@ static bool slot_update_incremental(
 
     int32_t grid_w = gv->rect.width;
     bool can_move = gv->rect.x >= 0 && (int64_t)gv->rect.x + grid_w <= canvas.x &&
-                    fill.x <= gv->rect.x && fill.x + fill.width >= gv->rect.x + grid_w;
+                    fill.x <= gv->rect.x && (int64_t)fill.x + fill.width >= (int64_t)gv->rect.x + grid_w;
     if (out.n_moves > 0) {
         if (!can_move) {
             for (int32_t i = 0; i < vis_rows; i++) {
@@ -1509,11 +1533,12 @@ static bool slot_update_incremental(
         } else {
             /* Only move rows whose source and destination both fit vertically inside fill. */
             int32_t full_r0 = 0;
-            while (full_r0 < vis_rows && aligned_grid.y + full_r0 * ch < fill.y) {
+            while (full_r0 < vis_rows && (int64_t)aligned_grid.y + (int64_t)full_r0 * ch < fill.y) {
                 full_r0++;
             }
             int32_t full_r1 = vis_rows;
-            while (full_r1 > full_r0 && aligned_grid.y + full_r1 * ch > fill.y + fill.height) {
+            while (full_r1 > full_r0 &&
+                   (int64_t)aligned_grid.y + (int64_t)full_r1 * ch > (int64_t)fill.y + fill.height) {
                 full_r1--;
             }
             int32_t n_kept = 0;
@@ -1560,8 +1585,10 @@ static bool slot_update_incremental(
         run_moves(gr, px, stride, aligned_grid, ch, out.moves, out.n_moves, moved_bytes);
     }
 
-    int32_t x0 = wui_tk_max_i32(0, fill.x - gv->rect.x);
-    int32_t x1 = wui_tk_min_i32(grid_w, fill.x + fill.width - gv->rect.x);
+    int64_t x0_64 = (int64_t)fill.x - gv->rect.x;
+    int64_t x1_64 = (int64_t)fill.x + fill.width - gv->rect.x;
+    int32_t x0 = x0_64 <= 0 ? 0 : (x0_64 >= grid_w ? grid_w : (int32_t)x0_64);
+    int32_t x1 = x1_64 <= 0 ? 0 : (x1_64 >= grid_w ? grid_w : (int32_t)x1_64);
     bool full_x = (x0 == 0 && x1 == grid_w);
 
     int n_direct = 0;
@@ -1588,7 +1615,7 @@ static bool slot_update_incremental(
             gr->reach[i] = sh->surface.reach[out.rows[i].src];
             continue;
         }
-        int32_t row_y = gv->rect.y + row * ch;
+        int64_t row_y = (int64_t)gv->rect.y + (int64_t)row * ch;
         struct wui_tk_raster_job job = { .row = row, .x0 = x0, .x1 = x1 };
         if (slot_row_needs_scratch(gv->rect, grid_w, row_y, ch, fill, canvas)) {
             bool failed = false;
@@ -1621,7 +1648,7 @@ static bool slot_update_incremental(
         if (wx0 >= wx1) {
             continue;
         }
-        int32_t row_y = gv->rect.y + row * ch;
+        int64_t row_y = (int64_t)gv->rect.y + (int64_t)row * ch;
         struct wui_tk_raster_job job = {
             .row = row, .x0 = wx0, .x1 = wx1, .reach = sh->surface.reach[src],
         };
@@ -1660,13 +1687,14 @@ static bool slot_update_incremental(
             gr->cache_workers, n_cache);
         /* Anchor origin at the first direct row so pointer math stays within fb->pixels. */
         int32_t origin_row0 = gr->jobs[0].row;
+        int64_t origin_y = (int64_t)gv->rect.y + (int64_t)origin_row0 * ch;
         struct wui_tk_raster_frame rf = {
             .font = gfont,
             .grid = gv,
             .decor = rf_clip.decor,
             .cache = klass,
             .font_version = key.font_version,
-            .origin = px + (size_t)(gv->rect.y + origin_row0 * ch) * (size_t)stride + gv->rect.x,
+            .origin = px + (size_t)origin_y * (size_t)stride + (size_t)gv->rect.x,
             .stride = stride,
             .cw = cw,
             .ch = ch,
@@ -1701,7 +1729,7 @@ static bool slot_update_incremental(
         wui_tk_damage_add(out_damage, entry->slot_clip);
         if (has_overlay) {
             wui_tk_render_scene_cpu_clipped_ex(
-                frame->ui, gr->fonts, &frame->ui_font, NULL, px, canvas.x, canvas.y, stride,
+                frame->ui, gr->fonts, &frame->ui_font, images, px, canvas.x, canvas.y, stride,
                 entry->slot_clip, entry->op_index + 1u, slot_draw_cb, cb_ctx);
         }
     } else {
@@ -1715,14 +1743,16 @@ static bool slot_update_incremental(
                 end++;
             }
             wui_tk_rect2i band = wui_tk_rect2i_intersect(
-                wui_tk_rect2i_make(aligned_grid.x, aligned_grid.y + r * ch,
-                                   aligned_grid.width, (end - r) * ch),
+                wui_tk_rect2i_make(aligned_grid.x,
+                                   wui_tk_sat_i32((int64_t)aligned_grid.y + (int64_t)r * ch),
+                                   aligned_grid.width,
+                                   wui_tk_sat_i32((int64_t)(end - r) * ch)),
                 entry->slot_clip);
             if (!wui_tk_rect2i_is_empty(band)) {
                 wui_tk_damage_add(out_damage, band);
                 if (has_overlay) {
                     wui_tk_render_scene_cpu_clipped_ex(
-                        frame->ui, gr->fonts, &frame->ui_font, NULL, px, canvas.x, canvas.y, stride,
+                        frame->ui, gr->fonts, &frame->ui_font, images, px, canvas.x, canvas.y, stride,
                         band, entry->op_index + 1u, slot_draw_cb, cb_ctx);
                 }
             }
@@ -1742,7 +1772,8 @@ static bool slot_update_incremental(
 }
 
 static wui_tk_grid_result grid_draw_exec_slots(
-    struct wui_tk_grid_renderer *gr, wui_tk_framebuffer *fb,
+    struct wui_tk_grid_renderer *gr, const wui_tk_cpu_image_source *images,
+    wui_tk_framebuffer *fb,
     struct grid_history *gh, const wui_tk_grid_frame *frame, uint64_t ufont_version) {
     const wui_tk_vec2i canvas = fb->size;
     const int32_t stride = canvas.x;
@@ -1912,7 +1943,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
             continue;
         }
         struct slot_history *sh = gh ? grid_slot_history_of(gh, e->slot) : NULL;
-        if (!slot_update_incremental(gr, frame, e, sh, px, canvas, stride, &cb_ctx, &res.damage)) {
+        if (!slot_update_incremental(gr, images, frame, e, sh, px, canvas, stride, &cb_ctx, &res.damage)) {
             cb_ctx.failed = true;
         }
     }
@@ -1926,7 +1957,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
                               rect_contains_rect(q, canvas_rect);
         fill_rect(gr, px, stride, q, frame->base);
         wui_tk_render_scene_cpu_clipped_ex(
-            scene, gr->fonts, &frame->ui_font, NULL, px, canvas.x, canvas.y, stride, q,
+            scene, gr->fonts, &frame->ui_font, images, px, canvas.x, canvas.y, stride, q,
             0u, slot_draw_cb, &cb_ctx);
         wui_tk_damage_add(&res.damage, q);
     }
@@ -1951,8 +1982,15 @@ static wui_tk_grid_result grid_draw_exec_slots(
             sh->has_meta = false;
             continue;
         }
+        int64_t ag_y = (int64_t)gv->rect.y + (int64_t)r0 * ch;
+        int64_t ag_h = (int64_t)vis_rows * ch;
+        if (ag_y < INT32_MIN || ag_y > INT32_MAX || ag_h < 0 || ag_h > INT32_MAX) {
+            wui_tk_grid_surface_invalidate(&sh->surface);
+            sh->has_meta = false;
+            continue;
+        }
         wui_tk_rect2i aligned_grid = wui_tk_rect2i_make(
-            gv->rect.x, gv->rect.y + r0 * ch, gv->rect.width, vis_rows * ch);
+            gv->rect.x, (int32_t)ag_y, gv->rect.width, (int32_t)ag_h);
         wui_tk_grid_surface_key key = slot_surface_key_make(
             canvas, gv, e->slot_clip, gfont, cw, ch, frame->base);
         for (int32_t r = 0; r < vis_rows; r++) {
@@ -1965,7 +2003,8 @@ static wui_tk_grid_result grid_draw_exec_slots(
         if (e->covered_by_ui) {
             bool had_exact_reach = ((ui_dmg.count == 1 && ui_all) ||
                                     (ui_dmg.count > 0 && rect_contains_rect(ui_dmg.rects[0], canvas_rect))) &&
-                                   fill.x <= gv->rect.x && fill.x + fill.width >= gv->rect.x + gv->rect.width;
+                                   fill.x <= gv->rect.x &&
+                                   (int64_t)fill.x + fill.width >= (int64_t)gv->rect.x + gv->rect.width;
             if (!had_exact_reach) {
                 for (int32_t r = 0; r < vis_rows; r++) {
                     sh->surface.reach[r] =
@@ -2022,7 +2061,11 @@ static inline bool grid_font_eq(wui_tk_grid_font a, wui_tk_grid_font b) {
 
 wui_tk_grid_result wui_tk_grid_draw_exec(
     wui_tk_renderer *r, struct wui_tk_grid_renderer *gr,
+    const struct wui_tk_cpu_image_source *images,
     wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame) {
+#ifndef WUI_TK_ENABLE_CPU_RENDER
+    (void)images;
+#endif
     if (!r || !gr || !fb || !frame) {
         return (wui_tk_grid_result){0};
     }
@@ -2047,10 +2090,6 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     wui_tk_grid_font gdesc = grid_view ? grid_view->font : (wui_tk_grid_font){0};
     wui_tk_font_instance *gfont = wui_tk_grid_font_resolve(
         gr->fonts, grid_view ? &grid_view->font : NULL);
-    bool same_ui_font = !frame->ui || grid_font_eq(frame->ui_font, gdesc);
-    wui_tk_font_instance *ufont = same_ui_font
-        ? gfont
-        : wui_tk_grid_font_resolve(gr->fonts, &frame->ui_font);
 
     wui_tk_rect2i grid = grid_view ? grid_view->rect : (wui_tk_rect2i){0};
     int cw = 0, ch = 0, cols = 0, rows = 0;
@@ -2070,6 +2109,45 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         grid = (wui_tk_rect2i){0};
         grid_view = NULL;
     }
+
+    /* Dispatch to the GPU grid renderer before running CPU planning, row-key hashing,
+     * and UI ink scanning so GPU-presented frames skip all unused CPU planning work. */
+    if (gpu_first) {
+        (void)wui_tk_renderer_start_gpu(r);
+        wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
+        wui_tk_renderer_sync_gpu_images(r);
+        wui_tk_gpu_grid_frame gf = {
+            .fonts = gr->fonts,
+            .grid = grid_view,
+            .graphics = frame->graphics,
+            .behind_text = frame->behind_text,
+            .behind_cells = frame->behind_cells,
+            .ui = frame->ui,
+            .ui_font = frame->ui_font,
+            .ui_damage = frame->ui_damage,
+            .base = frame->base,
+            .repaint = frame->repaint,
+            .grid_slots = frame->grid_slots,
+            .grid_slot_count = frame->grid_slot_count,
+        };
+        switch (wui_tk_gpu_draw_grid_frame(gpu, fb, s, &gf)) {
+        case WUI_TK_GPU_GRID_PRESENTED: {
+            wui_tk_grid_surface_invalidate(s);
+            wui_tk_grid_result res = result_all(canvas);
+            res.presented = true;
+            return res;
+        }
+        case WUI_TK_GPU_GRID_DROPPED:
+            return (wui_tk_grid_result){0};
+        case WUI_TK_GPU_GRID_UNUSED:
+            break;
+        }
+    }
+
+    bool same_ui_font = !frame->ui || grid_font_eq(frame->ui_font, gdesc);
+    wui_tk_font_instance *ufont = same_ui_font
+        ? gfont
+        : wui_tk_grid_font_resolve(gr->fonts, &frame->ui_font);
 
     wui_tk_grid_surface_key key = { .canvas = canvas, .base = frame->base };
     if (has_grid) {
@@ -2142,37 +2220,6 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     };
     wui_tk_grid_plan_frame(&in, &out);
 
-    if (gpu_first) {
-        (void)wui_tk_renderer_start_gpu(r);
-        wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
-        wui_tk_gpu_grid_frame gf = {
-            .fonts = gr->fonts,
-            .grid = grid_view,
-            .graphics = frame->graphics,
-            .behind_text = frame->behind_text,
-            .behind_cells = frame->behind_cells,
-            .ui = frame->ui,
-            .ui_font = frame->ui_font,
-            .ui_damage = frame->ui_damage,
-            .base = frame->base,
-            .repaint = frame->repaint,
-            .grid_slots = frame->grid_slots,
-            .grid_slot_count = frame->grid_slot_count,
-        };
-        switch (wui_tk_gpu_draw_grid_frame(gpu, fb, s, &gf)) {
-        case WUI_TK_GPU_GRID_PRESENTED: {
-            wui_tk_grid_surface_invalidate(s);
-            wui_tk_grid_result res = result_all(canvas);
-            res.presented = true;
-            return res;
-        }
-        case WUI_TK_GPU_GRID_DROPPED:
-            return (wui_tk_grid_result){0};
-        case WUI_TK_GPU_GRID_UNUSED:
-            break;
-        }
-    }
-
 #ifndef WUI_TK_ENABLE_CPU_RENDER
     wui_tk_grid_surface_invalidate(s);
     return result_all(canvas);
@@ -2182,7 +2229,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         return result_all(canvas);
     }
     if (!has_grid && frame->grid_slots && frame->grid_slot_count > 0u && scene_draws) {
-        wui_tk_grid_result res = grid_draw_exec_slots(gr, fb, gh, frame, ufont_version);
+        wui_tk_grid_result res = grid_draw_exec_slots(gr, images, fb, gh, frame, ufont_version);
         if (fb->drawable || fb->acquire) {
             (void)wui_tk_renderer_start_gpu(r);
             wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
@@ -2251,8 +2298,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     if (underlay) {
         fill_rect(gr, px, stride, grid, grid_view->default_bg);
         if (behind_cells) {
-            wui_tk_render_scene_cpu_clipped(
-                frame->behind_cells, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
+            wui_tk_render_scene_cpu_clipped_ex(
+                frame->behind_cells, gr->fonts, &frame->ui_font, images,
+                px, canvas.x, canvas.y, stride, grid, 0u, NULL, NULL);
         }
         reserve_walk(gr, grid_view->cells.x);
         struct background_walk bg = {
@@ -2266,8 +2314,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         };
         paint_cell_backgrounds(&bg, grid_view, gfont, cols, rows);
         if (behind_text) {
-            wui_tk_render_scene_cpu_clipped(
-                frame->behind_text, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
+            wui_tk_render_scene_cpu_clipped_ex(
+                frame->behind_text, gr->fonts, &frame->ui_font, images,
+                px, canvas.x, canvas.y, stride, grid, 0u, NULL, NULL);
         }
     } else if (out.all) {
         fill_rect(gr, px, stride, margin, has_grid ? grid_view->default_bg : frame->base);
@@ -2334,8 +2383,13 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
             wui_tk_glyph_cache_set_parallel(gr->fonts, false);
         }
         if (atomic_load_explicit(&ph.failed, memory_order_relaxed)) {
-            /* A failed row buffer left rows unpainted; keep the history
-             * incomplete so the next frame repaints them. */
+            /* Publish any claimed cache slots and flush glyph frame state before
+             * aborting so failed frames never leak cell-cache capacity. */
+            if (!serial) {
+                wui_tk_raster_workers_balance(gr->workers, gr->n_workers);
+            }
+            wui_tk_cell_cache_publish(gr->cache, klass, gr->cache_workers, n_cache);
+            wui_tk_glyph_cache_flush_frame(gr->fonts);
             wui_tk_grid_surface_invalidate(s);
             return result_all(canvas);
         }
@@ -2362,8 +2416,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     }
 
     if (graphics_ok) {
-        wui_tk_render_scene_cpu_clipped(
-            graphics, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, grid);
+        wui_tk_render_scene_cpu_clipped_ex(
+            graphics, gr->fonts, &frame->ui_font, images,
+            px, canvas.x, canvas.y, stride, grid, 0u, NULL, NULL);
     }
     wui_tk_rect2i bounds = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
     if (scene_draws && scene->scope_count > 0u) {
@@ -2383,8 +2438,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         fill_outside(gr, px, stride, q, grid, frame->base);
         wui_tk_rect2i p = wui_tk_rect2i_intersect(q, bounds);
         if (scene_draws && !wui_tk_rect2i_is_empty(p)) {
-            wui_tk_render_scene_cpu_clipped(
-                scene, gr->fonts, &frame->ui_font, px, canvas.x, canvas.y, stride, p);
+            wui_tk_render_scene_cpu_clipped_ex(
+                scene, gr->fonts, &frame->ui_font, images,
+                px, canvas.x, canvas.y, stride, p, 0u, NULL, NULL);
         }
     }
 
@@ -2424,7 +2480,7 @@ bool wui_tk_grid_cursor_band_exec(
 #else
     if (!gr || !grid || !grid->ops || !out || !out_w || !out_h ||
         span_cols < 1 || span_cols > 2 || span_begin < 0 ||
-        span_begin + span_cols > grid->cells.x || row < 0 || row >= grid->cells.y ||
+        (int64_t)span_begin + span_cols > grid->cells.x || row < 0 || row >= grid->cells.y ||
         (grid->ops->line_size && grid->ops->line_size(grid->source, row) != WUI_TK_LINE_SINGLE)) {
         return false;
     }
@@ -2437,9 +2493,25 @@ bool wui_tk_grid_cursor_band_exec(
         return false;
     }
     const int cw = m->cell_w, ch = m->cell_h;
-    const int x0 = span_begin * cw, width = span_cols * cw;
+    int64_t x0_64 = (int64_t)span_begin * cw;
+    int64_t width_64 = (int64_t)span_cols * cw;
+    int64_t total_w_64 = (int64_t)grid->cells.x * cw;
+    if (x0_64 < 0 || width_64 <= 0 || total_w_64 <= 0 ||
+        x0_64 > INT32_MAX || width_64 > INT32_MAX || total_w_64 > INT32_MAX ||
+        x0_64 + width_64 > INT32_MAX) {
+        return false;
+    }
+    const int x0 = (int)x0_64;
+    const int width = (int)width_64;
+    if ((size_t)width > SIZE_MAX / (size_t)ch) {
+        return false;
+    }
     size_t need = (size_t)width * (size_t)ch;
-    if (need > max_px) {
+    if (need > max_px || (size_t)x0 > SIZE_MAX - need) {
+        return false;
+    }
+    size_t band_px = (size_t)x0 + need;
+    if (band_px > SIZE_MAX / sizeof(*gr->cursor_band)) {
         return false;
     }
 
@@ -2454,7 +2526,6 @@ bool wui_tk_grid_cursor_band_exec(
             memset(gr->cursor_worker, 0, bytes);
         }
     }
-    size_t band_px = (size_t)x0 + need;
     if (band_px > gr->cursor_band_px) {
         uint32_t *band = (uint32_t *)realloc(gr->cursor_band, band_px * sizeof(*band));
         if (band) {
@@ -2476,7 +2547,7 @@ bool wui_tk_grid_cursor_band_exec(
         .cw = cw,
         .ch = ch,
         .cols = grid->cells.x,
-        .width = grid->cells.x * cw,
+        .width = (int)total_w_64,
         .row0 = row,
     };
     struct wui_tk_raster_job job = {

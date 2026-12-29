@@ -11,13 +11,18 @@
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
 struct wui_tk_grid_renderer;
+struct wui_tk_cpu_image_source;
 
 struct wui_tk_grid_renderer *wui_tk_grid_renderer_create(
     wui_tk_font_session *fonts, int isa, int cpu_threads, ptrdiff_t cache_bytes);
 void wui_tk_grid_renderer_destroy(struct wui_tk_grid_renderer *gr);
 
+/* Syncs live renderer images to r->gpu before a GPU grid draw. */
+void wui_tk_renderer_sync_gpu_images(wui_tk_renderer *r);
+
 wui_tk_grid_result wui_tk_grid_draw_exec(
     wui_tk_renderer *r, struct wui_tk_grid_renderer *gr,
+    const struct wui_tk_cpu_image_source *images,
     wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame);
 
 bool wui_tk_grid_cursor_band_exec(

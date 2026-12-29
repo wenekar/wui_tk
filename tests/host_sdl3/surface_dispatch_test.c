@@ -451,6 +451,30 @@ static void test_window_focus_resize_scale_and_file_drop(void) {
     wui_tk_widget_destroy(&root);
 }
 
+static void test_nonfinite_coords_and_resize_pacer_overflow(void) {
+    wui_tk_ui_event out = {0};
+    SDL_Event ev = { .motion = { .type = SDL_EVENT_MOUSE_MOTION, .x = NAN, .y = INFINITY } };
+    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
+    assert(out.data.pointer.pos.x == 0 && out.data.pointer.pos.y == 0);
+
+    ev.motion.x = 1e30f;
+    ev.motion.y = -1e30f;
+    assert(wui_tk_host_sdl3_translate_ui_event(&ev, &out));
+    assert(out.data.pointer.pos.x == INT32_MAX && out.data.pointer.pos.y == INT32_MIN);
+
+    wui_tk_resize_pacer pacer = { .frame_cost_ns = UINT64_MAX };
+    assert(!wui_tk_resize_pacer_has_budget(&pacer, UINT64_C(16666667)));
+    pacer.has_cutoff = 1u;
+    pacer.cutoff_ns = UINT64_MAX;
+    assert(wui_tk_resize_pacer_wait_ms(&pacer, 0u) == INT32_MAX);
+
+    wui_tk_resize_timing timing = {
+        .period_ns = UINT64_C(16666667),
+        .presented_ns = UINT64_MAX,
+    };
+    assert(wui_tk_resize_timing_is_fresh(timing, UINT64_MAX - 100u));
+}
+
 int main(void) {
     test_null_and_unmapped_events();
     test_pointer_dpr_clicks_and_modifiers();
@@ -458,6 +482,7 @@ int main(void) {
     test_mouse_wheel_diagonal_and_nan();
     test_keyboard_keypad_deferred_text_and_ime();
     test_window_focus_resize_scale_and_file_drop();
+    test_nonfinite_coords_and_resize_pacer_overflow();
     wui_tk_ui_shutdown();
     puts("PASS: host_sdl3 surface dispatch tests");
     return 0;

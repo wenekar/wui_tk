@@ -299,6 +299,21 @@ static void test_validate_and_copy(void) {
     wui_tk_options_destroy(&SPEC, &dst);
 }
 
+static void test_long_env_prefix_and_null_guards(void) {
+    wui_tk_opts_spec long_spec = SPEC;
+    long_spec.env_prefix =
+        "VERY_LONG_ENV_PREFIX_EXCEEDING_SIXTY_FOUR_BYTES_0123456789_ABCDEFGHIJKLMN_";
+    struct cfg c;
+    char *cfg_path = NULL;
+    char *argv[] = { "options-test", "--config", "NONE" };
+    assert(wui_tk_options_load(&long_spec, &c, 3, argv, &cfg_path) == 0);
+    assert(c.size == 800);
+    assert(!wui_tk_options_format(&long_spec, &c, "size", NULL, 16));
+    assert(!wui_tk_options_save(&long_spec, &c, "/nonexistent/path", NULL, 1));
+    wui_tk_options_destroy(&long_spec, &c);
+    free(cfg_path);
+}
+
 int main(void) {
     assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-tk-options-test-XXXXXX"));
     test_defaults_and_args();
@@ -310,6 +325,7 @@ int main(void) {
     test_default_file_is_created();
     test_listing_and_choices();
     test_validate_and_copy();
+    test_long_env_prefix_and_null_guards();
     rmdir(dir);
     puts("PASS: options load, save, and listing");
     return 0;

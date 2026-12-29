@@ -309,7 +309,7 @@ wui_tk_status wui_tk_widget_set_tooltip_str(wui_tk_widget *widget, wui_tk_str te
     }
     size_t len = text.data ? text.len : 0u;
     const char *old = widget->impl.tooltip;
-    if (old ? (strlen(old) == len && memcmp(old, text.data, len) == 0) : len == 0u) {
+    if (old ? (strlen(old) == len && (len == 0u || memcmp(old, text.data, len) == 0)) : len == 0u) {
         return WUI_TK_OK;
     }
     char *copy = NULL;
@@ -1270,7 +1270,8 @@ static wui_tk_rect2i placed_rect(const wui_tk_widget *child, wui_tk_rect2i bound
         wui_tk_vec2i at = wui_tk_vec2i_make(
             p->anchor.x,
             wui_tk_sat_i32((int64_t)p->anchor.y + p->anchor.height));
-        return wui_tk_anchor_place_below(at, size, p->gap, p->anchor.y - p->gap, bounds);
+        return wui_tk_anchor_place_below(
+            at, size, p->gap, wui_tk_sat_i32((int64_t)p->anchor.y - p->gap), bounds);
     }
     case WUI_TK_PLACE_RIGHT: {
         wui_tk_vec2i at = wui_tk_vec2i_sub(
@@ -1279,22 +1280,34 @@ static wui_tk_rect2i placed_rect(const wui_tk_widget *child, wui_tk_rect2i bound
                 p->anchor.y),
             wui_tk_rect2i_pos(bounds));
         wui_tk_rect2i r = wui_tk_anchor_place_right(
-            at, size, p->gap, p->anchor.x - bounds.x - p->gap, wui_tk_rect2i_size(bounds));
+            at, size, p->gap,
+            wui_tk_sat_i32((int64_t)p->anchor.x - bounds.x - p->gap),
+            wui_tk_rect2i_size(bounds));
         return wui_tk_rect2i_translate(r, wui_tk_rect2i_pos(bounds));
     }
     case WUI_TK_PLACE_AT:
         return wui_tk_rect2i_make(
-            clamp_axis(p->anchor.x, bounds.x, end.x - size.x),
-            clamp_axis(p->anchor.y, bounds.y, end.y - size.y),
+            clamp_axis(p->anchor.x, bounds.x, wui_tk_sat_i32((int64_t)end.x - size.x)),
+            clamp_axis(p->anchor.y, bounds.y, wui_tk_sat_i32((int64_t)end.y - size.y)),
             size.x,
             size.y);
     case WUI_TK_PLACE_CENTER: {
-        int32_t free_h = bounds.height - size.y;
-        int32_t top = (int32_t)((float)free_h * p->y_fraction);
-        top = clamp_axis(top, p->gap, free_h - p->gap);
+        int64_t free_h = (int64_t)bounds.height - size.y;
+        double raw_top = (double)free_h * (double)p->y_fraction;
+        int32_t top = 0;
+        if (isfinite(raw_top)) {
+            if (raw_top >= (double)INT32_MAX) {
+                top = INT32_MAX;
+            } else if (raw_top <= (double)INT32_MIN) {
+                top = INT32_MIN;
+            } else {
+                top = (int32_t)raw_top;
+            }
+        }
+        top = clamp_axis(top, p->gap, wui_tk_sat_i32(free_h - p->gap));
         return wui_tk_rect2i_make(
-            bounds.x + (bounds.width - size.x) / 2,
-            bounds.y + (top > 0 ? top : 0),
+            wui_tk_sat_i32((int64_t)bounds.x + ((int64_t)bounds.width - size.x) / 2),
+            wui_tk_sat_i32((int64_t)bounds.y + (top > 0 ? top : 0)),
             size.x,
             size.y);
     }
@@ -1609,9 +1622,14 @@ uint64_t wui_tk_widget_animate_style(wui_tk_widget *widget, uint64_t now_ms) {
     uint64_t next = 0u;
     wui_tk_css_style *style = &widget->style;
     wui_tk_widget_style_anim *a = &widget->impl.style_anim;
-    uint32_t duration = ((style->has_flags & WUI_TK_CSS_HAS_TRANSITION_DURATION) != 0u &&
-                         style->transition_duration >= 1.0f)
-        ? (uint32_t)style->transition_duration : 0u;
+    uint32_t duration = 0u;
+    if ((style->has_flags & WUI_TK_CSS_HAS_TRANSITION_DURATION) != 0u &&
+        isfinite(style->transition_duration) &&
+        style->transition_duration >= 1.0f) {
+        duration = style->transition_duration >= 4294967296.0f
+            ? UINT32_MAX
+            : (uint32_t)style->transition_duration;
+    }
     if (duration == 0u) {
         a->valid = false;
         a->target_dirty = false;

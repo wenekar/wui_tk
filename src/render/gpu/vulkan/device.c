@@ -1097,6 +1097,10 @@ bool wui_tk_vk_buffer_ensure(wui_tk_gpu_context *ctx, wui_tk_vk_buffer *buf, siz
     }
     size_t cap = buf->capacity ? buf->capacity : 4096u;
     while (cap < bytes) {
+        if (cap > SIZE_MAX / 2u) {
+            cap = bytes;
+            break;
+        }
         cap *= 2u;
     }
     return vk_buffer_alloc(ctx, buf, cap, usage, false);
@@ -2059,7 +2063,11 @@ static bool map_image_format(uint32_t format, VkFormat *out_vk, uint32_t *out_bp
     }
 }
 
-static bool stage_image_pixels(wui_tk_vk_image_slot *slot, const wui_tk_image_desc *desc, uint32_t bpp) {
+static bool copy_image_pixels(
+    const wui_tk_image_desc *desc, uint32_t bpp, uint8_t **out_copy, size_t *out_bytes) {
+    if (bpp == 0u || (size_t)desc->width > SIZE_MAX / (size_t)bpp) {
+        return false;
+    }
     size_t row_bytes = (size_t)desc->width * (size_t)bpp;
     if (desc->height > 0u && row_bytes > SIZE_MAX / desc->height) {
         return false;
@@ -2085,6 +2093,17 @@ static bool stage_image_pixels(wui_tk_vk_image_slot *slot, const wui_tk_image_de
                 memcpy(copy + (size_t)y * row_bytes, desc->pixels.data + src_off, row_bytes);
             }
         }
+    }
+    *out_copy = copy;
+    *out_bytes = total;
+    return true;
+}
+
+static bool stage_image_pixels(wui_tk_vk_image_slot *slot, const wui_tk_image_desc *desc, uint32_t bpp) {
+    uint8_t *copy = NULL;
+    size_t total = 0u;
+    if (!copy_image_pixels(desc, bpp, &copy, &total)) {
+        return false;
     }
     free(slot->pending_pixels);
     slot->pending_pixels = copy;
@@ -2153,29 +2172,35 @@ wui_tk_status wui_tk_gpu_update_image(
         return WUI_TK_ERR_INVALID_ARG;
     }
 
+    uint8_t *staged = NULL;
+    size_t staged_bytes = 0u;
+    if (!copy_image_pixels(desc, bpp, &staged, &staged_bytes)) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+
     if (slot->width != desc->width || slot->height != desc->height || slot->format != vk_fmt) {
-        if (!wui_tk_vk_retire_image_resources(
-                ctx, ctx->submitted_serial, slot->image, slot->memory, slot->view, false)) {
-            return WUI_TK_ERR_OUT_OF_MEMORY;
-        }
-        slot->image = VK_NULL_HANDLE;
-        slot->memory = VK_NULL_HANDLE;
-        slot->view = VK_NULL_HANDLE;
         wui_tk_vk_image_slot fresh = {0};
         if (!wui_tk_vk_create_image_2d(
                 ctx, desc->width, desc->height, vk_fmt,
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &fresh)) {
-            slot->live = false;
+            free(staged);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
-        uint8_t *old_pending = slot->pending_pixels;
+        if (!wui_tk_vk_retire_image_resources(
+                ctx, ctx->submitted_serial, slot->image, slot->memory, slot->view, false)) {
+            wui_tk_vk_destroy_image_slot(ctx, &fresh);
+            free(staged);
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        free(slot->pending_pixels);
         *slot = fresh;
-        slot->pending_pixels = old_pending;
+    } else {
+        free(slot->pending_pixels);
     }
 
-    if (!stage_image_pixels(slot, desc, bpp)) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
+    slot->pending_pixels = staged;
+    slot->pending_bytes = staged_bytes;
+    slot->needs_upload = true;
     return WUI_TK_OK;
 }
 

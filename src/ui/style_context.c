@@ -304,9 +304,15 @@ static bool reserve_path(wui_tk_style_context *context, size_t count) {
     if (count <= context->path_cap) {
         return true;
     }
-    size_t cap = context->path_cap ? context->path_cap * 2u : 16u;
+    if (count > SIZE_MAX / sizeof(*context->path)) {
+        return false;
+    }
+    size_t cap = context->path_cap ? context->path_cap : 16u;
     while (cap < count) {
-        cap *= 2u;
+        cap = cap > SIZE_MAX / 2u ? count : cap * 2u;
+    }
+    if (cap > SIZE_MAX / sizeof(*context->path)) {
+        cap = count;
     }
     wui_tk_css_element *next = (wui_tk_css_element *)realloc(context->path, cap * sizeof(*next));
     if (!next) {
@@ -572,6 +578,9 @@ static void part_abort(const char *message) {
 }
 
 static bool part_table_grow(void) {
+    if (g_part_table.bucket_cap > UINT32_MAX / 2u) {
+        return false;
+    }
     uint32_t cap = g_part_table.bucket_cap ? g_part_table.bucket_cap * 2u : 64u;
     uint32_t *buckets = (uint32_t *)calloc(cap, sizeof(*buckets));
     if (!buckets) {
@@ -600,11 +609,16 @@ wui_tk_part_id wui_tk_part_intern(const char *name) {
             }
         }
     }
-    if ((g_part_table.count + 1u) * 2u > g_part_table.bucket_cap && !part_table_grow()) {
+    if (g_part_table.count >= UINT32_MAX / 2u ||
+        ((g_part_table.count + 1u) * 2u > g_part_table.bucket_cap && !part_table_grow())) {
         part_log("out of memory growing the UI part table");
         return 0u;
     }
     if (g_part_table.count == g_part_table.name_cap) {
+        if (g_part_table.name_cap > UINT32_MAX / 2u) {
+            part_log("out of memory growing the UI part names");
+            return 0u;
+        }
         uint32_t cap = g_part_table.name_cap ? g_part_table.name_cap * 2u : 32u;
         char **names = (char **)realloc(g_part_table.names, cap * sizeof(*names));
         if (!names) {

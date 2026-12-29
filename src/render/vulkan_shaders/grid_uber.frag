@@ -344,6 +344,10 @@ void emit_blended(vec4 src, uint blend, float rclip_cov)
 #else
     if (blend == BLEND_MULTIPLY) {
         out_color = mix(vec4(1.0, 1.0, 1.0, 0.0), src, rclip_cov);
+    } else if (blend == BLEND_NONE && push.rclip_count > 0u) {
+        /* Paired with PIPE_FB_BLEND_NONE_RCLIP (SRC_ALPHA / ONE_MINUS_SRC_ALPHA) so
+         * rounded-clip edge pixels blend smoothly over destination instead of darkening. */
+        out_color = vec4(src.rgb, rclip_cov);
     } else {
         out_color = src * rclip_cov;
     }

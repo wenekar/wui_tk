@@ -198,7 +198,7 @@ void *wui_tk_buf_new(wui_tk_font_session *session, uint8_t kind, uint32_t cap, s
     }
     h->kind = kind & 7u;
     h->cap = cap & ((1u << 29) - 1u);
-    if (kind == WUI_TK_BK_GLYPH_ARR) {
+    if (kind == WUI_TK_BK_GLYPH_ARR || kind == WUI_TK_BK_RUN_DATA) {
         memset(h + 1, 0, size);
     }
     return h + 1;
@@ -353,6 +353,9 @@ static void *glyph_slot_produce(uint32_t cp, uint16_t flags, void *old, void *ct
     wui_tk_font_instance *fi = NULL;
     uint8_t phase = 0u;
     glyph_fill_args(flags, ctx, &phase, &fi);
+    if (!fi) {
+        return NULL;
+    }
     wui_tk_glyph *g = (wui_tk_glyph *)old;
     if (!g) {
         g = (wui_tk_glyph *)wui_tk_buf_new(fi->session, WUI_TK_BK_GLYPH_ARR, 1u, sizeof(*g));
@@ -368,6 +371,9 @@ static void *glyph_slot_slow(uint32_t cp, uint16_t flags, void *ctx) {
     wui_tk_font_instance *fi = NULL;
     uint8_t phase = 0u;
     glyph_fill_args(flags, ctx, &phase, &fi);
+    if (!fi) {
+        return NULL;
+    }
     if (!phase) {
         return (void *)wui_tk_glyph_scratch_fill(fi, cp, flags);
     }

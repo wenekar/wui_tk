@@ -2821,7 +2821,8 @@ static bool ct_fit_cells(const wui_tk_font_session *session, const struct ct_ink
     }
     wui_tk_font_box fit = { left, wui_tk_font_thread_metrics.baseline + top, run_w, run_h };
     if (run_h > rows) {
-        fit.w = (run_w * rows / run_h > 0) ? (run_w * rows / run_h) : 1;
+        int64_t scaled_w = (int64_t)run_w * (int64_t)rows / run_h;
+        fit.w = scaled_w > 0 ? (int)scaled_w : 1;
         fit.h = rows;
         fit.x = (n_cells * cw - fit.w) / 2;
         fit.y = 0;
@@ -2850,11 +2851,13 @@ static bool ct_fit_cells(const wui_tk_font_session *session, const struct ct_ink
                 b->h > 0 ? b->h : 1
             };
         } else {
+            int64_t sw = (int64_t)b->w * (int64_t)fit.w / run_w;
+            int64_t sh = (int64_t)b->h * (int64_t)fit.h / run_h;
             dst = (wui_tk_font_box){
-                fit.x + (b->x - left) * fit.w / run_w,
-                fit.y + (b->y - top) * fit.h / run_h,
-                (b->w * fit.w / run_w > 0) ? (b->w * fit.w / run_w) : 1,
-                (b->h * fit.h / run_h > 0) ? (b->h * fit.h / run_h) : 1
+                (int)((int64_t)fit.x + ((int64_t)b->x - left) * (int64_t)fit.w / run_w),
+                (int)((int64_t)fit.y + ((int64_t)b->y - top) * (int64_t)fit.h / run_h),
+                sw > 0 ? (int)sw : 1,
+                sh > 0 ? (int)sh : 1
             };
         }
         if (dst.x < 0) {

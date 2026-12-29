@@ -140,6 +140,9 @@ static void copy_clipboard_str(
         wui_tk_yasl_window_copy(w, sel, stack);
         return;
     }
+    if (text.len == SIZE_MAX) {
+        return;
+    }
     char *heap = malloc(text.len + 1);
     if (!heap) {
         return;

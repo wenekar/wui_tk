@@ -9,6 +9,7 @@
 #include "host/yasl/watch_internal.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,31 +26,86 @@ static char *dup_cstr(const char *s) {
     return copy;
 }
 
+static uint64_t hash_cstr(const char *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static bool watch_hash_rehash(struct wui_tk_fs_watch *watch, size_t new_cap) {
+    if (new_cap == 0u || new_cap > SIZE_MAX / sizeof(*watch->hash_slots)) {
+        return false;
+    }
+    size_t *slots = calloc(new_cap, sizeof(*slots));
+    if (!slots) {
+        return false;
+    }
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0u; i < watch->change_count; i++) {
+        size_t pos = (size_t)hash_cstr(watch->changes[i].path) & mask;
+        while (slots[pos] != 0u) {
+            pos = (pos + 1u) & mask;
+        }
+        slots[pos] = i + 1u;
+    }
+    free(watch->hash_slots);
+    watch->hash_slots = slots;
+    watch->hash_cap = new_cap;
+    return true;
+}
+
 static void free_changes(struct wui_tk_fs_watch *watch) {
     for (size_t i = 0; i < watch->change_count; i++) {
         free(watch->changes[i].path);
     }
     watch->change_count = 0u;
+    if (watch->hash_slots) {
+        memset(watch->hash_slots, 0, watch->hash_cap * sizeof(*watch->hash_slots));
+    }
 }
 
 static void free_watch(struct wui_tk_fs_watch *watch) {
     free_changes(watch);
     free(watch->changes);
+    free(watch->hash_slots);
     free(watch);
 }
 
 void wui_tk_fs_watch_report(struct wui_tk_fs_watch *watch, const char *path, unsigned events) {
-    if (!events) {
+    if (!watch || !path || !events) {
         return;
     }
-    for (size_t i = 0; i < watch->change_count; i++) {
-        if (strcmp(watch->changes[i].path, path) == 0) {
-            watch->changes[i].events |= events;
-            return;
+    uint64_t h = hash_cstr(path);
+    if (watch->hash_slots && watch->hash_cap > 0u) {
+        size_t mask = watch->hash_cap - 1u;
+        size_t pos = (size_t)h & mask;
+        while (watch->hash_slots[pos] != 0u) {
+            size_t idx = watch->hash_slots[pos] - 1u;
+            if (strcmp(watch->changes[idx].path, path) == 0) {
+                watch->changes[idx].events |= events;
+                return;
+            }
+            pos = (pos + 1u) & mask;
+        }
+    } else {
+        for (size_t i = 0; i < watch->change_count; i++) {
+            if (strcmp(watch->changes[i].path, path) == 0) {
+                watch->changes[i].events |= events;
+                return;
+            }
         }
     }
     if (watch->change_count == watch->change_capacity) {
+        if (watch->change_capacity > SIZE_MAX / 2u) {
+            return;
+        }
         size_t capacity = watch->change_capacity ? watch->change_capacity * 2u : 8u;
+        if (capacity > SIZE_MAX / sizeof(*watch->changes)) {
+            return;
+        }
         struct wui_tk_fs_watch_change *grown =
             realloc(watch->changes, capacity * sizeof(*grown));
         if (!grown) {
@@ -62,10 +118,36 @@ void wui_tk_fs_watch_report(struct wui_tk_fs_watch *watch, const char *path, uns
     if (!copy) {
         return;
     }
-    watch->changes[watch->change_count++] = (struct wui_tk_fs_watch_change){
+    size_t idx = watch->change_count++;
+    watch->changes[idx] = (struct wui_tk_fs_watch_change){
         .path = copy,
         .events = events,
     };
+    if (watch->change_count > SIZE_MAX / 2u || watch->change_count * 2u >= watch->hash_cap) {
+        bool rehashed = false;
+        if (watch->change_count <= SIZE_MAX / 2u) {
+            size_t next_cap = watch->hash_cap ? watch->hash_cap : 16u;
+            while (next_cap <= watch->change_count * 2u && next_cap <= SIZE_MAX / 2u) {
+                next_cap *= 2u;
+            }
+            if (next_cap > watch->change_count) {
+                rehashed = watch_hash_rehash(watch, next_cap);
+            }
+        }
+        if (!rehashed) {
+            /* Fall back to linear dedup on OOM rather than leaving hash_slots stale or full. */
+            free(watch->hash_slots);
+            watch->hash_slots = NULL;
+            watch->hash_cap = 0u;
+        }
+    } else if (watch->hash_slots) {
+        size_t mask = watch->hash_cap - 1u;
+        size_t pos = (size_t)h & mask;
+        while (watch->hash_slots[pos] != 0u) {
+            pos = (pos + 1u) & mask;
+        }
+        watch->hash_slots[pos] = idx + 1u;
+    }
 }
 
 void wui_tk_fs_watch_flush(struct wui_tk_fs_watch *watch) {
@@ -87,6 +169,9 @@ void wui_tk_fs_watch_flush(struct wui_tk_fs_watch *watch) {
         free(watch->changes[i].path);
     }
     watch->change_count = 0u;
+    if (watch->hash_slots) {
+        memset(watch->hash_slots, 0, watch->hash_cap * sizeof(*watch->hash_slots));
+    }
     watch->delivering = false;
     if (watch->removed) {
         free_watch(watch);

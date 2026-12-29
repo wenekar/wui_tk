@@ -92,7 +92,7 @@ struct wui_tk_app {
     /* Time when the window host committed the newest tracked CPU frame. */
     uint64_t cpu_commit_ns;
     /* CPU frames that the window host tracks and has not reported yet. */
-    uint32_t cpu_outstanding;
+    _Atomic uint32_t cpu_outstanding;
     uint32_t present_caps;
     bool x11;
 #endif
@@ -203,15 +203,17 @@ static void runner_present_prepare_cpu(
     wui_tk_app *app = userdata;
     runner_present_prepare(app, info, areq);
     if (areq->flags & WUI_TK_GPU_PRESENT_TRACK) {
-        ++app->cpu_outstanding;
+        atomic_fetch_add_explicit(&app->cpu_outstanding, 1u, memory_order_acq_rel);
         app->cpu_commit_ns = wui_tk_time_now_ns();
     }
 }
 
 static void runner_present_report_cpu(void *userdata, const wui_tk_gpu_present_report *report) {
     wui_tk_app *app = userdata;
-    if (app->cpu_outstanding) {
-        --app->cpu_outstanding;
+    uint32_t cur = atomic_load_explicit(&app->cpu_outstanding, memory_order_acquire);
+    while (cur > 0u && !atomic_compare_exchange_weak_explicit(
+               &app->cpu_outstanding, &cur, cur - 1u,
+               memory_order_acq_rel, memory_order_acquire)) {
     }
     runner_present_note(app, report, &report->info);
 }
@@ -226,7 +228,7 @@ static void attach_present_hooks(wui_tk_app *app) {
     app->frame_due_ns = 0u;
     app->request_ns = 0u;
     app->cpu_commit_ns = 0u;
-    app->cpu_outstanding = 0u;
+    atomic_store_explicit(&app->cpu_outstanding, 0u, memory_order_relaxed);
     app->present_caps = 0u;
     app->present_hook = (wui_tk_gpu_present_hook){
         .prepare = runner_present_prepare, .report = runner_present_report, .userdata = app,
@@ -253,7 +255,8 @@ static uint32_t frame_kind(wui_tk_app *app, bool animation) {
     uint64_t interval = frame_interval_ns(app);
     uint64_t period = interval ? interval : APP_DEFAULT_REFRESH_NS;
     uint64_t last_start = app->window.frame_start_ns;
-    if (animation && last_start && app->request_ns - last_start <= 2u * period) {
+    if (animation && last_start && app->request_ns >= last_start &&
+        app->request_ns - last_start <= 2u * period) {
         return WUI_TK_HOST_FRAME_CONTINUOUS;
     }
     return WUI_TK_HOST_FRAME_ON_DEMAND;
@@ -268,7 +271,8 @@ static uint32_t frame_kind(wui_tk_app *app, bool animation) {
  * for a hidden window, max(4 refreshes, 100 ms) after the newest tracked commit; a frame
  * after a longer idle time therefore starts at once even while a report is withheld. */
 static uint64_t report_wait_ms(wui_tk_app *app, uint64_t now_ns, uint32_t kind) {
-    if (kind == WUI_TK_HOST_FRAME_UNPACED || !app->cpu_outstanding) {
+    if (kind == WUI_TK_HOST_FRAME_UNPACED ||
+        !atomic_load_explicit(&app->cpu_outstanding, memory_order_acquire)) {
         return 0u;
     }
     uint64_t interval = frame_interval_ns(app);
@@ -276,7 +280,7 @@ static uint64_t report_wait_ms(wui_tk_app *app, uint64_t now_ns, uint32_t kind) 
     if (guard < UINT64_C(100000000)) {
         guard = UINT64_C(100000000);
     }
-    uint64_t waited = now_ns - app->cpu_commit_ns;
+    uint64_t waited = now_ns > app->cpu_commit_ns ? now_ns - app->cpu_commit_ns : 0u;
     if (waited >= guard) {
         return 0u;
     }
@@ -766,9 +770,15 @@ static wui_tk_status pump(wui_tk_app *app, int wait_ms) {
 }
 
 static void sync_retained_scale(wui_tk_app *app, wui_tk_surface *ui, float dpr) {
-    float safe_dpr = dpr > 0.0f ? dpr : 1.0f;
-    long scaled = lroundf(safe_dpr * 120.0f);
-    uint32_t scale_120 = scaled > 0L ? (uint32_t)scaled : 120u;
+    float safe_dpr = (isfinite(dpr) && dpr > 0.0f) ? dpr : 1.0f;
+    double scaled_d = (double)safe_dpr * 120.0;
+    uint32_t scale_120 = 120u;
+    if (isfinite(scaled_d) && scaled_d >= 1.0) {
+        scale_120 = scaled_d >= (double)UINT32_MAX ? UINT32_MAX : (uint32_t)llround(scaled_d);
+        if (scale_120 == 0u) {
+            scale_120 = 120u;
+        }
+    }
     uint64_t epoch = 0u;
     (void)wui_tk_font_get_epoch(app->fonts, &epoch);
     if (app->scale_120 == scale_120 && app->font_epoch == epoch) {
@@ -1129,7 +1139,8 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
             /* Input dispatched while the frame waits joins it. The wait rounds down to whole
              * milliseconds, so the frame starts up to 1 ms early instead of late, and a wait
              * below 1 ms starts the frame at once instead of polling. */
-            if (app->frame_due_ns >= now_ns + UINT64_C(1000000)) {
+            if (app->frame_due_ns > now_ns &&
+                app->frame_due_ns - now_ns >= UINT64_C(1000000)) {
                 uint64_t wait = (app->frame_due_ns - now_ns) / UINT64_C(1000000);
                 status = pump(app, wait > INT_MAX ? INT_MAX : (int)wait);
                 if (status != WUI_TK_OK) {

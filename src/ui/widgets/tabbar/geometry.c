@@ -83,18 +83,16 @@ tb_layout tb_layout_for_styles(
         .fade_w = wui_tk_ctx_px(ctx, WUI_TK_TABBAR_FADE_DP),
         .n_tabs = n_tabs
     };
-    if (l.pad.left + l.pad.right > size.x) {
+    if ((int64_t)l.pad.left + l.pad.right > size.x) {
         l.pad.left = size.x / 2;
         l.pad.right = size.x - l.pad.left;
     }
-    if (l.pad.top + l.pad.bottom > css_height) {
+    if ((int64_t)l.pad.top + l.pad.bottom > css_height) {
         l.pad.top = css_height / 2;
         l.pad.bottom = css_height - l.pad.top;
     }
-    int32_t inner_h = css_height - l.pad.top - l.pad.bottom;
-    if (inner_h < 1) {
-        inner_h = css_height;
-    }
+    int64_t inner_h64 = (int64_t)css_height - l.pad.top - l.pad.bottom;
+    int32_t inner_h = inner_h64 < 1 ? css_height : wui_tk_sat_i32(inner_h64);
 
     int32_t tab_height = wui_tk_css_ctx_size(ctx, idle->height, (float)inner_h);
     if (tab_height > inner_h || tab_height < 1) {
@@ -103,13 +101,13 @@ tb_layout tb_layout_for_styles(
     l.tab_height = tab_height;
     /* A close button centers on whole pixels only when both heights are odd or both even. */
     if (l.close_h > 0 && l.close_h < tab_height && ((tab_height - l.close_h) & 1) != 0) {
-        l.close_w++;
-        l.close_h++;
+        if (l.close_w < INT32_MAX) l.close_w++;
+        if (l.close_h < INT32_MAX) l.close_h++;
     }
 
     int32_t new_pad_l = wui_tk_css_ctx_inset(ctx, fresh->padding.edges[3], 0);
     int32_t new_pad_r = wui_tk_css_ctx_inset(ctx, fresh->padding.edges[1], 0);
-    l.new_tab_width = text.advance + new_pad_l + new_pad_r;
+    int64_t new_w = (int64_t)text.advance + new_pad_l + new_pad_r;
     int32_t new_tab_height = wui_tk_css_ctx_size(ctx, fresh->height, (float)tab_height);
     if (new_tab_height > inner_h || new_tab_height < 1) {
         new_tab_height = tab_height;
@@ -117,30 +115,31 @@ tb_layout tb_layout_for_styles(
     l.new_tab_height = new_tab_height;
     /* The two strokes of the plus icon look equally sharp only when the width and the height are
      * both odd or both even. */
-    l.new_tab_width += (l.new_tab_width ^ new_tab_height) & 1;
+    new_w += (int64_t)((wui_tk_sat_i32(new_w) ^ new_tab_height) & 1);
+    l.new_tab_width = wui_tk_sat_i32(new_w);
 
-    int32_t avail_full = size.x - l.pad.left - l.pad.right - l.new_tab_width;
+    int64_t avail_full = (int64_t)size.x - l.pad.left - l.pad.right - l.new_tab_width;
 
-    float n_eff = tb->state.external_drag ? 1.0f : 0.0f;
+    double n_eff = tb->state.external_drag ? 1.0 : 0.0;
     for (int32_t i = 0; i < n_tabs; i++) {
-        n_eff += tb_open_progress(tb, i);
+        n_eff += (double)tb_open_progress(tb, i);
     }
 
-    float share = 0.0f;
-    if (n_eff > 0.0001f) {
-        share = ((float)avail_full - (float)l.gap * n_eff) / n_eff;
+    double share = 1.0;
+    if (n_eff > 0.0001 && avail_full > 0) {
+        share = ((double)avail_full - (double)l.gap * n_eff) / n_eff;
+        if (!isfinite(share) || share < 1.0) {
+            share = 1.0;
+        } else if (share > (double)avail_full) {
+            share = (double)avail_full;
+        }
     }
-    if (share < 1.0f) {
-        share = 1.0f;
-    }
-    l.share = share;
+    l.share = (float)share;
 
-    int32_t slots = n_tabs + (tb->state.external_drag ? 1 : 0);
-    int32_t available = avail_full - l.gap * slots;
-    l.tab_width = slots > 0 ? available / slots : 0;
-    if (l.tab_width < 1) {
-        l.tab_width = 1;
-    }
+    int64_t slots = (int64_t)n_tabs + (tb->state.external_drag ? 1 : 0);
+    int64_t available = avail_full - (int64_t)l.gap * slots;
+    int64_t tab_w = slots > 0 ? available / slots : 0;
+    l.tab_width = tab_w < 1 ? 1 : wui_tk_sat_i32(tab_w);
     return l;
 }
 
@@ -153,19 +152,33 @@ float tb_tab_width_f(const wui_tk_tabbar *tb, const tb_layout *l, int32_t index)
     return l->share * tb_open_progress(tb, index);
 }
 
+static int32_t tb_round_d(double v) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double r = round(v);
+    if (r >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (r <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)r;
+}
+
 int32_t tb_tab_width_at(const wui_tk_tabbar *tb, const tb_layout *l, int32_t index) {
-    int32_t w = (int32_t)roundf(tb_tab_width_f(tb, l, index));
+    int32_t w = tb_round_d((double)tb_tab_width_f(tb, l, index));
     return w > 0 ? w : 0;
 }
 
 static int32_t tb_tab_x(const wui_tk_tabbar *tb, const tb_layout *l, int32_t index) {
-    float x = (float)l->pad.left;
+    double x = (double)l->pad.left;
     for (int32_t i = 0; i < index; i++) {
-        float open = tb_open_progress(tb, i);
-        x += l->share * open;
-        x += (float)l->gap * open;
+        double open = (double)tb_open_progress(tb, i);
+        x += (double)l->share * open;
+        x += (double)l->gap * open;
     }
-    return (int32_t)roundf(x);
+    return tb_round_d(x);
 }
 
 wui_tk_rect2i tb_close_box(
@@ -175,8 +188,8 @@ wui_tk_rect2i tb_close_box(
     int32_t close_pad) {
     int32_t tab_right = wui_tk_rect2i_end(tab_r).x;
     return wui_tk_rect2i_make(
-        tab_right - close_pad - close_w,
-        tab_r.y + (tab_r.height - close_h) / 2,
+        wui_tk_sat_i32((int64_t)tab_right - close_pad - close_w),
+        wui_tk_sat_i32((int64_t)tab_r.y + ((int64_t)tab_r.height - close_h) / 2),
         close_w,
         close_h);
 }
@@ -190,19 +203,20 @@ static bool tb_new_tab_rect(
     if (l->new_tab_width <= 0) {
         return false;
     }
-    int32_t x = tb_tab_x(tb, l, n_tabs);
+    int64_t x = tb_tab_x(tb, l, n_tabs);
     if (tb->state.external_drag) {
-        x += (int32_t)roundf(l->share) + l->gap;
+        x += (int64_t)tb_round_d((double)l->share) + l->gap;
     }
-    int32_t max_x = width - l->pad.right - l->new_tab_width;
+    int64_t max_x = (int64_t)width - l->pad.right - l->new_tab_width;
     if (x > max_x) {
         x = max_x;
     }
     if (x < l->pad.left) {
         return false;
     }
-    int32_t new_y = l->pad.top + (l->height - l->pad.top - l->pad.bottom - l->new_tab_height) / 2;
-    *out = wui_tk_rect2i_make(x, new_y, l->new_tab_width, l->new_tab_height);
+    int32_t new_y = wui_tk_sat_i32(
+        (int64_t)l->pad.top + ((int64_t)l->height - l->pad.top - l->pad.bottom - l->new_tab_height) / 2);
+    *out = wui_tk_rect2i_make(wui_tk_sat_i32(x), new_y, l->new_tab_width, l->new_tab_height);
     return true;
 }
 
@@ -221,15 +235,17 @@ bool tb_drag_rect(
         !tb_tab_span(tb, l, n_tabs, size.x, index, &x, &w)) {
         return false;
     }
-    int32_t y = l->pad.top + (l->height - l->pad.top - l->pad.bottom - l->tab_height) / 2;
-    int32_t drag_x = tb->state.drag_pos.x - tb->state.drag_grab_x;
+    int32_t y = wui_tk_sat_i32(
+        (int64_t)l->pad.top + ((int64_t)l->height - l->pad.top - l->pad.bottom - l->tab_height) / 2);
+    int64_t drag_x = (int64_t)tb->state.drag_pos.x - tb->state.drag_grab_x;
     if (tb->state.drag_state == WUI_TK_TAB_DRAG_DETACH) {
-        y = tb->state.drag_pos.y - l->tab_height / 2;
+        y = wui_tk_sat_i32((int64_t)tb->state.drag_pos.y - l->tab_height / 2);
     } else {
         if (drag_x < l->pad.left) drag_x = l->pad.left;
-        if (drag_x + w > size.x - l->pad.right) drag_x = size.x - l->pad.right - w;
+        int64_t max_x = (int64_t)size.x - l->pad.right - w;
+        if (drag_x > max_x) drag_x = max_x;
     }
-    *out = wui_tk_rect2i_make(drag_x, y, w, l->tab_height);
+    *out = wui_tk_rect2i_make(wui_tk_sat_i32(drag_x), y, w, l->tab_height);
     return true;
 }
 
@@ -243,16 +259,17 @@ bool tb_drop_rect(
         return false;
     }
     int32_t x = tb_tab_x(tb, l, tb->state.external_slot);
-    int32_t max_right = size.x - l->pad.right - l->new_tab_width - l->gap;
-    int32_t width = (int32_t)roundf(l->share);
+    int64_t max_right = (int64_t)size.x - l->pad.right - l->new_tab_width - l->gap;
+    int64_t width = tb_round_d((double)l->share);
     if (width > max_right - x) {
         width = max_right - x;
     }
     if (width <= 0) {
         return false;
     }
-    int32_t y = l->pad.top + (l->height - l->pad.top - l->pad.bottom - l->tab_height) / 2;
-    *out = wui_tk_rect2i_make(x, y, width, l->tab_height);
+    int32_t y = wui_tk_sat_i32(
+        (int64_t)l->pad.top + ((int64_t)l->height - l->pad.top - l->pad.bottom - l->tab_height) / 2);
+    *out = wui_tk_rect2i_make(x, y, wui_tk_sat_i32(width), l->tab_height);
     return true;
 }
 
@@ -265,20 +282,20 @@ bool tb_tab_span(
     int32_t *x,
     int32_t *w) {
     (void)n_tabs;
-    int32_t tx = tb_tab_x(tb, l, index);
-    tx += (int32_t)roundf(tb_tab_offset(tb, index));
+    int64_t tx = (int64_t)tb_tab_x(tb, l, index) + tb_round_d((double)tb_tab_offset(tb, index));
     if (tx >= width) {
         return false;
     }
-    int32_t tw = tb_tab_width_at(tb, l, index);
-    if (tx + tw > width - l->pad.right) {
-        tw = width - l->pad.right - tx;
+    int64_t tw = tb_tab_width_at(tb, l, index);
+    int64_t max_right = (int64_t)width - l->pad.right;
+    if (tx + tw > max_right) {
+        tw = max_right - tx;
     }
     if (tw <= 0) {
         return false;
     }
-    *x = tx;
-    *w = tw;
+    *x = wui_tk_sat_i32(tx);
+    *w = wui_tk_sat_i32(tw);
     return true;
 }
 
@@ -301,9 +318,10 @@ int32_t tb_bar_height(const wui_tk_tabbar *tb, int32_t css_height, int32_t n_tab
         return 0;
     }
     float v = armed ? tb->state.reveal.value : 1.0f;
-    if (v <= 0.0f) return 0;
+    if (!isfinite(v) || v <= 0.0f) return 0;
     if (v > 1.0f) v = 1.0f;
-    return (int32_t)roundf((float)css_height * v);
+    int32_t h = tb_round_d((double)css_height * (double)v);
+    return h > 0 ? h : 0;
 }
 
 int32_t tb_steady_height(const wui_tk_tabbar *tb, int32_t n_tabs) {
@@ -359,9 +377,10 @@ bool tb_close_rect_at(
     if (!tb_tab_span(tb, &l, n_tabs, size.x, index, &x, &w)) {
         return false;
     }
-    int32_t tab_y = l.pad.top + (l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2;
+    int32_t tab_y = wui_tk_sat_i32(
+        (int64_t)l.pad.top + ((int64_t)l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2);
     wui_tk_rect2i tab_r = wui_tk_rect2i_make(x, tab_y, w, l.tab_height);
-    if (tab_r.width < l.close_w + l.close_pad * 2) {
+    if ((int64_t)tab_r.width < (int64_t)l.close_w + (int64_t)l.close_pad * 2) {
         return false;
     }
     *out = tb_close_box(tab_r, l.close_w, l.close_h, l.close_pad);
@@ -397,36 +416,39 @@ tb_hit tb_hit_at(
         return hit;
     }
 
-    int32_t tab_y = l.pad.top + (l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2;
-    float base_x = (float)l.pad.left;
+    int32_t tab_y = wui_tk_sat_i32(
+        (int64_t)l.pad.top + ((int64_t)l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2);
+    double base_x = (double)l.pad.left;
     int32_t close_hit = -1;
     int32_t tab_hit = -1;
+    int64_t close_min_w = (int64_t)l.close_w + (int64_t)l.close_pad * 2;
+    int64_t max_right = (int64_t)size.x - l.pad.right;
 
     for (int32_t i = 0; i < n_tabs; i++) {
-        float open = tb_open_progress(tb, i);
-        float tw_f = l.share * open;
-        int32_t tw = (int32_t)roundf(tw_f);
+        double open = (double)tb_open_progress(tb, i);
+        double tw_f = (double)l.share * open;
+        int32_t tw = tb_round_d(tw_f);
         if (tw < 0) tw = 0;
-        int32_t cur_x = (int32_t)roundf(base_x);
-        base_x += tw_f + (float)l.gap * open;
+        int32_t cur_x = tb_round_d(base_x);
+        base_x += tw_f + (double)l.gap * open;
         if (i < tb->state.tab_cap && tb->state.tabs[i].closing) {
             continue;
         }
 
-        int32_t tx = cur_x + (int32_t)roundf(tb_tab_offset(tb, i));
+        int64_t tx = (int64_t)cur_x + tb_round_d((double)tb_tab_offset(tb, i));
         if (tx >= size.x) {
             continue;
         }
-        int32_t w = tw;
-        if (tx + w > size.x - l.pad.right) {
-            w = size.x - l.pad.right - tx;
+        int64_t w = tw;
+        if (tx + w > max_right) {
+            w = max_right - tx;
         }
         if (w <= 0) {
             continue;
         }
 
-        wui_tk_rect2i r = wui_tk_rect2i_make(tx, tab_y, w, l.tab_height);
-        if (w >= l.close_w + l.close_pad * 2) {
+        wui_tk_rect2i r = wui_tk_rect2i_make(wui_tk_sat_i32(tx), tab_y, wui_tk_sat_i32(w), l.tab_height);
+        if (w >= close_min_w) {
             wui_tk_rect2i close = tb_close_box(r, l.close_w, l.close_h, l.close_pad);
             if (wui_tk_rect2i_contains(close, p) && close_hit < 0) {
                 close_hit = i;

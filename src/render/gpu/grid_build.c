@@ -111,7 +111,7 @@ struct gpu_row_cache_key {
 
 struct gpu_row_slice {
     uint64_t key;
-    int32_t row_y;
+    int64_t row_y;
     uint8_t line_size;
     uint32_t off[4];
     uint32_t cnt[4];
@@ -435,14 +435,40 @@ static bool atlas_rehash(struct wui_tk_gpu_atlas *a, uint32_t new_cap) {
     return true;
 }
 
+static int32_t gpu_clamp_double_i32(double d) {
+    if (!isfinite(d)) {
+        return 0;
+    }
+    if (d <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
+}
+
+static int32_t gpu_nonneg_i32(float v) {
+    if (!isfinite(v) || v <= 0.0f) {
+        return 0;
+    }
+    double d = (double)v;
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
+}
+
 static bool atlas_insert(
-    struct wui_tk_gpu_atlas *a, const struct wui_tk_gpu_atlas_entry *entry) {
+    struct wui_tk_gpu_build *b, const struct wui_tk_gpu_atlas_entry *entry) {
+    struct wui_tk_gpu_atlas *a = &b->atlas;
     if ((uint64_t)(a->count + 1u) * 10u > (uint64_t)a->map_cap * 7u) {
         if (a->map_cap > UINT32_MAX / 2u) {
             a->full = true;
             return false;
         }
         if (!atlas_rehash(a, a->map_cap * 2u)) {
+            b->failed = true;
             return false;
         }
     }
@@ -716,7 +742,7 @@ static bool atlas_add_glyph(
         }
     }
     *out = e;
-    return !cache || atlas_insert(&b->atlas, &e);
+    return !cache || atlas_insert(b, &e);
 }
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
@@ -735,7 +761,7 @@ static bool atlas_add_mask(
         expand_r8_alpha_row(dst, cov + (size_t)y * (size_t)stride, w);
     }
     *out = e;
-    return atlas_insert(&b->atlas, &e);
+    return atlas_insert(b, &e);
 }
 #endif
 
@@ -785,7 +811,7 @@ static bool atlas_add_prop_glyph(
         }
     }
     *out = e;
-    return atlas_insert(&b->atlas, &e);
+    return atlas_insert(b, &e);
 }
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
@@ -887,9 +913,9 @@ static void bg_flush(struct grid_walk *w) {
     }
     const struct grid_geometry *geo = w->geo;
     int cell_w = (w->line_size != WUI_TK_LINE_SINGLE) ? 2 * geo->cw : geo->cw;
-    rect_to_vec4((float)(geo->rect.x + w->run_x0 * cell_w),
-                 (float)(geo->rect.y + w->row * geo->ch),
-                 (float)((w->run_x1 - w->run_x0) * cell_w), (float)geo->ch, in->rect);
+    rect_to_vec4((float)((int64_t)geo->rect.x + (int64_t)w->run_x0 * cell_w),
+                 (float)((int64_t)geo->rect.y + (int64_t)w->row * geo->ch),
+                 (float)((int64_t)(w->run_x1 - w->run_x0) * cell_w), (float)geo->ch, in->rect);
     rect_to_vec4(0.0f, 0.0f, 0.0f, 0.0f, in->uv);
     opaque_color_of(w->run_bg, 1.0f, in->color);
     in->mode = WUI_TK_GPU_MODE_SOLID;
@@ -974,8 +1000,8 @@ static int32_t grid_text(
     const struct grid_geometry *geo = w->geo;
     const int cw = geo->cw;
     const int ch = geo->ch;
-    const float row_y = (float)(geo->rect.y + w->row * ch);
-    int cell_x = geo->rect.x + first * cw;
+    const float row_y = (float)((int64_t)geo->rect.y + (int64_t)w->row * ch);
+    int64_t cell_x = (int64_t)geo->rect.x + (int64_t)first * cw;
 
     float fg_color[4];
     opaque_color_of(fg, 1.0f, fg_color);
@@ -1053,7 +1079,7 @@ static int32_t grid_text(
 
 static void emit_glyph_part(
     struct grid_walk *w, const struct wui_tk_gpu_atlas_entry *e,
-    int c0, int c1, int dest_x, uint32_t fg, bool faint) {
+    int c0, int c1, int64_t dest_x, uint32_t fg, bool faint) {
     const struct grid_geometry *geo = w->geo;
     int rows = wui_tk_min_i32((int)e->rows, geo->ch);
     if (c1 <= c0 || rows <= 0) {
@@ -1089,7 +1115,7 @@ static void emit_glyph_part(
             height = (float)(sub_rows * 2);
         }
     }
-    rect_to_vec4((float)dest_x, (float)(geo->rect.y + w->row * geo->ch),
+    rect_to_vec4((float)dest_x, (float)((int64_t)geo->rect.y + (int64_t)w->row * geo->ch),
                  width, height, in->rect);
     rect_to_vec4((float)(e->x + c0), v0, (float)(e->x + c1), v1, in->uv);
     float opacity = faint ? u8_to_f32[128] : 1.0f;
@@ -1116,9 +1142,10 @@ static void emit_mask(
     bool double_h = (w->line_size == WUI_TK_LINE_DOUBLE_TOP ||
                      w->line_size == WUI_TK_LINE_DOUBLE_BOTTOM);
     int cell_w = double_w ? 2 * geo->cw : geo->cw;
-    int rows = m->y1 - m->y0;
+    int full_rows = m->y1 - m->y0;
+    int rows = full_rows;
     int y0 = m->y0;
-    float dest_y = (float)(geo->rect.y + w->row * geo->ch);
+    float dest_y = (float)((int64_t)geo->rect.y + (int64_t)w->row * geo->ch);
     float height = (float)rows;
     if (double_h) {
         int half_h = geo->ch / 2;
@@ -1145,7 +1172,7 @@ static void emit_mask(
             e = *hit;
         } else if (!atlas_add_mask(w->b, (uint64_t)index, w->decor_version, SPACE_DECOR,
                                    m->cov + (size_t)m->y0 * (size_t)geo->cw,
-                                   geo->cw, rows, geo->cw, &e)) {
+                                   geo->cw, full_rows, geo->cw, &e)) {
             return;
         }
     }
@@ -1153,14 +1180,15 @@ static void emit_mask(
     if (!in) {
         return;
     }
-    rect_to_vec4((float)(geo->rect.x + col * cell_w), dest_y,
+    rect_to_vec4((float)((int64_t)geo->rect.x + (int64_t)col * cell_w), dest_y,
                  (float)cell_w, height, in->rect);
     opaque_color_of(color, faint ? u8_to_f32[128] : 1.0f, in->color);
     if (m->solid) {
         rect_to_vec4(0.0f, 0.0f, 0.0f, 0.0f, in->uv);
         in->mode = WUI_TK_GPU_MODE_SOLID;
     } else {
-        rect_to_vec4((float)e.x, (float)e.y, (float)(e.x + geo->cw), (float)(e.y + rows),
+        int uv_y0 = (int)e.y + (y0 - m->y0);
+        rect_to_vec4((float)e.x, (float)uv_y0, (float)(e.x + geo->cw), (float)(uv_y0 + rows),
                      in->uv);
         in->mode = WUI_TK_GPU_MODE_ALPHA;
     }
@@ -1251,15 +1279,15 @@ static void grid_cell(
         if (e.kind != KIND_NONE) {
             bool double_w = (w->line_size != WUI_TK_LINE_SINGLE);
             int cell_w = double_w ? 2 * geo->cw : geo->cw;
-            int cell_x = geo->rect.x + col * cell_w;
-            int x_off = double_w ? 2 * e.x_offset : e.x_offset;
+            int64_t cell_x = (int64_t)geo->rect.x + (int64_t)col * cell_w;
+            int64_t x_off = double_w ? 2 * (int64_t)e.x_offset : (int64_t)e.x_offset;
             int split = geo->cw - e.x_offset;
             split = split < 0 ? 0 : (split > (int)e.w ? (int)e.w : split);
             bool faint = (fl & WUI_TK_CELL_FAINT) != 0;
             if (fl & WUI_TK_CELL_WIDE_TAIL) {
                 emit_glyph_part(w, &e, split, (int)e.w,
-                                double_w ? cell_x + 2 * (split - (geo->cw - e.x_offset))
-                                         : cell_x + split - (geo->cw - e.x_offset),
+                                double_w ? cell_x + 2 * (int64_t)(split - (geo->cw - e.x_offset))
+                                         : cell_x + (int64_t)(split - (geo->cw - e.x_offset)),
                                 cell->fg, faint);
             } else if (fl & WUI_TK_CELL_WIDE) {
                 emit_glyph_part(w, &e, 0, split, cell_x + x_off, cell->fg, faint);
@@ -1443,7 +1471,7 @@ static bool build_grid(
     };
 
     struct wui_tk_gpu_row_cache *rc = b->row_cache;
-    bool use_cache = rc && rc->valid && !repaint &&
+    bool use_cache = rc && rc->valid && !repaint && rc->prev_frame + 1u == b->frame &&
                      gpu_row_cache_key_eq(&rc->key, &cur_key);
     if (use_cache) {
         for (int s = 0; s < 4; s++) {
@@ -1511,7 +1539,7 @@ static bool build_grid(
         wui_tk_grid_line_size ls = grid->ops->line_size
             ? grid->ops->line_size(grid->source, row)
             : WUI_TK_LINE_SINGLE;
-        int32_t cur_row_y = geo->rect.y + row * geo->ch;
+        int64_t cur_row_y = (int64_t)geo->rect.y + (int64_t)row * geo->ch;
         uint32_t start[4] = {
             b->streams[0].n, b->streams[1].n, b->streams[2].n, b->streams[3].n,
         };
@@ -1614,6 +1642,7 @@ static bool build_grid(
     if (rc) {
         if (ok && record_rows && wui_tk_glyph_intern_epoch(session) == cur_key.intern_epoch) {
             rc->key = cur_key;
+            rc->prev_frame = b->frame;
             rc->prev_n = geo->rows;
             rc->valid = true;
         } else {
@@ -1779,6 +1808,9 @@ static bool build_grid_slot(
             b->streams[s].n = 0u;
         }
     }
+    if (swapped_mask != 0u && b->row_cache) {
+        b->row_cache->valid = false;
+    }
     if (use_cache) {
         struct gpu_row_slice *tmp_rows = rc->prev_rows;
         rc->prev_rows = rc->cur_rows;
@@ -1851,7 +1883,7 @@ static bool build_grid_slot(
         wui_tk_grid_line_size ls = grid->ops->line_size
             ? grid->ops->line_size(grid->source, row)
             : WUI_TK_LINE_SINGLE;
-        int32_t cur_row_y = geo.rect.y + row * ch;
+        int64_t cur_row_y = (int64_t)geo.rect.y + (int64_t)row * ch;
         uint32_t start[4] = {
             b->streams[0].n - row_base[0],
             b->streams[1].n - row_base[1],
@@ -2144,7 +2176,7 @@ static const struct wui_tk_gpu_atlas_entry *shape_mask(
         }
     }
     b->atlas.shape_texels += pixels;
-    if (!atlas_insert(&b->atlas, &entry)) {
+    if (!atlas_insert(b, &entry)) {
         return NULL;
     }
     return atlas_find(&b->atlas, entry.id, entry.version, SPACE_SHAPE);
@@ -2188,7 +2220,7 @@ static const struct wui_tk_gpu_atlas_entry *stroke_mask(
         }
     }
     b->atlas.shape_texels += pixels;
-    if (!atlas_insert(&b->atlas, &entry)) {
+    if (!atlas_insert(b, &entry)) {
         return NULL;
     }
     return atlas_find(&b->atlas, entry.id, entry.version, SPACE_STROKE);
@@ -2370,6 +2402,9 @@ static int image_slot(struct wui_tk_gpu_build *b, const wui_tk_image_ref *image)
         }
     }
     if (!victim) {
+        if (b->n_images >= 32766) {
+            return -1;
+        }
         if (!wui_tk_grow_i32(&b->images, &b->cap_images, b->n_images + 1, sizeof(*b->images))) {
             return -1;
         }
@@ -2444,10 +2479,9 @@ static void scene_gpu_image(
     wui_tk_rect2f uv = wui_tk_rect2f_is_empty(op->uv)
         ? wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f)
         : op->uv;
-    int32_t r = (int32_t)op->corner_radii[0];
+    int32_t r = gpu_nonneg_i32(op->corner_radii[0]);
     int32_t max_r = wui_tk_min_i32(dst.width, dst.height) / 2;
     if (r > max_r) r = max_r;
-    if (r < 0) r = 0;
 
     rect2i_to_vec4(dst, in->rect);
     rect_to_vec4(uv.x, uv.y, uv.x + uv.width, uv.y + uv.height, in->uv);
@@ -2490,7 +2524,7 @@ static const struct wui_tk_gpu_atlas_entry *atlas_pack_cpu_image(
     }
     memcpy(dst, image->pixels, (size_t)pixels * 4u);
     b->atlas.shape_texels += pixels;
-    if (!atlas_insert(&b->atlas, &entry)) {
+    if (!atlas_insert(b, &entry)) {
         return NULL;
     }
     return atlas_find(&b->atlas, id, ver, SPACE_IMAGE);
@@ -2516,10 +2550,9 @@ static void scene_image(
     if (!wui_tk_rect2i_clip(&r, canvas_size)) {
         return;
     }
-    int32_t radius = (int32_t)op->corner_radii[0];
+    int32_t radius = gpu_nonneg_i32(op->corner_radii[0]);
     int32_t max_r = wui_tk_min_i32(dst.width, dst.height) / 2;
     if (radius > max_r) radius = max_r;
-    if (radius < 0) radius = 0;
 
     wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
     uint32_t tint = wui_tk_color_to_argb32(op->color0);
@@ -2530,7 +2563,8 @@ static void scene_image(
         (int64_t)image->size.x * image->size.y <= 8192 &&
         dst.width == uv.width && dst.height == uv.height &&
         uv.x >= 0 && uv.y >= 0 &&
-        uv.x + uv.width <= image->size.x && uv.y + uv.height <= image->size.y &&
+        (int64_t)uv.x + uv.width <= image->size.x &&
+        (int64_t)uv.y + uv.height <= image->size.y &&
         (tint == 0u || tint == 0xFFFFFFFFu)) {
         const struct wui_tk_gpu_atlas_entry *e = atlas_pack_cpu_image(b, image);
         if (e) {
@@ -2543,8 +2577,8 @@ static void scene_image(
             }
             c->count++;
             c->mode_mask |= WUI_TK_GPU_CMD_MODE_COLOR;
-            int32_t ax = (int32_t)e->x + uv.x + (r.x - dst.x);
-            int32_t ay = (int32_t)e->y + uv.y + (r.y - dst.y);
+            int64_t ax = (int64_t)e->x + uv.x + ((int64_t)r.x - dst.x);
+            int64_t ay = (int64_t)e->y + uv.y + ((int64_t)r.y - dst.y);
             rect2i_to_vec4(r, in->rect);
             rect_to_vec4((float)ax, (float)ay, (float)(ax + r.width), (float)(ay + r.height),
                          in->uv);
@@ -2573,7 +2607,7 @@ static void scene_image(
         c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
         rect2i_to_vec4(dst, in->rect);
         rect_to_vec4((float)uv.x, (float)uv.y,
-                     (float)(uv.x + uv.width), (float)(uv.y + uv.height), in->uv);
+                     (float)((int64_t)uv.x + uv.width), (float)((int64_t)uv.y + uv.height), in->uv);
         gpu_color_lut(tint ? tint : 0xFFFFFFFFu, u8_to_f32[op->opacity], in->color);
         in->mode = (op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR)
             ? WUI_TK_GPU_MODE_IMAGE_LINEAR
@@ -2592,7 +2626,7 @@ static void scene_image(
     }
     c->count++;
     c->mode_mask |= WUI_TK_GPU_CMD_MODE_COMPLEX;
-    float sx = (float)(r.x - dst.x), sy = (float)(r.y - dst.y);
+    float sx = (float)((int64_t)r.x - dst.x), sy = (float)((int64_t)r.y - dst.y);
     float dx = (float)uv.width / (float)dst.width, dy = (float)uv.height / (float)dst.height;
     rect2i_to_vec4(r, in->rect);
     rect_to_vec4((float)uv.x + sx * dx, (float)uv.y + sy * dy,
@@ -3189,10 +3223,15 @@ static void scene_path(
             float y0 = fminf(pa.y, pb.y) - pad;
             float x1 = fmaxf(pa.x, pb.x) + pad;
             float y1 = fmaxf(pa.y, pb.y) + pad;
+            if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) {
+                continue;
+            }
+            int32_t ix0 = gpu_clamp_double_i32(floor((double)x0));
+            int32_t iy0 = gpu_clamp_double_i32(floor((double)y0));
+            int32_t ix1 = gpu_clamp_double_i32(ceil((double)x1));
+            int32_t iy1 = gpu_clamp_double_i32(ceil((double)y1));
             wui_tk_rect2i seg_px = wui_tk_rect2i_make(
-                (int32_t)floorf(x0), (int32_t)floorf(y0),
-                (int32_t)ceilf(x1) - (int32_t)floorf(x0),
-                (int32_t)ceilf(y1) - (int32_t)floorf(y0));
+                ix0, iy0, wui_tk_sat_i32((int64_t)ix1 - ix0), wui_tk_sat_i32((int64_t)iy1 - iy0));
             if (wui_tk_rect2i_is_empty(wui_tk_rect2i_intersect(seg_px, eff_clip))) {
                 continue;
             }
@@ -3276,19 +3315,31 @@ struct gpu_rclip_stack_entry {
     int push_depth;
 };
 
+static bool rect2i_overlaps_i64(
+    wui_tk_rect2i vis, int64_t rx, int64_t ry, int64_t rw, int64_t rh) {
+    if (rw <= 0 || rh <= 0 || wui_tk_rect2i_is_empty(vis)) {
+        return false;
+    }
+    int64_t vx0 = vis.x;
+    int64_t vy0 = vis.y;
+    int64_t vx1 = (int64_t)vis.x + vis.width;
+    int64_t vy1 = (int64_t)vis.y + vis.height;
+    return vx0 < rx + rw && rx < vx1 && vy0 < ry + rh && ry < vy1;
+}
+
 static bool gpu_rclip_touches_rect(const struct gpu_rclip_stack_entry *rc, wui_tk_rect2i vis) {
-    int32_t x0 = rc->box.x;
-    int32_t y0 = rc->box.y;
-    int32_t x1 = rc->box.x + rc->box.width;
-    int32_t y1 = rc->box.y + rc->box.height;
-    int32_t tl = (int32_t)rc->radii[0];
-    int32_t tr = (int32_t)rc->radii[1];
-    int32_t br = (int32_t)rc->radii[2];
-    int32_t bl = (int32_t)rc->radii[3];
-    if (tl > 0 && wui_tk_rect2i_overlaps(vis, wui_tk_rect2i_make(x0, y0, tl, tl))) return true;
-    if (tr > 0 && wui_tk_rect2i_overlaps(vis, wui_tk_rect2i_make(x1 - tr, y0, tr, tr))) return true;
-    if (br > 0 && wui_tk_rect2i_overlaps(vis, wui_tk_rect2i_make(x1 - br, y1 - br, br, br))) return true;
-    if (bl > 0 && wui_tk_rect2i_overlaps(vis, wui_tk_rect2i_make(x0, y1 - bl, bl, bl))) return true;
+    int64_t x0 = rc->box.x;
+    int64_t y0 = rc->box.y;
+    int64_t x1 = (int64_t)rc->box.x + rc->box.width;
+    int64_t y1 = (int64_t)rc->box.y + rc->box.height;
+    int32_t tl = gpu_nonneg_i32(rc->radii[0]);
+    int32_t tr = gpu_nonneg_i32(rc->radii[1]);
+    int32_t br = gpu_nonneg_i32(rc->radii[2]);
+    int32_t bl = gpu_nonneg_i32(rc->radii[3]);
+    if (tl > 0 && rect2i_overlaps_i64(vis, x0, y0, tl, tl)) return true;
+    if (tr > 0 && rect2i_overlaps_i64(vis, x1 - tr, y0, tr, tr)) return true;
+    if (br > 0 && rect2i_overlaps_i64(vis, x1 - br, y1 - br, br, br)) return true;
+    if (bl > 0 && rect2i_overlaps_i64(vis, x0, y1 - bl, bl, bl)) return true;
     return false;
 }
 
@@ -3752,9 +3803,8 @@ static bool build_scene(
                 float clamped[4];
                 bool any_r = false;
                 for (int c = 0; c < 4; c++) {
-                    int32_t rv = (int32_t)op->corner_radii[c];
+                    int32_t rv = gpu_nonneg_i32(op->corner_radii[c]);
                     if (rv > max_r) rv = max_r;
-                    if (rv < 0) rv = 0;
                     clamped[c] = (float)rv;
                     if (rv > 0) any_r = true;
                 }
@@ -3786,8 +3836,8 @@ static bool build_scene(
                 break;
             }
             uint32_t color = wui_tk_color_to_argb32(op->color0);
-            int32_t r = (int32_t)op->corner_radii[0];
-            int32_t stroke = (int32_t)op->stroke_width;
+            int32_t r = gpu_nonneg_i32(op->corner_radii[0]);
+            int32_t stroke = gpu_nonneg_i32(op->stroke_width);
             if (r > 0) {
                 if (op->blend != WUI_TK_BLEND_PREMUL) {
                     b->failed = true;
@@ -3845,7 +3895,7 @@ static bool build_scene(
             }
             break;
         case WUI_TK_OP_CIRCLE: {
-            int32_t radius = (int32_t)op->param0;
+            int32_t radius = gpu_nonneg_i32(op->param0);
             if (op_outside_clip(scene, op, clip) || radius <= 0 || !op->opacity) {
                 break;
             }
@@ -3865,8 +3915,8 @@ static bool build_scene(
         }
         case WUI_TK_OP_SHADOW: {
             uint32_t color = wui_tk_color_to_argb32(op->color0);
-            int32_t blur = (int32_t)op->stroke_width;
-            int32_t r = (int32_t)op->corner_radii[0];
+            int32_t blur = gpu_nonneg_i32(op->stroke_width);
+            int32_t r = gpu_nonneg_i32(op->corner_radii[0]);
             if (op_outside_clip(scene, op, clip) || blur <= 0 || !(color >> 24)) {
                 break;
             }

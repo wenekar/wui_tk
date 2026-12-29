@@ -1268,6 +1268,29 @@ static void test_cancel_plan_no_runaway(void) {
     }
 }
 
+static void test_large_timestamp_ub_guards(void) {
+    wui_tk_host_pacer pacer;
+    wui_tk_pacer_state *st = state(&pacer);
+    wui_tk_host_reset_pacer(&pacer, P60, 0u);
+
+    wui_tk_host_pacer_sample extreme = {
+        .frame_start_ns = 100u,
+        .submit_ns = 500u,
+        .queue_done_ns = 500u,
+        .presented_ns = UINT64_MAX - 1000u,
+        .target_ns = 1000u,
+        .refresh_ns = (uint32_t)P60,
+        .flags = WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE,
+    };
+    feed(&pacer, &extreme);
+    assert(st->allow_ns > 0 && st->allow_ns <= (int64_t)(2u * P60));
+
+    wui_tk_host_frame_plan p = plan(&pacer, UINT64_MAX - 500u,
+                                    WUI_TK_HOST_FRAME_CONTINUOUS,
+                                    WUI_TK_GPU_PRESENT_CAP_TARGET);
+    assert(p.start_ns >= UINT64_MAX - 500u);
+}
+
 int main(void) {
     test_storage();
     test_on_demand_and_unpaced();
@@ -1289,6 +1312,7 @@ int main(void) {
     test_concurrent_producers();
     test_no_allocation();
     test_cancel_plan_no_runaway();
+    test_large_timestamp_ub_guards();
     printf("pacer: all tests passed\n");
     return 0;
 }

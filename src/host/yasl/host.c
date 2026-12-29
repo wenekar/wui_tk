@@ -349,6 +349,16 @@ void wui_tk_yasl_host_run_service(
     }
 }
 
+static bool host_has_window(const wui_tk_yasl_host *host, const wui_tk_yasl_window *w)
+{
+    for (int i = 0; i < host->count; i++) {
+        if (host->windows[i] == w) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint64_t host_service(void *ud, uint64_t id, uint64_t interval_ns)
 {
     (void)id;
@@ -360,8 +370,14 @@ static uint64_t host_service(void *ud, uint64_t id, uint64_t interval_ns)
      * follows the reap. */
     wui_tk_yasl_host_run_service(host, yasl_time_ns() / 1000000, false);
     for (int i = host->count - 1; i >= 0; i--) {
+        if (i >= host->count) {
+            i = host->count - 1;
+            if (i < 0) {
+                break;
+            }
+        }
         wui_tk_yasl_window *w = host->windows[i];
-        if (w->surface && !w->closed) {
+        if (w && w->surface && !w->closed) {
             wui_tk_yasl_window_drain_input(w);
         }
     }
@@ -392,12 +408,20 @@ static uint64_t host_wake(void *ud, uint64_t id, uint64_t interval_ns)
     host->wake = 0;
     host->wake_at_ms = 0;
     uint64_t now_ms = yasl_time_ns() / 1000000;
-    for (int i = 0; i < host->count; i++) {
+    for (int i = host->count - 1; i >= 0; i--) {
+        if (i >= host->count) {
+            i = host->count - 1;
+            if (i < 0) {
+                break;
+            }
+        }
         wui_tk_yasl_window *w = host->windows[i];
-        if (w->wake_ms && w->wake_ms <= now_ms) {
+        if (w && w->wake_ms && w->wake_ms <= now_ms) {
             w->wake_ms = 0;
             if (!host->hooks.wake || !host->hooks.wake(host->hooks.ud, w, now_ms)) {
-                wui_tk_yasl_window_redraw(w);
+                if (host_has_window(host, w) && !w->closed) {
+                    wui_tk_yasl_window_redraw(w);
+                }
             }
         }
     }

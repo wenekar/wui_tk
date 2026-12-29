@@ -642,6 +642,23 @@ static void disabled_item_does_not_paint_hover_test(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void list_sanitized_has_items_and_post_destroy_test(void) {
+    wui_tk_list list = {0};
+    wui_tk_list_init(&list);
+    /* Invalid UTF-8 bytes are stripped on insert; wui_tk_list_has_items matches sanitized text. */
+    const wui_tk_list_item raw_items[] = {
+        { .label = "Open\xFF" "File", .shortcut = "Ctrl+\xFE" "O", .action = 10 },
+        { .label = "Save", .shortcut = "Ctrl+S", .action = 11 },
+    };
+    assert(wui_tk_list_set_items(&list, raw_items, 2) == WUI_TK_OK);
+    assert(wui_tk_list_has_items(&list, raw_items, 2));
+    assert(strcmp(wui_tk_list_item_at(&list, 0)->label, "OpenFile") == 0);
+
+    wui_tk_widget_destroy(&list.widget);
+    assert(wui_tk_list_set_items(&list, raw_items, 2) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_list_splice(&list, 0, 0, raw_items, 1) == WUI_TK_ERR_INVALID_ARG);
+}
+
 int main(void) {
     splice_preserves_selection_test();
     disabled_item_does_not_paint_hover_test();
@@ -664,6 +681,7 @@ int main(void) {
     non_focusable_list_does_not_take_focus_test();
     drop_indicator_follows_the_pointer_test();
     capture_lost_clears_drop_mark_test();
+    list_sanitized_has_items_and_post_destroy_test();
     wui_tk_ui_shutdown();
     puts("PASS: list tests");
     return 0;

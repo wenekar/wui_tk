@@ -103,7 +103,7 @@ static wui_tk_window_hit_area chrome_hit(wui_tk_yasl_window *w, wui_tk_vec2i pos
 
 static bool chrome_press(wui_tk_yasl_window *w, const wui_tk_input_mouse_event *mouse)
 {
-    if (mouse->popup || mouse->kind != WUI_TK_PTR_PRESS ||
+    if (!w->surface || mouse->popup || mouse->kind != WUI_TK_PTR_PRESS ||
         mouse->button != WUI_TK_POINTER_BUTTON_PRIMARY || mouse->device != WUI_TK_POINTER_DEVICE_MOUSE) {
         return false;
     }
@@ -244,6 +244,9 @@ static enum wui_tk_yasl_input_result ui_input_dispatch(
     case WUI_TK_INPUT_KIND_MOUSE: {
         if (chrome_press(w, &ev->mouse)) return WUI_TK_YASL_INPUT_HANDLED;
         wui_tk_surface *surf = wui_tk_yasl_ui_surface_at(w, ev->mouse.popup);
+        if (!surf) {
+            return WUI_TK_YASL_INPUT_HANDLED;
+        }
         event = wui_tk_ui_event_pointer(
             wui_tk_yasl_ui_pointer_from_input(&ev->mouse), now_ms);
         wui_tk_surface_dispatch(surf, &event);
@@ -450,6 +453,20 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
     }
 }
 
+static int32_t route_round_i32(double v)
+{
+    if (!isfinite(v)) {
+        return 0;
+    }
+    if (v <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (v >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)llround(v);
+}
+
 static void track_pointer(
     wui_tk_yasl_window *w,
     wui_tk_input_mouse_event *m,
@@ -472,8 +489,10 @@ static void track_pointer(
         /* Keep the event local for popup dispatch and expose window-relative
          * coordinates to callers such as menu dismissal handlers. */
         double scale = wui_tk_yasl_window_scale(w);
-        pos.x += (int32_t)lround(popup_offset->x * scale);
-        pos.y += (int32_t)lround(popup_offset->y * scale);
+        int32_t dx = route_round_i32(popup_offset->x * scale);
+        int32_t dy = route_round_i32(popup_offset->y * scale);
+        pos.x = wui_tk_sat_i32((int64_t)pos.x + dx);
+        pos.y = wui_tk_sat_i32((int64_t)pos.y + dy);
         wui_tk_vec2i size = wui_tk_surface_viewport(&w->ui.screen);
         w->pointer.inside = pos.x >= 0 && pos.x < size.x && pos.y >= 0 && pos.y < size.y;
     } else {
@@ -485,13 +504,16 @@ static void track_pointer(
 static bool popup_offset_of(
     const wui_tk_yasl_window *w, int popup, wui_tk_vec2i *offset)
 {
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
     int x, y, popup_x, popup_y;
-    if (popup <= 0 || popup >= w->native_count || !w->surface ||
+    if (!ui || !ui->menu_popup || popup <= 0 || popup > ui->menu_popups ||
+        !ui->menu_popup[popup - 1].surface || !w->surface ||
         yasl_surface_get_position(w->surface, &x, &y) < 0 ||
-        yasl_surface_get_position(w->natives[popup].surface, &popup_x, &popup_y) < 0) {
+        yasl_surface_get_position(ui->menu_popup[popup - 1].surface, &popup_x, &popup_y) < 0) {
         return false;
     }
-    *offset = wui_tk_vec2i_make(popup_x - x, popup_y - y);
+    *offset = wui_tk_vec2i_make(wui_tk_sat_i32((int64_t)popup_x - x),
+                                wui_tk_sat_i32((int64_t)popup_y - y));
     return true;
 }
 

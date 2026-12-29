@@ -42,6 +42,20 @@ static void tb_fonts_of(
     wui_tk_widget_font(&tb->widget, active, WUI_TK_UI_FONT_BOLD, &out->bold);
 }
 
+static int32_t tb_scene_round(double v) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double r = round(v);
+    if (r >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (r <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)r;
+}
+
 /* Records label fitted to max_w, ending in an ellipsis when it does not fit, with its line
  * box at x and y. */
 static bool tb_title(
@@ -65,7 +79,7 @@ static bool tb_title(
         return true;
     }
     return wui_tk_ui_text_draw_offset(
-        font, scene, wui_tk_rect2i_make(at.x + width, at.y, ellipsis, font->line_h),
+        font, scene, wui_tk_rect2i_make(wui_tk_sat_i32((int64_t)at.x + width), at.y, ellipsis, font->line_h),
         color, wui_tk_str_from("\xE2\x80\xA6", 3u), y_off);
 }
 
@@ -125,8 +139,9 @@ bool wui_tk_tabbar_build_drag_scene(
     wui_tk_scene *scene,
     wui_tk_vec2i *image_size,
     wui_tk_vec2i *hotspot) {
-    if (!tb || !scene || !image_size || !hotspot ||
-        index < 0 || index >= tb->state.n_tabs || tb->state.size.x <= 0) {
+    if (!tb || tb->widget.impl.destroyed || !scene || !image_size || !hotspot ||
+        !tb->state.labels || index < 0 || index >= tb->state.n_tabs ||
+        index >= tb->state.labels_cap || tb->state.size.x <= 0) {
         return false;
     }
     const wui_tk_tab_label *tabs = tb->state.labels;
@@ -161,8 +176,8 @@ bool wui_tk_tabbar_build_drag_scene(
     wui_tk_insets2i card_pad = wui_tk_css_ctx_insets(ctx, card->padding, 0);
     int32_t pad = card_pad.left;
     int32_t gap = wui_tk_css_ctx_inset(ctx, card->gap, 0);
-    int32_t card_w = has_preview ? preview_image->size.x + pad * 2 : 0;
-    int32_t card_h = has_preview ? preview_image->size.y + pad * 2 : 0;
+    int32_t card_w = has_preview ? wui_tk_sat_i32((int64_t)preview_image->size.x + (int64_t)pad * 2) : 0;
+    int32_t card_h = has_preview ? wui_tk_sat_i32((int64_t)preview_image->size.y + (int64_t)pad * 2) : 0;
 
     int32_t total_w = tab_rect.width;
     if (has_preview && card_w > total_w) {
@@ -170,7 +185,7 @@ bool wui_tk_tabbar_build_drag_scene(
     }
     int32_t total_h = tab_rect.height;
     if (has_preview) {
-        total_h += gap + card_h;
+        total_h = wui_tk_sat_i32((int64_t)total_h + gap + card_h);
     }
 
     int32_t radius = l.radius;
@@ -187,7 +202,7 @@ bool wui_tk_tabbar_build_drag_scene(
     if (wui_tk_scene_add_shadow_px(
             scene,
             wui_tk_rect2i_make(shadow_at.x, shadow_at.y, r.width, r.height),
-            radius + 2, blur, shadow_color) != WUI_TK_OK ||
+            wui_tk_sat_i32((int64_t)radius + 2), blur, shadow_color) != WUI_TK_OK ||
         wui_tk_scene_add_rounded_rect_px(
             scene, r, radius,
             (active->has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u
@@ -197,7 +212,7 @@ bool wui_tk_tabbar_build_drag_scene(
 
     wui_tk_rect2i close_box = tb_close_box(r, l.close_w, l.close_h, l.close_pad);
     int32_t text_x = l.tab_pad;
-    int32_t avail = close_box.x - l.close_gap - text_x;
+    int32_t avail = wui_tk_sat_i32((int64_t)close_box.x - l.close_gap - text_x);
     const char *label = tb_tab_text(tb, tabs[index].text);
     float drag_y_off = 0.0f;
     int32_t drag_y = wui_tk_ui_text_center_y_offset(&fonts.bold, 0, r.height, false, &drag_y_off);
@@ -210,11 +225,13 @@ bool wui_tk_tabbar_build_drag_scene(
     }
 
     if (has_preview) {
-        wui_tk_rect2i card_box = wui_tk_rect2i_make(0, tab_rect.height + gap, card_w, card_h);
+        wui_tk_rect2i card_box = wui_tk_rect2i_make(
+            0, wui_tk_sat_i32((int64_t)tab_rect.height + gap), card_w, card_h);
         if (wui_tk_scene_add_shadow_px(
                 scene,
                 wui_tk_rect2i_make(
-                    card_box.x + shadow_at.x, card_box.y + shadow_at.y,
+                    wui_tk_sat_i32((int64_t)card_box.x + shadow_at.x),
+                    wui_tk_sat_i32((int64_t)card_box.y + shadow_at.y),
                     card_box.width, card_box.height),
                 l.preview_radius, blur, shadow_color) != WUI_TK_OK ||
             wui_tk_scene_add_rounded_rect_px(
@@ -223,7 +240,9 @@ bool wui_tk_tabbar_build_drag_scene(
                     ? card->bg_color : (wui_tk_color){0}) != WUI_TK_OK) {
             goto fail;
         }
-        wui_tk_vec2i img_pos = wui_tk_vec2i_make(card_box.x + pad, card_box.y + pad);
+        wui_tk_vec2i img_pos = wui_tk_vec2i_make(
+            wui_tk_sat_i32((int64_t)card_box.x + pad),
+            wui_tk_sat_i32((int64_t)card_box.y + pad));
         if (wui_tk_scene_add_cpu_image_px(scene, img_pos, preview_image) != WUI_TK_OK) {
             goto fail;
         }
@@ -231,7 +250,7 @@ bool wui_tk_tabbar_build_drag_scene(
 
     *image_size = wui_tk_vec2i_make(total_w, total_h);
     hotspot->x = tb->state.drag_grab_x;
-    hotspot->y = tb->state.drag_origin.y - tab_rect.y;
+    hotspot->y = wui_tk_sat_i32((int64_t)tb->state.drag_origin.y - tab_rect.y);
     if (hotspot->x < 0) hotspot->x = 0;
     if (hotspot->x >= total_w) hotspot->x = total_w - 1;
     if (hotspot->y < 0) hotspot->y = 0;
@@ -318,8 +337,9 @@ bool tb_scene_emit(
                      tb->state.drag_state == WUI_TK_TAB_DRAG_DETACH);
     int32_t drag_idx = dragging ? tb->state.drag_tab : -1;
 
-    float base_x = (float)l.pad.left;
-    int32_t tab_y = l.pad.top + (l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2;
+    double base_x = (double)l.pad.left;
+    int32_t tab_y = wui_tk_sat_i32(
+        (int64_t)l.pad.top + ((int64_t)l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2);
     bool clipped_right = false;
 
     wui_tk_rect2i drop_r = {0};
@@ -364,30 +384,32 @@ bool tb_scene_emit(
       tb->state.pressed_tab == (idx)))
 
     float prev_fade = 1.0f;
+    int64_t close_min_w = (int64_t)l.close_w + (int64_t)l.close_pad * 2;
+    int64_t max_right = (int64_t)size.x - l.pad.right;
     for (int32_t i = 0; i < n_tabs; i++) {
         float open = tb_open_progress(tb, i);
         float fade = tb_open_fade(open);
         float f0 = prev_fade;
         prev_fade = fade;
 
-        float tw_f = l.share * open;
-        int32_t tw = (int32_t)roundf(tw_f);
+        double tw_f = (double)l.share * (double)open;
+        int32_t tw = tb_scene_round(tw_f);
         if (tw < 0) tw = 0;
-        int32_t cur_x = (int32_t)roundf(base_x);
-        base_x += tw_f + (float)l.gap * open;
+        int32_t cur_x = tb_scene_round(base_x);
+        base_x += tw_f + (double)l.gap * (double)open;
 
         if (i == drag_idx) {
             continue;
         }
 
-        int32_t tx = cur_x + (int32_t)roundf(tb_tab_offset(tb, i));
+        int64_t tx = (int64_t)cur_x + tb_scene_round((double)tb_tab_offset(tb, i));
         if (tx >= size.x) {
             clipped_right = true;
             continue;
         }
-        int32_t w = tw;
-        if (tx + w > size.x - l.pad.right) {
-            w = size.x - l.pad.right - tx;
+        int64_t w = tw;
+        if (tx + w > max_right) {
+            w = max_right - tx;
             clipped_right = true;
         }
         if (w <= 0) {
@@ -397,7 +419,7 @@ bool tb_scene_emit(
             return false;
         }
 
-        wui_tk_rect2i r = wui_tk_rect2i_make(tx, tab_y, w, l.tab_height);
+        wui_tk_rect2i r = wui_tk_rect2i_make(wui_tk_sat_i32(tx), tab_y, wui_tk_sat_i32(w), l.tab_height);
 
         if (i > 0 && !TB_TAB_HOT(i) && !TB_TAB_HOT(i - 1)) {
             if (!sep) {
@@ -481,16 +503,17 @@ bool tb_scene_emit(
 
         wui_tk_rect2i close_box = {0};
         bool has_close = false;
-        if (content_clip || r.width >= l.close_w + l.close_pad * 2) {
+        if (content_clip || (int64_t)r.width >= close_min_w) {
             close_box = tb_close_box(r, l.close_w, l.close_h, l.close_pad);
             has_close = true;
         }
-        int32_t title_right = has_close ? close_box.x - l.close_gap
-                                        : wui_tk_rect2i_end(r).x - l.tab_pad;
+        int64_t title_right = has_close
+            ? (int64_t)close_box.x - l.close_gap
+            : (int64_t)wui_tk_rect2i_end(r).x - l.tab_pad;
 
         const char *label = tb_tab_text(tb, tabs[i].text);
-        int32_t text_x = r.x + l.tab_pad;
-        int32_t avail = title_right - text_x;
+        int64_t text_x = (int64_t)r.x + l.tab_pad;
+        int32_t avail = wui_tk_sat_i32(title_right - text_x);
         wui_tk_color txt_c;
         if (tabs[i].active) {
             txt_c = active_text;
@@ -523,7 +546,7 @@ bool tb_scene_emit(
             title_y_off += (float)(title_y - r.y);
             title_y = r.y;
         }
-        if (!tb_title(scene, title_font, wui_tk_vec2i_make(text_x, title_y),
+        if (!tb_title(scene, title_font, wui_tk_vec2i_make(wui_tk_sat_i32(text_x), title_y),
                       txt_c, label, avail, title_y_off)) {
             return false;
         }
@@ -664,15 +687,16 @@ bool tb_scene_emit(
     wui_tk_rect2i nr = {0};
     bool has_new = false;
     if (l.new_tab_width > 0) {
-        int32_t nx = (int32_t)roundf(base_x);
+        int64_t nx = tb_scene_round(base_x);
         if (tb->state.external_drag) {
-            nx += (int32_t)roundf(l.share) + l.gap;
+            nx += (int64_t)tb_scene_round((double)l.share) + l.gap;
         }
-        int32_t max_x = size.x - l.pad.right - l.new_tab_width;
+        int64_t max_x = (int64_t)size.x - l.pad.right - l.new_tab_width;
         if (nx > max_x) nx = max_x;
         if (nx >= l.pad.left) {
-            int32_t new_y = l.pad.top + (l.height - l.pad.top - l.pad.bottom - l.new_tab_height) / 2;
-            nr = wui_tk_rect2i_make(nx, new_y, l.new_tab_width, l.new_tab_height);
+            int32_t new_y = wui_tk_sat_i32(
+                (int64_t)l.pad.top + ((int64_t)l.height - l.pad.top - l.pad.bottom - l.new_tab_height) / 2);
+            nr = wui_tk_rect2i_make(wui_tk_sat_i32(nx), new_y, l.new_tab_width, l.new_tab_height);
             has_new = true;
         }
     }
@@ -745,7 +769,7 @@ bool tb_scene_emit(
             : wui_tk_vec2i_make(0, 0);
         wui_tk_rect2i sh = wui_tk_rect2i_translate(r, shadow_at);
         if (wui_tk_scene_add_rounded_rect_px(
-                scene, sh, radius > 0 ? radius + 2 : 0,
+                scene, sh, radius > 0 ? wui_tk_sat_i32((int64_t)radius + 2) : 0,
                 has_card_shadow ? card->shadow_color : (wui_tk_color){0}) != WUI_TK_OK) {
             return false;
         }

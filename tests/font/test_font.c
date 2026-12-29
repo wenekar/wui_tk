@@ -9,6 +9,7 @@
 #include "wui_tk/unicode.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1501,6 +1502,67 @@ static void test_icon_font_forces_grayscale_aa(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+static void test_atlas_wide_glyph_and_ub_guards(void) {
+    /* Extreme initial_atlas_size / max_atlas_size clamp safely without pow2 wrap to 0. */
+    wui_tk_font_system_desc huge_desc = {
+        .initial_atlas_size = 64u,
+        .max_atlas_size = UINT32_MAX,
+        .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS,
+        .aa_mode = WUI_TK_FONT_AA_GRAYSCALE,
+    };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&huge_desc);
+    assert(sys != NULL);
+    assert(sys->atlas.width == 64u && sys->atlas.max_size == 16384u);
+
+    /* Packing a glyph wider than the current atlas width grows the atlas instead of overflowing. */
+    wui_tk_raster_bitmap wide_bm = {0};
+    assert(wui_tk_raster_bitmap_alloc(&wide_bm, 100u, 10u, false));
+    memset(wide_bm.alpha, 0xAB, 100u * 10u);
+    int16_t gx = 0, gy = 0;
+    assert(wui_tk_atlas_pack(sys, &wide_bm, &gx, &gy));
+    assert(sys->atlas.width >= 128u && gx >= 0 && gy >= 0);
+    assert(wui_tk_font_atlas_sample(sys, gx + 99, gy + 9) == 0xABu);
+    wui_tk_raster_bitmap_destroy(&wide_bm);
+
+    /* shape_grid_run rejects NULL output buffer when out_cap > 0. */
+    uint32_t cp = 'A';
+    uint32_t out_n = 0u;
+    assert(wui_tk_font_shape_grid_run(
+        sys, WUI_TK_FONT_MONO, 14.0f, &cp, 1u, 0u, 0u, NULL, 4u, &out_n) ==
+           WUI_TK_ERR_INVALID_ARG);
+
+    /* Non-finite / huge size_px and {NULL, >0} italic family_list must not trigger UB. */
+    wui_tk_font_metrics m = {0};
+    wui_tk_font5x7_metrics(INFINITY, 1.0f, &m);
+    assert(isfinite(m.line_height_px) && m.line_height_px > 0.0f);
+    assert(wui_tk_font_get_metrics(sys, WUI_TK_FONT_REGULAR, 1e30f, &m) == WUI_TK_OK);
+    assert(isfinite(m.line_height_px) && m.line_height_px > 0.0f);
+
+    wui_tk_font_desc bad_fam = {
+        .role = WUI_TK_FONT_REGULAR,
+        .flags = WUI_TK_FONT_DESC_ITALIC,
+        .size_px = 14.0f,
+        .device_pixel_ratio = 1.0f,
+        .family_list = wui_tk_str_from(NULL, 5u),
+    };
+    wui_tk_text_bounds tb = {0};
+    assert(wui_tk_font_measure_text_desc(sys, &bad_fam, WUI_TK_LIT("Hi"), 0.0f, &tb) == WUI_TK_OK);
+
+    /* Zero-sized glyphs reject color/subpx planes without memset(NULL, 0, 0) or NULL+0 UB. */
+    wui_tk_glyph zero_g = {0};
+    assert(!wui_tk_glyph_color_plane(&zero_g));
+    assert(!wui_tk_glyph_subpx_plane(&zero_g));
+    zero_g.width = 4u;
+    assert(!wui_tk_glyph_subpx_plane(&zero_g));
+
+    /* Huge cell point size saturates cleanly in wui_tk_font_size_px without signed overflow. */
+    wui_tk_font_size big_sz = { .pt = INT_MAX, .scale_120 = 120u };
+    int big_px = wui_tk_font_size_px(NULL, big_sz);
+    assert(big_px > 0 && big_px <= UINT16_MAX / 4);
+
+    wui_tk_font_system_destroy(sys);
+}
+
 int main(void) {
     bool fc_retained = wui_tk_test_fc_retain();
     test_font5x7_zero_ttf_fallback();
@@ -1520,6 +1582,7 @@ int main(void) {
     test_glyph_intern_expand_and_epoch();
     test_cell_font_settings_and_size();
     test_cell_font_instance_cache_and_draw();
+    test_atlas_wide_glyph_and_ub_guards();
     wui_tk_test_fc_release(fc_retained);
     printf("test_font: all assertions passed\n");
     return 0;

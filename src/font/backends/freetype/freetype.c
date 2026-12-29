@@ -388,8 +388,9 @@ static bool ft_rasterize_glyph(wui_tk_cell_font_handle *face, uint32_t codepoint
         }
     }
 
-    return ft_fit_coverable(session, ft, ts, &codepoint, 1, style,
-                            wui_tk_font_prefers_emoji(codepoint, style), phase, out);
+    uint32_t fallback_cp = len > 0 ? cps[0] : codepoint;
+    return ft_fit_coverable(session, ft, ts, &fallback_cp, 1, style,
+                            wui_tk_font_prefers_emoji(fallback_cp, style), phase, out);
 }
 
 static bool core_unchanged(wui_tk_ft_tls_slot *ts, const wui_tk_ft_shaped_run *run,

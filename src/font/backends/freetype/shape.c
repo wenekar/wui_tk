@@ -363,10 +363,10 @@ static void ink_add_box(wui_tk_font_box *ink, const struct wui_tk_ft_raster_entr
 static wui_tk_font_box scale_box(const wui_tk_font_box *b, wui_tk_font_box box,
                                  int left, int top, int run_w, int run_h) {
     wui_tk_font_box dst = {
-        box.x + (b->x - left) * box.w / run_w,
-        box.y + (b->y - top) * box.h / run_h,
-        b->w * box.w / run_w,
-        b->h * box.h / run_h
+        (int)((int64_t)box.x + ((int64_t)b->x - left) * (int64_t)box.w / run_w),
+        (int)((int64_t)box.y + ((int64_t)b->y - top) * (int64_t)box.h / run_h),
+        (int)((int64_t)b->w * (int64_t)box.w / run_w),
+        (int)((int64_t)b->h * (int64_t)box.h / run_h)
     };
     if (dst.w < 1) dst.w = 1;
     if (dst.h < 1) dst.h = 1;
@@ -498,8 +498,13 @@ bool wui_tk_ft_fit_single(const wui_tk_font_session *session, wui_tk_ft_tls_slot
     if (!wui_tk_ft_blank_overhang(g, cols, &inked)) {
         return true;
     }
-    return wui_tk_glyph_reset(g, (unsigned)cols, (unsigned)wui_tk_font_thread_metrics.cell_h) &&
-           draw_run_ink(g, &ri, box, run_w, run_h, &inked);
+    if (!wui_tk_glyph_reset(g, (unsigned)cols, (unsigned)wui_tk_font_thread_metrics.cell_h) ||
+        !draw_run_ink(g, &ri, box, run_w, run_h, &inked)) {
+        return false;
+    }
+    g->y_offset = (int16_t)box.y;
+    g->advance = (int16_t)ri.advance;
+    return true;
 }
 
 bool wui_tk_ft_fit_cells(const wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,

@@ -125,17 +125,17 @@ static void spinner_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
     }
     int32_t radius = (side - dot) / 2;
     wui_tk_vec2i center = wui_tk_vec2i_make(
-        content.x + content.width / 2,
-        content.y + content.height / 2);
+        wui_tk_sat_i32((int64_t)content.x + content.width / 2),
+        wui_tk_sat_i32((int64_t)content.y + content.height / 2));
     for (int32_t i = 0; i < SPINNER_STEPS; i++) {
         int32_t step = (spinner->state.phase + i) % SPINNER_STEPS;
         float angle = (float)step * 6.2831853f / (float)SPINNER_STEPS;
         float opacity = 0.15f + 0.85f * (float)(SPINNER_STEPS - i) / (float)SPINNER_STEPS;
-        wui_tk_rect2i rect = wui_tk_rect2i_make(
-            (int32_t)lroundf((float)center.x + cosf(angle) * (float)radius) - dot / 2,
-            (int32_t)lroundf((float)center.y + sinf(angle) * (float)radius) - dot / 2,
-            dot,
-            dot);
+        double dx = round((double)center.x + (double)cosf(angle) * (double)radius) - (double)(dot / 2);
+        double dy = round((double)center.y + (double)sinf(angle) * (double)radius) - (double)(dot / 2);
+        int32_t rx = !isfinite(dx) ? 0 : (dx >= (double)INT32_MAX ? INT32_MAX : (dx <= (double)INT32_MIN ? INT32_MIN : (int32_t)dx));
+        int32_t ry = !isfinite(dy) ? 0 : (dy >= (double)INT32_MAX ? INT32_MAX : (dy <= (double)INT32_MIN ? INT32_MIN : (int32_t)dy));
+        wui_tk_rect2i rect = wui_tk_rect2i_make(rx, ry, dot, dot);
         wui_tk_paint_rounded_rect(paint, rect, dot / 2, wui_tk_color_opacity(color, opacity));
     }
 }
@@ -146,12 +146,14 @@ static uint64_t spinner_tick(wui_tk_widget *widget, uint64_t now_ms) {
         return 0u;
     }
     if (spinner->state.next_tick == 0u) {
-        spinner->state.next_tick = now_ms + SPINNER_TICK_MS;
+        spinner->state.next_tick = now_ms > UINT64_MAX - SPINNER_TICK_MS
+            ? UINT64_MAX : now_ms + SPINNER_TICK_MS;
     } else if (now_ms >= spinner->state.next_tick) {
         spinner->state.phase = (spinner->state.phase + 1) % SPINNER_STEPS;
-        while (now_ms >= spinner->state.next_tick) {
-            spinner->state.next_tick += SPINNER_TICK_MS;
-        }
+        uint64_t cur = spinner->state.next_tick;
+        uint64_t steps = (now_ms - cur) / SPINNER_TICK_MS + 1u;
+        spinner->state.next_tick = steps > (UINT64_MAX - cur) / SPINNER_TICK_MS
+            ? UINT64_MAX : cur + steps * SPINNER_TICK_MS;
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     return spinner->state.next_tick;

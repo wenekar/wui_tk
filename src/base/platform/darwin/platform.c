@@ -150,6 +150,9 @@ char **wui_tk_platform_locales_list(size_t *count) {
         if (dot && (strcmp(dot, ".UTF-8") == 0 || strcmp(dot, ".utf8") == 0)) {
             if (wui_tk_platform_locale_valid(name)) {
                 if (*count == cap) {
+                    if (cap > SIZE_MAX / 2u || cap * 2u > SIZE_MAX / sizeof(*list)) {
+                        break;
+                    }
                     size_t new_cap = cap * 2u;
                     char **new_list = realloc(list, new_cap * sizeof(*list));
                     if (!new_list) {
@@ -170,11 +173,17 @@ char **wui_tk_platform_locales_list(size_t *count) {
 }
 
 void wui_tk_platform_close_fds_from(int first) {
+    if (first < 0) {
+        first = 0;
+    }
     long limit = sysconf(_SC_OPEN_MAX);
     if (limit < first) {
         limit = 1024;
     }
-    for (int fd = first; fd < limit; fd++) {
+    if (limit > INT_MAX) {
+        limit = INT_MAX;
+    }
+    for (int fd = first; fd < (int)limit; fd++) {
         close(fd);
     }
 }

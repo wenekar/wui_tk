@@ -168,15 +168,19 @@ static wui_tk_list_metrics compute_metrics(const wui_tk_list *l) {
         .valid = true
     };
     if ((w->style.has_flags & WUI_TK_CSS_HAS_SHADOW) != 0u) {
-        int32_t sx = wui_tk_css_resolve_int(w->style.shadow_x, 0.0f, 0.0f, scale, true);
-        int32_t sy = wui_tk_css_resolve_int(w->style.shadow_y, 0.0f, 0.0f, scale, true);
+        int32_t sx = wui_tk_css_resolve_int(w->style.shadow_x, 0.0f, 0.0f, scale, false);
+        int32_t sy = wui_tk_css_resolve_int(w->style.shadow_y, 0.0f, 0.0f, scale, false);
         int32_t extent = wui_tk_shadow_extent(
             wui_tk_css_resolve_int(w->style.shadow_blur, 0.0f, 0.0f, scale, true));
+        int64_t top = (int64_t)extent - sy;
+        int64_t right = (int64_t)extent + sx;
+        int64_t bottom = (int64_t)extent + sy;
+        int64_t left = (int64_t)extent - sx;
         m.shadow = wui_tk_insets2i_make(
-            extent - sy > 0 ? extent - sy : 0,
-            extent + sx > 0 ? extent + sx : 0,
-            extent + sy > 0 ? extent + sy : 0,
-            extent - sx > 0 ? extent - sx : 0);
+            top > 0 ? wui_tk_sat_i32(top) : 0,
+            right > 0 ? wui_tk_sat_i32(right) : 0,
+            bottom > 0 ? wui_tk_sat_i32(bottom) : 0,
+            left > 0 ? wui_tk_sat_i32(left) : 0);
     }
     return m;
 }
@@ -239,7 +243,8 @@ static void list_style_changed(wui_tk_widget *widget) {
 }
 
 static int32_t separator_height(const wui_tk_list_metrics *m) {
-    return m->sep_margin.top + m->sep_thickness + m->sep_margin.bottom;
+    return wui_tk_sat_i32(
+        (int64_t)m->sep_margin.top + m->sep_thickness + m->sep_margin.bottom);
 }
 
 /* Widths in physical pixels of the marks at the right edge of a row, in drawing order from
@@ -261,11 +266,12 @@ static row_marks row_marks_of(const wui_tk_list_item *item, const wui_tk_ui_font
         .shortcut = item->shortcut ? wui_tk_ui_text_width(font, wui_tk_cstr(item->shortcut)) : 0,
         .arrow = (item->flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u
             ? wui_tk_svg_icon_width(WUI_TK_SVG_CHEVRON_RIGHT, font->line_h) : 0,
-        .space = (font->line_h + 2) / 4,
+        .space = (int32_t)(((int64_t)font->line_h + 2) / 4),
     };
     int32_t shown = (marks.check > 0) + (marks.shortcut > 0) + (marks.arrow > 0);
-    marks.total = marks.check + marks.shortcut + marks.arrow +
-                  (shown > 1 ? (shown - 1) * marks.space : 0);
+    marks.total = wui_tk_sat_i32(
+        (int64_t)marks.check + marks.shortcut + marks.arrow +
+        (shown > 1 ? (int64_t)(shown - 1) * marks.space : 0));
     return marks;
 }
 
@@ -273,23 +279,25 @@ static wui_tk_vec2i row_size(const wui_tk_list *l, const wui_tk_ui_font *font, i
     const wui_tk_list_metrics *m = &l->state.metrics;
     const wui_tk_list_item *it = &l->state.items[i];
     if ((it->flags & WUI_TK_LIST_ITEM_SEPARATOR) != 0u) {
-        return wui_tk_vec2i_make(m->sep_margin.left + m->sep_margin.right, separator_height(m));
+        return wui_tk_vec2i_make(
+            wui_tk_sat_i32((int64_t)m->sep_margin.left + m->sep_margin.right),
+            separator_height(m));
     }
-    int32_t w = m->item_pad.left + m->item_pad.right +
+    int64_t w = (int64_t)m->item_pad.left + m->item_pad.right +
                 wui_tk_ui_text_width(font, wui_tk_cstr(it->label));
     int32_t marks = row_marks_of(it, font).total;
     if (marks > 0) {
-        w += m->gap + marks;
+        w += (int64_t)m->gap + marks;
     }
-    return wui_tk_vec2i_make(w, wui_tk_list_row_height(l));
+    return wui_tk_vec2i_make(wui_tk_sat_i32(w), wui_tk_list_row_height(l));
 }
 
 static wui_tk_vec2i list_measure(
     const wui_tk_widget *widget,
     wui_tk_constraints constraints) {
     const wui_tk_list *l = list_of(widget);
-    int32_t pad = l->state.metrics.edge_pad;
-    wui_tk_vec2i size = wui_tk_vec2i_make(2 * pad, 2 * pad);
+    int64_t pad = l->state.metrics.edge_pad;
+    int64_t total_y = 2 * pad;
     int32_t width = 0;
     wui_tk_css_style font_fb;
     wui_tk_ui_font font;
@@ -299,23 +307,28 @@ static wui_tk_vec2i list_measure(
         if (row.x > width) {
             width = row.x;
         }
-        size.y += row.y;
+        total_y += row.y;
     }
-    size.x += width;
+    wui_tk_vec2i size = wui_tk_vec2i_make(
+        wui_tk_sat_i32(2 * pad + width),
+        wui_tk_sat_i32(total_y));
     return wui_tk_constraints_clamp(constraints, size);
 }
 
 static void list_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     wui_tk_list *l = list_of(widget);
-    int32_t pad = l->state.metrics.edge_pad;
-    int32_t y = bounds.y + pad;
+    int64_t pad = l->state.metrics.edge_pad;
+    int64_t y = (int64_t)bounds.y + pad;
+    int32_t row_x = wui_tk_sat_i32((int64_t)bounds.x + pad);
+    int64_t row_w64 = (int64_t)bounds.width - 2 * pad;
+    int32_t row_w = row_w64 > 0 ? wui_tk_sat_i32(row_w64) : 0;
     int32_t row_h = wui_tk_list_row_height(l);
     int32_t sep_h = separator_height(&l->state.metrics);
     for (int32_t i = 0; i < l->state.n; i++) {
         int32_t h = (l->state.items[i].flags & WUI_TK_LIST_ITEM_SEPARATOR) != 0u ? sep_h : row_h;
         wui_tk_widget_place(
             &l->state.rows[i].widget,
-            wui_tk_rect2i_make(bounds.x + pad, y, bounds.width - 2 * pad, h));
+            wui_tk_rect2i_make(row_x, wui_tk_sat_i32(y), row_w, h));
         y += h;
     }
 }
@@ -450,20 +463,21 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
                ? item->text_color
                : wui_tk_rgba(255u, 255u, 255u, 255u));
     row_marks marks = row_marks_of(it, font);
-    int32_t avail = box.width - m->item_pad.left - m->item_pad.right -
-                    (marks.total > 0 ? m->gap + marks.total : 0);
+    int64_t avail64 = (int64_t)box.width - m->item_pad.left - m->item_pad.right -
+                      (marks.total > 0 ? (int64_t)m->gap + marks.total : 0);
+    int32_t avail = avail64 > 0 ? wui_tk_sat_i32(avail64) : 0;
     wui_tk_str label_s = wui_tk_cstr(it->label);
     int32_t label_w = 0;
     int32_t ellipsis_w = 0;
     size_t label_len = wui_tk_ui_text_fit_ellipsis(font, label_s, avail, &label_w, &ellipsis_w);
     wui_tk_rect2i label_box = wui_tk_rect2i_make(
-        box.x + m->item_pad.left, text_y, label_w, font->line_h);
+        wui_tk_sat_i32((int64_t)box.x + m->item_pad.left), text_y, label_w, font->line_h);
     if (label_len > 0u) {
         wui_tk_ui_text_draw_offset(
             font, paint->scene, label_box, fg, wui_tk_str_from(it->label, label_len), text_y_off);
     }
     if (ellipsis_w > 0) {
-        label_box.x += label_w;
+        label_box.x = wui_tk_sat_i32((int64_t)label_box.x + label_w);
         label_box.width = ellipsis_w;
         wui_tk_ui_text_draw_offset(
             font, paint->scene, label_box, fg, wui_tk_str_from("\xE2\x80\xA6", 3u), text_y_off);
@@ -496,23 +510,26 @@ static void row_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint) 
         sc = wui_tk_widget_part_ref(&l->widget, parts->shortcut, pseudo, &sc_fb);
     }
     wui_tk_color mark_fg = (sc->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) != 0u ? sc->text_color : fg;
-    int32_t x = box.x + box.width - m->item_pad.right - marks.total;
+    int64_t x = (int64_t)box.x + box.width - m->item_pad.right - marks.total;
     if (marks.check > 0) {
         wui_tk_svg_icon_draw(
-            paint->scene, WUI_TK_SVG_CHECK, wui_tk_rect2i_make(x, box.y, marks.check, box.height),
+            paint->scene, WUI_TK_SVG_CHECK,
+            wui_tk_rect2i_make(wui_tk_sat_i32(x), box.y, marks.check, box.height),
             font->line_h, mark_fg);
-        x += marks.check + marks.space;
+        x += (int64_t)marks.check + marks.space;
     }
     if (marks.shortcut > 0) {
         wui_tk_ui_text_draw_offset(
-            font, paint->scene, wui_tk_rect2i_make(x, text_y, marks.shortcut, font->line_h),
+            font, paint->scene,
+            wui_tk_rect2i_make(wui_tk_sat_i32(x), text_y, marks.shortcut, font->line_h),
             mark_fg, wui_tk_cstr(it->shortcut), text_y_off);
-        x += marks.shortcut + marks.space;
+        x += (int64_t)marks.shortcut + marks.space;
     }
     if (marks.arrow > 0) {
         wui_tk_svg_icon_draw(
             paint->scene, WUI_TK_SVG_CHEVRON_RIGHT,
-            wui_tk_rect2i_make(x, box.y, marks.arrow, box.height), font->line_h, mark_fg);
+            wui_tk_rect2i_make(wui_tk_sat_i32(x), box.y, marks.arrow, box.height),
+            font->line_h, mark_fg);
     }
 }
 
@@ -599,7 +616,7 @@ static const wui_tk_widget_ops ROW_OPS = {
 static void notify(wui_tk_list *l, wui_tk_action_kind kind, int32_t index, uint32_t modifiers) {
     wui_tk_action act = {0};
     act.kind = kind;
-    act.id = index >= 0 ? l->state.items[index].action : -1;
+    act.id = (index >= 0 && index < l->state.n) ? l->state.items[index].action : -1;
     act.index = index;
     act.modifiers = modifiers;
     wui_tk_widget_notify(&l->widget, act);
@@ -646,12 +663,13 @@ static wui_tk_rect2i drop_line(
     const wui_tk_rect2i *row,
     int32_t thickness,
     bool bottom) {
-    int32_t pad = l->state.metrics.edge_pad;
+    int64_t pad = l->state.metrics.edge_pad;
     wui_tk_rect2i b = l->widget.bounds;
+    int64_t width = (int64_t)b.width - 2 * pad;
     return wui_tk_rect2i_make(
-        b.x + pad,
-        bottom ? wui_tk_rect2i_end(*row).y - thickness : row->y,
-        b.width - 2 * pad,
+        wui_tk_sat_i32((int64_t)b.x + pad),
+        bottom ? wui_tk_sat_i32((int64_t)wui_tk_rect2i_end(*row).y - thickness) : row->y,
+        width > 0 ? wui_tk_sat_i32(width) : 0,
         thickness);
 }
 
@@ -686,12 +704,12 @@ static void drop_at(wui_tk_list *l, wui_tk_vec2i pos) {
         next.mark = WUI_TK_DROP_MARK_ROW;
     } else {
         wui_tk_rect2i r = l->state.rows[row].widget.bounds;
-        int32_t rel = pos.y - r.y;
-        if (r.height > 0 && rel * 4 < r.height) {
+        int64_t rel = (int64_t)pos.y - r.y;
+        if (r.height > 0 && rel * 4 < (int64_t)r.height) {
             slot = row;
             next.rect = drop_line(l, &r, thickness, false);
             next.mark = WUI_TK_DROP_MARK_ROW;
-        } else if (r.height > 0 && rel * 4 > r.height * 3) {
+        } else if (r.height > 0 && rel * 4 > (int64_t)r.height * 3) {
             slot = row + 1;
             next.rect = drop_line(l, &r, thickness, true);
             next.mark = WUI_TK_DROP_MARK_ROW;
@@ -771,7 +789,12 @@ static int32_t list_step_mods(wui_tk_list *l, int32_t dir, uint32_t modifiers) {
         i = dir > 0 ? -1 : 0;
     }
     for (int32_t k = 0; k < l->state.n; k++) {
-        i = (i + dir + l->state.n) % l->state.n;
+        i += dir;
+        if (i >= l->state.n) {
+            i = 0;
+        } else if (i < 0) {
+            i = l->state.n - 1;
+        }
         if (selectable(&l->state.items[i])) {
             list_select_mods(l, i, modifiers);
             return i;
@@ -814,7 +837,8 @@ static bool list_key(wui_tk_list *l, const wui_tk_key_event *key) {
             return true;
         }
         int32_t index = l->state.selected;
-        if (index < 0 || (l->state.items[index].flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
+        if (index < 0 || index >= l->state.n ||
+            (l->state.items[index].flags & WUI_TK_LIST_ITEM_SUBMENU) != 0u) {
             return false;
         }
         return activate(l, index, key->mods);
@@ -861,7 +885,11 @@ static bool list_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
             return false;
         }
         set_hovered(l, row_at(l, p->pos), p->mods);
-        if (l->state.hovered >= 0 && selectable(&l->state.items[l->state.hovered])) {
+        if (wui_tk_widget_is_destroyed(widget)) {
+            return true;
+        }
+        if (l->state.hovered >= 0 && l->state.hovered < l->state.n &&
+            selectable(&l->state.items[l->state.hovered])) {
             set_pressed(l, true);
             if (l->state.allow_focus) {
                 wui_tk_widget_focus(widget);
@@ -907,6 +935,9 @@ static void list_destroy(wui_tk_widget *widget) {
     l->state.rows = NULL;
     l->state.items = NULL;
     l->state.n = 0;
+    l->state.hovered = -1;
+    l->state.selected = -1;
+    l->state.pressed = false;
 }
 
 static bool list_accessibility(
@@ -1080,6 +1111,31 @@ void wui_tk_list_pin_metrics(wui_tk_list *l, const wui_tk_list *like) {
     wui_tk_widget_invalidate(&l->widget);
 }
 
+static bool sanitized_utf8_eq(const char *raw, const char *sanitized) {
+    const char *s = sanitized ? sanitized : "";
+    size_t s_len = strlen(s);
+    if (!raw || !raw[0]) {
+        return s_len == 0u;
+    }
+    size_t r_len = strlen(raw);
+    size_t off = 0u;
+    size_t used = 0u;
+    while (off < r_len) {
+        uint32_t cp = 0u;
+        int n = wui_tk_utf8_decode_one(wui_tk_str_from(raw + off, r_len - off), &cp);
+        if (n <= 0) {
+            off++;
+            continue;
+        }
+        if ((size_t)n > s_len - used || memcmp(s + used, raw + off, (size_t)n) != 0) {
+            return false;
+        }
+        used += (size_t)n;
+        off += (size_t)n;
+    }
+    return used == s_len;
+}
+
 bool wui_tk_list_has_items(
     const wui_tk_list *l,
     const wui_tk_list_item *items,
@@ -1092,7 +1148,7 @@ bool wui_tk_list_has_items(
         const wui_tk_list_item *item = &items[i];
         uint32_t flags = item->flags | (item->label ? 0u : WUI_TK_LIST_ITEM_SEPARATOR);
         if (shown->action != item->action || shown->flags != flags ||
-            !wui_tk_str_eq(wui_tk_cstr(shown->key), wui_tk_cstr(item->key))) {
+            !sanitized_utf8_eq(item->key, shown->key)) {
             return false;
         }
         if (!item->label || !shown->label) {
@@ -1101,19 +1157,13 @@ bool wui_tk_list_has_items(
             }
             continue;
         }
-        if (strcmp(shown->label, item->label) != 0) {
+        if (!sanitized_utf8_eq(item->label, shown->label)) {
             return false;
         }
         if ((flags & WUI_TK_LIST_ITEM_SEPARATOR) != 0u) {
             continue;
         }
-        const char *shortcut;
-        if (!copy_shortcut(item->shortcut, &shortcut)) {
-            return false;
-        }
-        bool same = wui_tk_str_eq(wui_tk_cstr(shortcut), wui_tk_cstr(shown->shortcut));
-        free((char *)shortcut);
-        if (!same) {
+        if (!sanitized_utf8_eq(item->shortcut, shown->shortcut)) {
             return false;
         }
     }
@@ -1165,7 +1215,7 @@ wui_tk_rect2i wui_tk_list_item_rect(const wui_tk_list *l, int32_t index) {
 }
 
 int32_t wui_tk_list_label_inset(const wui_tk_list *l) {
-    return l ? l->state.metrics.edge_pad + l->state.metrics.item_pad.left : 0;
+    return l ? wui_tk_sat_i32((int64_t)l->state.metrics.edge_pad + l->state.metrics.item_pad.left) : 0;
 }
 
 wui_tk_insets2i wui_tk_list_shadow(const wui_tk_list *l) {
@@ -1177,7 +1227,7 @@ int32_t wui_tk_list_row_height(const wui_tk_list *l) {
         return 0;
     }
     const wui_tk_list_metrics *m = &l->state.metrics;
-    int32_t row = m->line_h + m->item_pad.top + m->item_pad.bottom;
+    int32_t row = wui_tk_sat_i32((int64_t)m->line_h + m->item_pad.top + m->item_pad.bottom);
     return row < m->min_h ? m->min_h : row;
 }
 

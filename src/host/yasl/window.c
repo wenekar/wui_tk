@@ -863,13 +863,15 @@ void wui_tk_yasl_window_native_draw(
             }
         }
     }
+    /* Re-lookup because compose callbacks may remove native surfaces or close popups. */
+    n = native_find(w, s);
     /* Three outcomes need the frame again: the GPU dropped it under load or the
      * presentation engine did not show it, no drawable was free, or the draw
      * reported no submit. A submitted frame is not on screen yet, so the
      * window never waits for it here. Ask for the next frame of this surface.
      * A paced retry waits for the display. An unpaced retry uses a timer
      * so a busy GPU cannot spin. */
-    if (n->frame_drawable && !n->frame_submitted && !w->suspended) {
+    if (n && !w->closed && n->frame_drawable && !n->frame_submitted && !w->suspended) {
 #ifndef __APPLE__
         if (is_main && n->gpu_layer && !w->unpaced) {
             if (!w->frame_timer && !n->needs_draw) {
@@ -881,11 +883,11 @@ void wui_tk_yasl_window_native_draw(
             window_retry(w, s);
         }
     }
-    if (is_main) {
+    if (is_main && !w->closed) {
         /* A pass that the layer could not start is neither submitted nor
          * dropped: there was no frame. */
         if (attempted) {
-            if (n->frame_submitted) {
+            if (n && n->frame_submitted) {
                 w->stats.frames_submitted++;
             } else {
                 w->stats.frames_dropped++;
@@ -1031,7 +1033,6 @@ void wui_tk_yasl_window_close(wui_tk_yasl_window *w)
         w->next_closing = host->closing;
         host->closing = w;
         wui_tk_yasl_host_schedule(host);
-        wui_tk_yasl_host_report_empty(host, w);
     }
     if (wui_tk_yasl_window_mounted(w)) {
         wui_tk_yasl_ui_closing(w);
@@ -1040,7 +1041,10 @@ void wui_tk_yasl_window_close(wui_tk_yasl_window *w)
     wui_tk_yasl_window_native_remove(w, w->surface);
     yasl_surface_destroy(w->surface);
     w->surface = NULL;
-    if (!host) {
+    if (host) {
+        /* Report empty after teardown so hooks.empty may safely reap or destroy the host. */
+        wui_tk_yasl_host_report_empty(host, w);
+    } else {
         wui_tk_yasl_window_destroy(w);
     }
 }
@@ -1153,16 +1157,32 @@ fail:
     return NULL;
 }
 
+static int window_round_i32(double v)
+{
+    if (!isfinite(v)) {
+        return 0;
+    }
+    if (v <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (v >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int)llround(v);
+}
+
 wui_tk_yasl_titlebar wui_tk_yasl_titlebar_of(const struct yasl_surface_info *info)
 {
-    double scale = info->scale > 0 ? info->scale : 1.0;
-    int x0 = (int)lround(info->controls_x * scale);
-    int y0 = (int)lround(info->controls_y * scale);
-    int x1 = (int)lround((info->controls_x + info->controls_width) * scale);
-    int y1 = (int)lround((info->controls_y + info->controls_height) * scale);
+    double scale = (isfinite(info->scale) && info->scale > 0.0) ? info->scale : 1.0;
+    int x0 = window_round_i32(info->controls_x * scale);
+    int y0 = window_round_i32(info->controls_y * scale);
+    int x1 = window_round_i32((info->controls_x + info->controls_width) * scale);
+    int y1 = window_round_i32((info->controls_y + info->controls_height) * scale);
+    int cw = wui_tk_sat_i32((int64_t)x1 - (int64_t)x0);
+    int ch = wui_tk_sat_i32((int64_t)y1 - (int64_t)y0);
     return (wui_tk_yasl_titlebar){
-        .height = (int)lround(info->titlebar_height * scale),
-        .controls = { .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 },
+        .height = window_round_i32(info->titlebar_height * scale),
+        .controls = { .x = x0, .y = y0, .width = cw, .height = ch },
     };
 }
 

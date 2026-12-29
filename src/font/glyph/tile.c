@@ -53,8 +53,15 @@ void wui_tk_glyph_tile_set_colors(wui_tk_font_session *session, uint32_t fg, uin
     if (!session) {
         return;
     }
-    atomic_store_explicit(&session->tile.tile_fg, fg, memory_order_relaxed);
-    atomic_store_explicit(&session->tile.tile_bg, bg, memory_order_relaxed);
+    wui_tk_font_mutex_lock(&session->tile.mu);
+    uint32_t cur_fg = atomic_load_explicit(&session->tile.tile_fg, memory_order_relaxed);
+    uint32_t cur_bg = atomic_load_explicit(&session->tile.tile_bg, memory_order_relaxed);
+    if (cur_fg != fg || cur_bg != bg) {
+        atomic_store_explicit(&session->tile.tile_fg, fg, memory_order_relaxed);
+        atomic_store_explicit(&session->tile.tile_bg, bg, memory_order_relaxed);
+        atomic_store_explicit(&session->tile.default_lut_ready, false, memory_order_release);
+    }
+    wui_tk_font_mutex_unlock(&session->tile.mu);
 }
 
 uint32_t wui_tk_glyph_tile_fg(const wui_tk_font_session *session) {
@@ -73,19 +80,27 @@ void wui_tk_build_default_lut(wui_tk_font_session *session) {
     }
     uint32_t fg = wui_tk_glyph_tile_fg(session);
     uint32_t bg = wui_tk_glyph_tile_bg(session);
-    if (atomic_load_explicit(&session->tile.default_lut_ready, memory_order_relaxed) &&
-        atomic_load_explicit(&session->tile.default_lut_fg, memory_order_relaxed) == fg &&
-        atomic_load_explicit(&session->tile.default_lut_bg, memory_order_relaxed) == bg) {
+    if (atomic_load_explicit(&session->tile.default_lut_ready, memory_order_acquire) &&
+        atomic_load_explicit(&session->tile.default_lut_fg, memory_order_acquire) == fg &&
+        atomic_load_explicit(&session->tile.default_lut_bg, memory_order_acquire) == bg) {
         return;
     }
-    wui_tk_srgb_build_luts();
-    for (int a = 0; a < 256; a++) {
-        session->tile.default_lut[a] = wui_tk_blend_px_u32(fg, bg, (uint8_t)a);
+    wui_tk_font_mutex_lock(&session->tile.mu);
+    fg = wui_tk_glyph_tile_fg(session);
+    bg = wui_tk_glyph_tile_bg(session);
+    if (!atomic_load_explicit(&session->tile.default_lut_ready, memory_order_relaxed) ||
+        atomic_load_explicit(&session->tile.default_lut_fg, memory_order_relaxed) != fg ||
+        atomic_load_explicit(&session->tile.default_lut_bg, memory_order_relaxed) != bg) {
+        wui_tk_srgb_build_luts();
+        for (int a = 0; a < 256; a++) {
+            session->tile.default_lut[a] = wui_tk_blend_px_u32(fg, bg, (uint8_t)a);
+        }
+        build_subpx_lut(&session->tile.default_subpx_lut, fg, bg);
+        atomic_store_explicit(&session->tile.default_lut_fg, fg, memory_order_release);
+        atomic_store_explicit(&session->tile.default_lut_bg, bg, memory_order_release);
+        atomic_store_explicit(&session->tile.default_lut_ready, true, memory_order_release);
     }
-    build_subpx_lut(&session->tile.default_subpx_lut, fg, bg);
-    atomic_store_explicit(&session->tile.default_lut_fg, fg, memory_order_relaxed);
-    atomic_store_explicit(&session->tile.default_lut_bg, bg, memory_order_relaxed);
-    atomic_store_explicit(&session->tile.default_lut_ready, true, memory_order_relaxed);
+    wui_tk_font_mutex_unlock(&session->tile.mu);
 }
 
 bool wui_tk_glyph_tile_eligible(const wui_tk_font_instance *fi, const wui_tk_glyph *g) {

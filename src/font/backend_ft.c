@@ -1057,11 +1057,13 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     }
 
     if (bf->is_scalable) {
-        float target_ppem_y = scale_y * (float)bf->ref_size_px;
-        FT_F26Dot6 want_ppem_26 = (FT_F26Dot6)llround((double)target_ppem_y * 64.0);
-        if (want_ppem_26 < 64) {
-            want_ppem_26 = 64;
+        double target_ppem_26 = (double)scale_y * (double)bf->ref_size_px * 64.0;
+        if (!isfinite(target_ppem_26) || target_ppem_26 < 64.0) {
+            target_ppem_26 = 64.0;
+        } else if (target_ppem_26 > 4096.0 * 64.0) {
+            target_ppem_26 = 4096.0 * 64.0;
         }
+        FT_F26Dot6 want_ppem_26 = (FT_F26Dot6)llround(target_ppem_26);
         if (want_ppem_26 != bf->applied_ppem_26) {
             if (FT_Set_Char_Size(ft_face, 0, want_ppem_26, 72u, 72u) == 0) {
                 bf->applied_ppem_26 = want_ppem_26;
@@ -1125,13 +1127,21 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             }
 
             FT_Outline *ol = &ft_face->glyph->outline;
-            if (fabsf(scale_x - scale_y) > 1e-4f) {
-                FT_Matrix matrix;
-                matrix.xx = (FT_Fixed)lround(((double)scale_x / (double)scale_y) * 65536.0);
-                matrix.xy = 0;
-                matrix.yx = 0;
-                matrix.yy = 65536;
-                FT_Outline_Transform(ol, &matrix);
+            if (scale_y > 0.0f && fabsf(scale_x - scale_y) > 1e-4f) {
+                double ratio = ((double)scale_x / (double)scale_y) * 65536.0;
+                if (isfinite(ratio)) {
+                    if (ratio < -2147483648.0) {
+                        ratio = -2147483648.0;
+                    } else if (ratio > 2147483647.0) {
+                        ratio = 2147483647.0;
+                    }
+                    FT_Matrix matrix;
+                    matrix.xx = (FT_Fixed)llround(ratio);
+                    matrix.xy = 0;
+                    matrix.yx = 0;
+                    matrix.yy = 65536;
+                    FT_Outline_Transform(ol, &matrix);
+                }
             }
 
             FT_Pos shift_x = (FT_Pos)((uint32_t)(phase & 3u) * 16u);

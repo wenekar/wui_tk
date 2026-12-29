@@ -17,6 +17,34 @@
 
 static atomic_bool g_hs3_wake_pending = false;
 
+static int32_t hs3_trunc_f32_to_i32(float v) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double d = (double)v;
+    if (d <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
+}
+
+static int32_t hs3_round_f32_to_i32(float v) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double d = (double)v;
+    if (d <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)llround(d);
+}
+
 static uint32_t hs3_translate_ui_mods(SDL_Keymod m) {
     uint32_t out = 0u;
     if ((m & SDL_KMOD_SHIFT) != 0) out |= WUI_TK_UI_MOD_SHIFT;
@@ -158,10 +186,10 @@ static void hs3_surface_text_input(void *userdata, const wui_tk_text_input *inpu
     if (!state->window) {
         return;
     }
-    int32_t x = (int32_t)lroundf(input->caret_x);
-    int32_t y = (int32_t)lroundf(input->caret_y);
-    int32_t w = (int32_t)lroundf(input->caret_width);
-    int32_t h = (int32_t)lroundf(input->caret_height);
+    int32_t x = hs3_round_f32_to_i32(input->caret_x);
+    int32_t y = hs3_round_f32_to_i32(input->caret_y);
+    int32_t w = hs3_round_f32_to_i32(input->caret_width);
+    int32_t h = hs3_round_f32_to_i32(input->caret_height);
     wui_tk_rect2i rect = wui_tk_rect2i_make(x, y, w > 0 ? w : 1, h > 0 ? h : 1);
     wui_tk_host_sdl3_set_text_input_rect(state->window, rect, 0);
 }
@@ -275,8 +303,8 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
             size = wui_tk_vec2i_make(event->window.data1, event->window.data2);
         } else if (event->type == SDL_EVENT_WINDOW_RESIZED) {
             size = wui_tk_vec2i_make(
-                (int32_t)lroundf((float)event->window.data1 * dpr),
-                (int32_t)lroundf((float)event->window.data2 * dpr));
+                hs3_round_f32_to_i32((float)event->window.data1 * dpr),
+                hs3_round_f32_to_i32((float)event->window.data2 * dpr));
         }
         if (size.x > 0 && size.y > 0) {
             wui_tk_surface_resize(surface, size);
@@ -294,8 +322,8 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
         if (event->drop.data && event->drop.data[0]) {
             float dpr = hs3_surface_dpr(state);
             wui_tk_vec2i pos = wui_tk_vec2i_make(
-                (int32_t)lroundf(event->drop.x * dpr),
-                (int32_t)lroundf(event->drop.y * dpr));
+                hs3_round_f32_to_i32(event->drop.x * dpr),
+                hs3_round_f32_to_i32(event->drop.y * dpr));
             wui_tk_str path = wui_tk_cstr(event->drop.data);
             wui_tk_ui_event drop = wui_tk_ui_event_drop_files(path.data, path.len, now);
             wui_tk_surface_prepare(surface);
@@ -337,17 +365,17 @@ bool wui_tk_host_sdl3_dispatch_surface_event(
                 return true;
             }
             converted.data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)lroundf(event->wheel.mouse_x * dpr),
-                (int32_t)lroundf(event->wheel.mouse_y * dpr));
+                hs3_round_f32_to_i32(event->wheel.mouse_x * dpr),
+                hs3_round_f32_to_i32(event->wheel.mouse_y * dpr));
         } else if (event->type == SDL_EVENT_MOUSE_MOTION) {
             converted.data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)lroundf(event->motion.x * dpr),
-                (int32_t)lroundf(event->motion.y * dpr));
+                hs3_round_f32_to_i32(event->motion.x * dpr),
+                hs3_round_f32_to_i32(event->motion.y * dpr));
         } else if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                    event->type == SDL_EVENT_MOUSE_BUTTON_UP) {
             converted.data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)lroundf(event->button.x * dpr),
-                (int32_t)lroundf(event->button.y * dpr));
+                hs3_round_f32_to_i32(event->button.x * dpr),
+                hs3_round_f32_to_i32(event->button.y * dpr));
         }
         converted.data.pointer.mods = hs3_translate_ui_mods(SDL_GetModState());
     } else if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
@@ -379,7 +407,8 @@ bool wui_tk_host_sdl3_translate_ui_event(
             out_event->kind = WUI_TK_EVENT_POINTER;
             out_event->data.pointer.kind = WUI_TK_POINTER_MOTION;
             out_event->data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)event->motion.x, (int32_t)event->motion.y);
+                hs3_trunc_f32_to_i32(event->motion.x),
+                hs3_trunc_f32_to_i32(event->motion.y));
             return true;
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -392,7 +421,8 @@ bool wui_tk_host_sdl3_translate_ui_event(
             out_event->data.pointer.button = (uint32_t)b;
             out_event->data.pointer.clicks = event->button.clicks;
             out_event->data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)event->button.x, (int32_t)event->button.y);
+                hs3_trunc_f32_to_i32(event->button.x),
+                hs3_trunc_f32_to_i32(event->button.y));
             return true;
         }
 
@@ -407,7 +437,8 @@ bool wui_tk_host_sdl3_translate_ui_event(
                 out_event->data.pointer.scroll_y *= -1.0f;
             }
             out_event->data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)event->wheel.mouse_x, (int32_t)event->wheel.mouse_y);
+                hs3_trunc_f32_to_i32(event->wheel.mouse_x),
+                hs3_trunc_f32_to_i32(event->wheel.mouse_y));
             return true;
 
         case SDL_EVENT_KEY_DOWN:
@@ -553,6 +584,9 @@ void wui_tk_host_sdl3_set_clipboard_text(wui_tk_str utf8) {
         (void)SDL_SetClipboardText("");
         return;
     }
+    if (utf8.len == SIZE_MAX) {
+        return;
+    }
     char *tmp = (char *)malloc(utf8.len + 1u);
     if (!tmp) {
         return;
@@ -676,7 +710,8 @@ bool wui_tk_resize_timing_is_fresh(wui_tk_resize_timing timing, uint64_t now_ns)
     if (timing.period_ns < HS3_MS_TO_NS(1u) || timing.period_ns > HS3_MS_TO_NS(100u)) {
         return false;
     }
-    if (timing.presented_ns == 0u || timing.presented_ns > now_ns + HS3_MS_TO_NS(1u)) {
+    if (timing.presented_ns == 0u ||
+        (timing.presented_ns > now_ns && timing.presented_ns - now_ns > HS3_MS_TO_NS(1u))) {
         return false;
     }
     return (now_ns >= timing.presented_ns) ? ((now_ns - timing.presented_ns) <= 3u * timing.period_ns) : true;
@@ -686,7 +721,7 @@ bool wui_tk_resize_pacer_has_budget(const wui_tk_resize_pacer *pacer, uint64_t p
     if (!pacer) {
         return false;
     }
-    return pacer->frame_cost_ns + HS3_MARGIN_NS < period_ns;
+    return period_ns > HS3_MARGIN_NS && pacer->frame_cost_ns < period_ns - HS3_MARGIN_NS;
 }
 
 bool wui_tk_resize_pacer_can_schedule(const wui_tk_resize_pacer *pacer) {
@@ -770,8 +805,8 @@ int32_t wui_tk_resize_pacer_wait_ms(const wui_tk_resize_pacer *pacer, uint64_t n
     if (!pacer || !pacer->has_cutoff || now_ns >= pacer->cutoff_ns) {
         return 0;
     }
-    uint64_t diff = pacer->cutoff_ns - now_ns;
-    return (int32_t)(diff / HS3_MS_TO_NS(1u));
+    uint64_t ms = (pacer->cutoff_ns - now_ns) / HS3_MS_TO_NS(1u);
+    return ms > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)ms;
 }
 
 bool wui_tk_resize_pacer_begin_frame(

@@ -356,6 +356,27 @@ static bool has_text(const wui_tk_accessibility_node *node)
             (node->actions & WUI_TK_ACCESSIBILITY_ACTION_SET_SELECTION));
 }
 
+static int compare_text_runs(const void *a, const void *b)
+{
+    const struct text_run *left = a, *right = b;
+    if (left->owner != right->owner)
+        return left->owner < right->owner ? -1 : 1;
+    return left->ordinal < right->ordinal ? -1 : left->ordinal > right->ordinal;
+}
+
+static int find_owner_first_run(const struct text_model *model, uint64_t owner)
+{
+    int lo = 0, hi = model->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (model->runs[mid].owner < owner)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
 static struct text_run *new_run(struct text_model *model,
                                 const struct text_model *previous,
                                 const wui_tk_accessibility_tree *snapshot,
@@ -366,12 +387,19 @@ static struct text_run *new_run(struct text_model *model,
         return NULL;
     struct text_run *run = &model->runs[model->count++];
     *run = (struct text_run){ .owner = owner, .ordinal = ordinal, .offset = offset };
-    for (int i = 0; i < previous->count; i++) {
-        if (previous->runs[i].owner == owner && previous->runs[i].ordinal == ordinal) {
-            run->id = previous->runs[i].id;
-            break;
-        }
+    int lo = 0, hi = previous->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        const struct text_run *pr = &previous->runs[mid];
+        if (pr->owner < owner || (pr->owner == owner && pr->ordinal < ordinal))
+            lo = mid + 1;
+        else
+            hi = mid;
     }
+    if (lo < previous->count &&
+        previous->runs[lo].owner == owner &&
+        previous->runs[lo].ordinal == ordinal)
+        run->id = previous->runs[lo].id;
     if (run->id && wui_tk_accessibility_tree_find(snapshot, run->id))
         run->id = 0;
     while (!run->id) {
@@ -385,16 +413,22 @@ static struct text_run *new_run(struct text_model *model,
 static const struct text_run *run_for_position(const struct text_model *model,
                                               uint64_t owner, size_t offset)
 {
-    const struct text_run *last = NULL;
-    for (int i = 0; i < model->count; i++) {
-        const struct text_run *run = &model->runs[i];
-        if (run->owner != owner)
-            continue;
-        last = run;
+    int first = find_owner_first_run(model, owner);
+    if (first >= model->count || model->runs[first].owner != owner)
+        return NULL;
+    int end = first;
+    while (end < model->count && model->runs[end].owner == owner)
+        end++;
+    int lo = first, hi = end;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        const struct text_run *run = &model->runs[mid];
         if (offset < run->offset + run->length)
-            return run;
+            hi = mid;
+        else
+            lo = mid + 1;
     }
-    return last;
+    return lo < end ? &model->runs[lo] : &model->runs[end - 1];
 }
 
 static accesskit_text_position text_position(const struct text_model *model,
@@ -446,8 +480,9 @@ static bool build_grapheme_cb(size_t start, size_t end, void *userdata)
         /* AccessKit stores one character's byte count in a uint8_t. */
         if (bytes > UINT8_MAX) {
             uint32_t cp;
-            bytes = (size_t)wui_tk_utf8_decode_one(
+            int dec = wui_tk_utf8_decode_one(
                 wui_tk_str_from(ctx->value + off, ctx->length - off), &cp);
+            bytes = dec > 0 ? (size_t)dec : 1u;
         }
         if (ctx->run->characters == RUN_CHARACTERS ||
             (ctx->run->length &&
@@ -517,10 +552,14 @@ static char *read_node_text(const wui_tk_accessibility_node *node,
                             size_t *out_length)
 {
     size_t length = wui_tk_accessibility_node_text_length(node);
+    if (length > INT_MAX)
+        return NULL;
     char *raw = malloc(length + 1);
     if (!raw)
         return NULL;
     size_t read = wui_tk_accessibility_node_text_read(node, 0, raw, length);
+    if (read > length)
+        read = length;
     raw[read] = '\0';
     char *text = wui_tk_utf8_sanitize_dup(wui_tk_cstr(raw));
     free(raw);
@@ -543,6 +582,7 @@ static bool build_text(struct text_model *model,
         free(value);
         return false;
     }
+    int first_run = model->count;
     struct text_run *run = new_run(model, previous, snapshot, node->id, 0, 0);
     if (!run) {
         free(value);
@@ -574,6 +614,7 @@ static bool build_text(struct text_model *model,
     struct build_word_ctx wctx = {
         .model = model,
         .node_id = node->id,
+        .run = first_run,
     };
     wui_tk_utf8_each_word(value_s, build_word_cb, &wctx);
     free(value);
@@ -656,9 +697,9 @@ static accesskit_node *build_node(const struct provider_window *window,
                 accesskit_node_add_action(node, actions[i].native);
     }
     if (has_text(source)) {
-        for (int i = 0; i < text->count; i++)
-            if (text->runs[i].owner == source->id)
-                accesskit_node_push_child(node, text->runs[i].id);
+        int first = find_owner_first_run(text, source->id);
+        for (int i = first; i < text->count && text->runs[i].owner == source->id; i++)
+            accesskit_node_push_child(node, text->runs[i].id);
         size_t start = source->selection_start, end = source->selection_end;
         if (start == end)
             start = end = source->caret_offset;
@@ -737,23 +778,31 @@ static accesskit_tree_update *build_update(
             accesskit_node_push_child(node, children[low++].id);
         accesskit_tree_update_push_node(update, source->id, node);
     }
+    uint64_t cached_owner = 0;
+    char *cached_text = NULL;
+    size_t cached_len = 0;
     for (int i = 0; i < text->count; i++) {
         const struct text_run *run = &text->runs[i];
         if (!full && !wui_tk_accessibility_publish_set_has(published, run->owner))
             continue;
         const wui_tk_accessibility_node *source = wui_tk_accessibility_tree_find(snapshot, run->owner);
-        accesskit_node *node = accesskit_node_new(ACCESSKIT_ROLE_TEXT_RUN);
-        char *value = malloc((size_t)run->length + 1);
-        if (!value) {
-            accesskit_node_free(node);
-            free(children);
-            accesskit_tree_update_free(update);
-            return NULL;
+        if (!source)
+            continue;
+        if (!cached_text || cached_owner != run->owner) {
+            free(cached_text);
+            cached_text = read_node_text(source, &cached_len);
+            cached_owner = run->owner;
+            if (!cached_text) {
+                free(children);
+                accesskit_tree_update_free(update);
+                return NULL;
+            }
         }
-        size_t length = wui_tk_accessibility_node_text_read(source, run->offset,
-                                                        value, run->length);
-        accesskit_node_set_value_with_length(node, value, length);
-        free(value);
+        accesskit_node *node = accesskit_node_new(ACCESSKIT_ROLE_TEXT_RUN);
+        size_t start = run->offset <= cached_len ? run->offset : cached_len;
+        size_t avail = cached_len - start;
+        size_t length = run->length <= avail ? run->length : avail;
+        accesskit_node_set_value_with_length(node, cached_text + start, length);
         accesskit_node_set_character_lengths(node, run->characters, run->lengths);
         accesskit_node_set_word_starts(node, run->word_count, run->words);
         accesskit_node_set_bounds(node, node_bounds(source));
@@ -761,6 +810,7 @@ static accesskit_tree_update *build_update(
             node, text_direction_for_node(source));
         accesskit_tree_update_push_node(update, run->id, node);
     }
+    free(cached_text);
     free(children);
     return update;
 }
@@ -2257,55 +2307,95 @@ static void update_focus(struct provider_window *window)
 #endif
 }
 
-/* Copies the text runs of the nodes that the publish set leaves out. The
+/* Copies the text runs of the live nodes that the publish set leaves out. The
  * host keeps those runs. A one-line change then costs one viewport. */
 static bool keep_text_runs(const struct text_model *previous,
+                           const wui_tk_accessibility_tree *snapshot,
                            const wui_tk_accessibility_publish_set *published,
                            struct text_model *text)
 {
     for (int i = 0; i < previous->count; i++) {
-        if (wui_tk_accessibility_publish_set_has(published, previous->runs[i].owner))
+        uint64_t owner = previous->runs[i].owner;
+        if (wui_tk_accessibility_publish_set_has(published, owner))
             continue;
-        if (!WUI_TK_GROW_I32(text->runs, text->capacity, text->count + 1))
+        const wui_tk_accessibility_node *node =
+            wui_tk_accessibility_tree_find(snapshot, owner);
+        if (!node || !has_text(node))
+            continue;
+        if (text->count == INT_MAX ||
+            !WUI_TK_GROW_I32(text->runs, text->capacity, text->count + 1))
             return false;
         text->runs[text->count++] = previous->runs[i];
     }
     return true;
 }
 
+struct provider_lock_set {
+    const wui_tk_accessibility_text_provider *inline_items[8];
+    const wui_tk_accessibility_text_provider **items;
+    size_t count;
+    size_t cap;
+};
+
+static void unlock_providers(struct provider_lock_set *set)
+{
+    for (size_t i = 0; i < set->count; i++)
+        if (set->items[i]->unlock)
+            set->items[i]->unlock(set->items[i]->instance);
+    if (set->items != set->inline_items)
+        free(set->items);
+    set->items = NULL;
+    set->count = 0;
+    set->cap = 0;
+}
+
 /* Takes the lock of each distinct provider that the publish reads. The
  * caller holds the locks until it built the text and the update, so the
  * length and the bytes of a publish come from one document. */
-static size_t lock_providers(const wui_tk_accessibility_tree *snapshot,
-                             const wui_tk_accessibility_text_provider **held,
-                             size_t capacity)
+static bool lock_providers(const wui_tk_accessibility_tree *snapshot,
+                           struct provider_lock_set *set)
 {
-    size_t count = 0;
-    for (size_t i = 0; i < snapshot->count && count < capacity; i++) {
+    set->items = set->inline_items;
+    set->count = 0;
+    set->cap = sizeof(set->inline_items) / sizeof(set->inline_items[0]);
+    for (size_t i = 0; i < snapshot->count; i++) {
         const wui_tk_accessibility_text_provider *provider =
             snapshot->nodes[i].text;
         if (!provider || !provider->lock)
             continue;
         bool seen = false;
-        for (size_t k = 0; k < count; k++)
-            if (held[k] == provider) {
+        for (size_t k = 0; k < set->count; k++)
+            if (set->items[k] == provider) {
                 seen = true;
                 break;
             }
         if (seen)
             continue;
+        if (set->count == set->cap) {
+            if (set->cap > SIZE_MAX / 2u || set->cap * 2u > SIZE_MAX / sizeof(*set->items)) {
+                unlock_providers(set);
+                return false;
+            }
+            size_t next_cap = set->cap * 2u;
+            const wui_tk_accessibility_text_provider **grown = NULL;
+            if (set->items == set->inline_items) {
+                grown = malloc(next_cap * sizeof(*grown));
+                if (grown)
+                    memcpy(grown, set->inline_items, set->count * sizeof(*grown));
+            } else {
+                grown = realloc(set->items, next_cap * sizeof(*grown));
+            }
+            if (!grown) {
+                unlock_providers(set);
+                return false;
+            }
+            set->items = grown;
+            set->cap = next_cap;
+        }
         provider->lock(provider->instance);
-        held[count++] = provider;
+        set->items[set->count++] = provider;
     }
-    return count;
-}
-
-static void unlock_providers(
-    const wui_tk_accessibility_text_provider **held, size_t count)
-{
-    for (size_t i = 0; i < count; i++)
-        if (held[i]->unlock)
-            held[i]->unlock(held[i]->instance);
+    return true;
 }
 
 static bool provider_publish(void *instance,
@@ -2326,8 +2416,7 @@ static bool provider_publish(void *instance,
     wui_tk_accessibility_tree copy = {0};
     struct text_model text = {0};
     wui_tk_accessibility_publish_set published = {0};
-    const wui_tk_accessibility_text_provider *held[8] = {0};
-    size_t held_count = 0;
+    struct provider_lock_set held = {0};
     if (!copy_snapshot(&copy, snapshot))
         goto fail;
     /* A new activation sends the whole tree again. */
@@ -2335,17 +2424,19 @@ static bool provider_publish(void *instance,
         generation == window->published_generation ? &window->snapshot : NULL;
     if (!wui_tk_accessibility_publish_set_build(previous, &copy, &published))
         goto fail;
-    held_count = lock_providers(&copy, held, sizeof(held) / sizeof(held[0]));
+    if (!lock_providers(&copy, &held))
+        goto fail;
     for (size_t i = 0; i < copy.count; i++)
         if (has_text(&copy.nodes[i]) &&
             wui_tk_accessibility_publish_set_has(&published, copy.nodes[i].id) &&
             !build_text(&text, &window->text, &copy, &copy.nodes[i]))
             goto fail;
-    if (!keep_text_runs(&window->text, &published, &text))
+    if (!keep_text_runs(&window->text, &copy, &published, &text))
         goto fail;
+    if (text.count > 1)
+        qsort(text.runs, (size_t)text.count, sizeof(*text.runs), compare_text_runs);
     accesskit_tree_update *update = build_update(window, &copy, &text, &published);
-    unlock_providers(held, held_count);
-    held_count = 0;
+    unlock_providers(&held);
     if (!update)
         goto fail;
     wui_tk_accessibility_publish_set_destroy(&published);
@@ -2375,7 +2466,7 @@ static bool provider_publish(void *instance,
     update_focus(window);
     return true;
 fail:
-    unlock_providers(held, held_count);
+    unlock_providers(&held);
     wui_tk_accessibility_publish_set_destroy(&published);
     wui_tk_accessibility_tree_destroy(&copy);
     free(text.runs);

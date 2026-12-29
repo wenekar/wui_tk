@@ -31,6 +31,10 @@ static const uint8_t CHR_LEFT_DEFAULT_ORDER[3] = {
 };
 
 static wui_tk_str chr_trim(wui_tk_str text) {
+    if (!text.data) {
+        text.len = 0u;
+        return text;
+    }
     while (text.len > 0u) {
         char c = text.data[0];
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
@@ -51,7 +55,7 @@ static wui_tk_str chr_trim(wui_tk_str text) {
 
 static bool chr_eq_ci(wui_tk_str a, const char *b_lit) {
     size_t blen = strlen(b_lit);
-    if (a.len != blen) {
+    if (a.len != blen || (blen > 0u && !a.data)) {
         return false;
     }
     for (size_t i = 0u; i < blen; i++) {
@@ -325,6 +329,9 @@ static void chr_read_ini_value(
     const char *target_key,
     char *out_buf,
     size_t out_cap) {
+    if (!out_buf || out_cap == 0u) {
+        return;
+    }
     out_buf[0] = '\0';
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -469,7 +476,7 @@ wui_tk_window_hit_area wui_tk_chrome_compute_hit_area(
     const wui_tk_window_hit_test_input *input,
     float x,
     float y) {
-    if (!input || x < 0.0f || y < 0.0f || x >= input->width || y >= input->height) {
+    if (!input || !(x >= 0.0f && y >= 0.0f && x < input->width && y < input->height)) {
         return WUI_TK_HIT_NORMAL;
     }
 

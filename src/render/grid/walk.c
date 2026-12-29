@@ -243,7 +243,7 @@ static inline bool same_text_run(const wui_tk_grid_cell *a, const wui_tk_grid_ce
            !((a->style ^ b->style) & WUI_TK_FONT_STYLE_VARIANT_MASK);
 }
 
-static void emit_text_run(struct walk *w, int col, int end, uint32_t fg, uint32_t bg,
+static bool emit_text_run(struct walk *w, int col, int end, uint32_t fg, uint32_t bg,
                           uint16_t style, const uint32_t *text, int stride) {
     const int base = col;
     while (col < end) {
@@ -253,18 +253,23 @@ static void emit_text_run(struct walk *w, int col, int end, uint32_t fg, uint32_
             for (; col < end; col++) {
                 walk_cell(w, col);
             }
-            return;
+            return false;
         }
         if (done < col) {
             done = col;
         }
         if (done >= end) {
-            return;
+            return true;
         }
         walk_cell(w, done);
         col = done + 1;
     }
+    return true;
 }
+
+/* Dense chunk size for walk_text() so text callbacks never step across
+ * wui_tk_grid_cell subobjects via out-of-bounds member pointers. */
+#define TEXT_RUN_MAX 64
 
 /*
  * Sends the cells [from, to) of the row. Runs of text cells go to the text
@@ -273,7 +278,7 @@ static void emit_text_run(struct walk *w, int col, int end, uint32_t fg, uint32_
  */
 static void walk_text(struct walk *w, int from, int to) {
     const wui_tk_grid_cell *cells = w->cells;
-    const int stride = (int)(sizeof(*cells) / sizeof(cells->text));
+    uint32_t buf[TEXT_RUN_MAX];
     for (int col = from; col < to;) {
         const wui_tk_grid_cell *c = &cells[col];
         if (!text_cell(c) || !l0_match(w, c->fg, c->bg)) {
@@ -285,7 +290,22 @@ static void walk_text(struct walk *w, int from, int to) {
         while (end < to && same_text_run(&cells[end], c)) {
             end++;
         }
-        emit_text_run(w, col, end, c->fg, c->bg, c->style, &cells[col].text, stride);
+        uint32_t fg = c->fg;
+        uint32_t bg = c->bg;
+        uint16_t style = c->style;
+        for (int pos = col; pos < end;) {
+            int chunk_end = end - pos > TEXT_RUN_MAX ? pos + TEXT_RUN_MAX : end;
+            for (int k = pos; k < chunk_end; k++) {
+                buf[k - pos] = cells[k].text;
+            }
+            if (!emit_text_run(w, pos, chunk_end, fg, bg, style, buf, 1)) {
+                for (int k = chunk_end; k < end; k++) {
+                    walk_cell(w, k);
+                }
+                break;
+            }
+            pos = chunk_end;
+        }
         col = end;
     }
 }

@@ -419,42 +419,51 @@ static bool bar_geometry(const wui_tk_widget *widget, int axis, bar_geom *out) {
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(scale, track->padding, 0);
     float min_fallback = (float)wui_tk_ctx_px(scale, THUMB_MIN_FALLBACK_PX);
     wui_tk_rect2i rect;
-    int32_t run_start, run, cross_start, cross, view, thumb_cross, min_len;
+    int64_t run_start64, run64, cross_start64, cross64;
+    int32_t view, thumb_cross, min_len;
     if (axis == 1) {
         rect = wui_tk_rect2i_make(
-            wui_tk_rect2i_end(viewport).x - thickness, viewport.y,
-            thickness, viewport.height - corner);
-        run_start = rect.y + pad.top;
-        run = rect.height - pad.top - pad.bottom;
-        cross_start = rect.x + pad.left;
-        cross = thickness - pad.left - pad.right;
+            wui_tk_sat_i32((int64_t)wui_tk_rect2i_end(viewport).x - thickness),
+            viewport.y,
+            thickness,
+            wui_tk_sat_i32((int64_t)viewport.height - corner));
+        run_start64 = (int64_t)rect.y + pad.top;
+        run64 = (int64_t)rect.height - pad.top - pad.bottom;
+        cross_start64 = (int64_t)rect.x + pad.left;
+        cross64 = (int64_t)thickness - pad.left - pad.right;
         view = viewport.height;
-        thumb_cross = wui_tk_css_ctx_size(scale, thumb->width, (float)cross);
+        thumb_cross = wui_tk_css_ctx_size(scale, thumb->width, (float)(cross64 > 0 ? cross64 : 0));
         min_len = wui_tk_css_ctx_size(scale, thumb->min_height, min_fallback);
     } else {
         rect = wui_tk_rect2i_make(
-            viewport.x, wui_tk_rect2i_end(viewport).y - thickness,
-            viewport.width - corner, thickness);
-        run_start = rect.x + pad.left;
-        run = rect.width - pad.left - pad.right;
-        cross_start = rect.y + pad.top;
-        cross = thickness - pad.top - pad.bottom;
+            viewport.x,
+            wui_tk_sat_i32((int64_t)wui_tk_rect2i_end(viewport).y - thickness),
+            wui_tk_sat_i32((int64_t)viewport.width - corner),
+            thickness);
+        run_start64 = (int64_t)rect.x + pad.left;
+        run64 = (int64_t)rect.width - pad.left - pad.right;
+        cross_start64 = (int64_t)rect.y + pad.top;
+        cross64 = (int64_t)thickness - pad.top - pad.bottom;
         view = viewport.width;
-        thumb_cross = wui_tk_css_ctx_size(scale, thumb->height, (float)cross);
+        thumb_cross = wui_tk_css_ctx_size(scale, thumb->height, (float)(cross64 > 0 ? cross64 : 0));
         min_len = wui_tk_css_ctx_size(scale, thumb->min_width, min_fallback);
     }
-    if (thickness <= 0 || run < 1 || cross < 1 || view <= 0 || wui_tk_rect2i_is_empty(rect)) {
+    if (thickness <= 0 || run64 < 1 || cross64 < 1 || view <= 0 || wui_tk_rect2i_is_empty(rect)) {
         return false;
     }
+    int32_t run_start = wui_tk_sat_i32(run_start64);
+    int32_t run = wui_tk_sat_i32(run64);
+    int32_t cross_start = wui_tk_sat_i32(cross_start64);
+    int32_t cross = wui_tk_sat_i32(cross64);
     int32_t max = axis_of(st->max, axis);
     int64_t content = (int64_t)view + max;
     int32_t length = (int32_t)((int64_t)run * view / content);
     length = wui_tk_clamp_i32(length, min_len < run ? min_len : run, run);
     int32_t travel = run - length;
     int32_t offset = wui_tk_clamp_i32(axis_of(st->applied, axis), 0, max);
-    int32_t at = run_start + (max > 0 ? (int32_t)((int64_t)travel * offset / max) : 0);
+    int32_t at = wui_tk_sat_i32((int64_t)run_start + (max > 0 ? (int64_t)travel * offset / max : 0));
     thumb_cross = wui_tk_clamp_i32(thumb_cross, 1, cross);
-    int32_t thumb_at = cross_start + (cross - thumb_cross) / 2;
+    int32_t thumb_at = wui_tk_sat_i32((int64_t)cross_start + (cross - thumb_cross) / 2);
     out->track = rect;
     out->thumb = axis == 1
         ? wui_tk_rect2i_make(thumb_at, at, thumb_cross, length)
@@ -635,7 +644,7 @@ void wui_tk_scroll_bar_press(
     surface->impl.scroll_drag = widget;
     surface->impl.scroll_drag_axis = (uint8_t)axis;
     surface->impl.scroll_drag_thumb = hit->thumb;
-    surface->impl.scroll_grab = at - thumb_at;
+    surface->impl.scroll_grab = wui_tk_sat_i32((int64_t)at - thumb_at);
     if (!hit->thumb) {
         wui_tk_widget_scroll *st = widget->impl.scroll;
         wui_tk_vec2i target = st->offset;
@@ -692,10 +701,17 @@ bool wui_tk_scroll_drag_event(wui_tk_surface *surface, const wui_tk_pointer_even
             int64_t moved = (int64_t)axis_of(pointer->pos, axis) - surface->impl.scroll_grab -
                             geom.run_start;
             wui_tk_vec2i target = st->offset;
-            axis_set(&target, axis, geom.travel > 0
-                ? wui_tk_sat_i32((moved * max + (moved >= 0 ? geom.travel / 2 : -geom.travel / 2)) /
-                                 geom.travel)
-                : 0);
+            int32_t next = 0;
+            if (geom.travel > 0 && max > 0) {
+                if (moved <= 0) {
+                    next = 0;
+                } else if (moved >= geom.travel) {
+                    next = max;
+                } else {
+                    next = wui_tk_sat_i32((moved * max + geom.travel / 2) / geom.travel);
+                }
+            }
+            axis_set(&target, axis, next);
             (void)scroll_by_user(widget, st, target, pointer->mods);
         }
         return true;
@@ -801,6 +817,11 @@ int32_t wui_tk_scroll_accumulate_steps(float *remainder, float delta, float step
     double total = delta;
     if (remainder && isfinite(*remainder)) total += *remainder;
     double steps = total / step;
+    if (!isfinite(steps)) {
+        if (remainder) *remainder = 0.0f;
+        if (isnan(steps)) return 0;
+        return steps < 0 ? -SCROLL_STEP_LIMIT : SCROLL_STEP_LIMIT;
+    }
     if (fabs(steps) >= SCROLL_STEP_LIMIT) {
         if (remainder) *remainder = 0.0f;
         return steps < 0 ? -SCROLL_STEP_LIMIT : SCROLL_STEP_LIMIT;

@@ -29,12 +29,52 @@ static char *tb_strdup(const char *s) {
     return out;
 }
 
+static int32_t tb_round_d(double v) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double r = round(v);
+    if (r >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (r <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)r;
+}
+
+typedef struct tb_a11y_layout_cache {
+    const wui_tk_tabbar *tb;
+    uint64_t style_gen;
+    wui_tk_vec2i size;
+    int32_t n_tabs;
+    int32_t next_index;
+    double base_x;
+    tb_layout layout;
+    bool valid;
+} tb_a11y_layout_cache;
+
+static _Thread_local tb_a11y_layout_cache g_tb_a11y_cache;
+
+static void tb_a11y_cache_invalidate(const wui_tk_tabbar *tb) {
+    if (g_tb_a11y_cache.tb == tb) {
+        g_tb_a11y_cache.valid = false;
+    }
+}
+
 static bool tb_ensure_capacity(wui_tk_tabbar *tb, int32_t n) {
     if (!tb || n <= tb->state.capacity) {
         return true;
     }
-    int32_t cap = tb->state.capacity ? tb->state.capacity * 2 : 8;
+    if (n > INT32_MAX || (size_t)n > SIZE_MAX / sizeof(*tb->state.tabs)) {
+        return false;
+    }
+    int32_t cap = tb->state.capacity > 0 ? tb->state.capacity : 8;
     while (cap < n) {
+        if (cap > INT32_MAX / 2 || (size_t)cap > SIZE_MAX / 2u / sizeof(*tb->state.tabs)) {
+            cap = n;
+            break;
+        }
         cap *= 2;
     }
     wui_tk_tab_state *tabs = (wui_tk_tab_state *)realloc(
@@ -199,7 +239,9 @@ static bool bar_tick(wui_tk_tabbar *tb, wui_tk_vec2i size, uint64_t now_ms, bool
     wui_tk_css_style tab_fb;
     const wui_tk_css_style *tab = tb_style_ptr(tb, tb_part()->tab, WUI_TK_CSS_PSEUDO_NONE, &tab_fb);
     uint32_t fade_ms = ((tab->has_flags & WUI_TK_CSS_HAS_TRANSITION_DURATION) != 0u &&
-                        tab->transition_duration >= 1.0f)
+                        isfinite(tab->transition_duration) &&
+                        tab->transition_duration >= 1.0f &&
+                        tab->transition_duration < 4294967296.0f)
         ? (uint32_t)tab->transition_duration : 0u;
     int32_t live_tabs = 0;
     int32_t count = tb->state.n_tabs < tb->state.tab_cap ? tb->state.n_tabs : tb->state.tab_cap;
@@ -426,8 +468,8 @@ static bool drag_motion(
         return false;
     }
     tb->state.drag_pos = p;
-    int32_t dx = p.x - tb->state.drag_origin.x;
-    int32_t dy = p.y - tb->state.drag_origin.y;
+    int64_t dx = (int64_t)p.x - tb->state.drag_origin.x;
+    int64_t dy = (int64_t)p.y - tb->state.drag_origin.y;
     const wui_tk_css_scale_ctx *ctx = tb_ctx(tb);
     int32_t slop = wui_tk_ctx_px(ctx, 5);
     if (slop < 1) {
@@ -435,7 +477,7 @@ static bool drag_motion(
     }
 
     if (tb->state.drag_state == WUI_TK_TAB_DRAG_PENDING) {
-        if ((int64_t)dx * dx + (int64_t)dy * dy < (int64_t)slop * slop) {
+        if ((double)dx * (double)dx + (double)dy * (double)dy < (double)slop * (double)slop) {
             return false;
         }
         tb->state.drag_state = WUI_TK_TAB_DRAG_REORDER;
@@ -446,25 +488,35 @@ static bool drag_motion(
 
     int32_t h = tb_bar_height(tb, tb_css_height(tb), n_tabs);
     int32_t margin = wui_tk_ctx_px(ctx, 25);
-    if (p.y > h + margin || p.y < -margin || p.x > size.x + margin || p.x < -margin) {
+    if ((int64_t)p.y > (int64_t)h + margin || p.y < -margin ||
+        (int64_t)p.x > (int64_t)size.x + margin || p.x < -margin) {
         tb->state.drag_state = WUI_TK_TAB_DRAG_DETACH;
     } else {
         tb->state.drag_state = WUI_TK_TAB_DRAG_REORDER;
     }
 
     tb_layout l = tb_layout_for(tb, n_tabs, size);
-    float stride_f = l.share > 0.0f ? l.share + (float)l.gap : (float)(l.tab_width + l.gap);
+    double stride_d = l.share > 0.0f
+        ? (double)l.share + (double)l.gap
+        : (double)l.tab_width + (double)l.gap;
+    float stride_f = (float)stride_d;
 
     if (tb->state.drag_state == WUI_TK_TAB_DRAG_REORDER) {
         /* tab_x is the dragged tab's left edge; adding half a stride rounds
          * symmetrically to the nearest slot once the tab crosses a midpoint. */
-        int32_t tab_x = p.x - tb->state.drag_grab_x;
-        int32_t rel_x = tab_x - l.pad.left;
-        int32_t slot = stride_f > 0.0f
-            ? (int32_t)floorf(((float)rel_x + stride_f * 0.5f) / stride_f)
-            : 0;
-        if (slot < 0) slot = 0;
-        if (slot >= n_tabs) slot = n_tabs - 1;
+        int64_t tab_x = (int64_t)p.x - tb->state.drag_grab_x;
+        int64_t rel_x = tab_x - l.pad.left;
+        int32_t slot = 0;
+        if (stride_d > 0.0) {
+            double slot_d = floor(((double)rel_x + stride_d * 0.5) / stride_d);
+            if (!isfinite(slot_d) || slot_d <= 0.0) {
+                slot = 0;
+            } else if (slot_d >= (double)(n_tabs - 1)) {
+                slot = n_tabs - 1;
+            } else {
+                slot = (int32_t)slot_d;
+            }
+        }
         tb->state.drag_target_slot = slot;
 
         int32_t lo = 0, hi = 0;
@@ -546,12 +598,12 @@ static int32_t tb_slot_at(
     }
     tb_layout l = tb_layout_for(tb, n_tabs, size);
     int32_t slot = 0;
-    float base_x = (float)l.pad.left;
+    double base_x = (double)l.pad.left;
     for (int32_t i = 0; i < n_tabs; i++) {
         int32_t width = tb_tab_width_at(tb, &l, i);
-        int32_t x = (int32_t)roundf(base_x);
-        base_x += tb_tab_width_f(tb, &l, i) + (float)l.gap * tb_open_progress(tb, i);
-        if (p.x - x <= width / 2) {
+        int32_t x = tb_round_d(base_x);
+        base_x += (double)tb_tab_width_f(tb, &l, i) + (double)l.gap * (double)tb_open_progress(tb, i);
+        if ((int64_t)p.x - x <= width / 2) {
             break;
         }
         slot = i + 1;
@@ -638,19 +690,20 @@ static void show_drop(wui_tk_tabbar *tb, int32_t n_tabs, int32_t slot) {
     const wui_tk_css_style *mark =
         tb_style_ptr(tb, tb_part()->drop_mark, WUI_TK_CSS_PSEUDO_NONE, &mark_fb);
     int32_t width = wui_tk_css_ctx_size(ctx, mark->width, (float)wui_tk_ctx_px(ctx, 3));
-    float base_x = (float)l.pad.left;
+    double base_x = (double)l.pad.left;
     for (int32_t i = 0; i < slot; i++) {
-        float open = tb_open_progress(tb, i);
-        base_x += l.share * open;
-        base_x += (float)l.gap * open;
+        double open = (double)tb_open_progress(tb, i);
+        base_x += (double)l.share * open;
+        base_x += (double)l.gap * open;
     }
-    int32_t x = (int32_t)roundf(base_x) - width / 2;
+    int64_t x = (int64_t)tb_round_d(base_x) - width / 2;
     if (x < l.pad.left) x = l.pad.left;
-    int32_t max_x = tb->state.size.x - l.pad.right - width;
+    int64_t max_x = (int64_t)tb->state.size.x - l.pad.right - width;
     if (x > max_x) x = max_x;
-    int32_t y = l.pad.top + (l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2;
+    int32_t y = wui_tk_sat_i32(
+        (int64_t)l.pad.top + ((int64_t)l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2);
     wui_tk_drop_indicator next = {
-        .rect = wui_tk_rect2i_make(x, y, width, l.tab_height),
+        .rect = wui_tk_rect2i_make(wui_tk_sat_i32(x), y, width, l.tab_height),
         .mark = WUI_TK_DROP_MARK_TAB
     };
     if (wui_tk_rect2i_is_empty(next.rect)) {
@@ -668,7 +721,11 @@ static void show_drop(wui_tk_tabbar *tb, int32_t n_tabs, int32_t slot) {
 }
 
 static int32_t active_tab(const wui_tk_tabbar *tb) {
-    for (int32_t i = 0; tb && i < tb->state.n_tabs; i++) {
+    if (!tb || !tb->state.labels) {
+        return 0;
+    }
+    int32_t n = tb->state.n_tabs < tb->state.labels_cap ? tb->state.n_tabs : tb->state.labels_cap;
+    for (int32_t i = 0; i < n; i++) {
         if (tb->state.labels[i].active) {
             return i;
         }
@@ -1070,30 +1127,65 @@ static void tb_debug_parts(const wui_tk_widget *widget, wui_tk_debug_parts *out)
     wui_tk_tabbar *tb = tb_of(widget);
     int32_t n = tb->state.n_tabs;
     wui_tk_vec2i size = tb->state.size;
-    int32_t h = tb_bar_height(tb, tb_css_height(tb), n);
-    if (h <= 0) {
+    if (n < 1 || size.x <= 0) {
+        return;
+    }
+    tb_layout l = tb_layout_for(tb, n, size);
+    if (l.height <= 0) {
         return;
     }
     wui_tk_vec2i o = wui_tk_rect2i_pos(widget->bounds);
-    wui_tk_debug_part(out, "bar", -1, wui_tk_rect2i_make(o.x, o.y, size.x, h));
-    wui_tk_rect2i r = {0};
+    wui_tk_debug_part(out, "bar", -1, wui_tk_rect2i_make(o.x, o.y, size.x, l.height));
+    int32_t tab_y = wui_tk_sat_i32(
+        (int64_t)l.pad.top + ((int64_t)l.height - l.pad.top - l.pad.bottom - l.tab_height) / 2);
+    int64_t close_min_w = (int64_t)l.close_w + (int64_t)l.close_pad * 2;
+    int64_t max_right = (int64_t)size.x - l.pad.right;
+    double base_x = (double)l.pad.left;
     for (int32_t i = 0; i < n; i++) {
-        if (tb_tab_rect_at(tb, n, size, i, &r)) {
-            wui_tk_debug_part(out, "tab", i, wui_tk_rect2i_translate(r, o));
+        double open = (double)tb_open_progress(tb, i);
+        double tw_f = (double)l.share * open;
+        int32_t tw = tb_round_d(tw_f);
+        if (tw < 0) tw = 0;
+        int64_t tx = (int64_t)tb_round_d(base_x) + tb_round_d((double)tb_tab_offset(tb, i));
+        base_x += tw_f + (double)l.gap * open;
+        if (tx >= size.x) {
+            continue;
         }
-        if (tb_close_rect_at(tb, n, size, i, &r)) {
-            wui_tk_debug_part(out, "tab-close", i, wui_tk_rect2i_translate(r, o));
+        int64_t w = tw;
+        if (tx + w > max_right) {
+            w = max_right - tx;
+        }
+        if (w <= 0) {
+            continue;
+        }
+        wui_tk_rect2i r = wui_tk_rect2i_make(
+            wui_tk_sat_i32(tx), tab_y, wui_tk_sat_i32(w), l.tab_height);
+        wui_tk_debug_part(out, "tab", i, wui_tk_rect2i_translate(r, o));
+        if (w >= close_min_w) {
+            wui_tk_rect2i close = tb_close_box(r, l.close_w, l.close_h, l.close_pad);
+            wui_tk_debug_part(out, "tab-close", i, wui_tk_rect2i_translate(close, o));
         }
     }
-    tb_layout l = tb_layout_for(tb, n, size);
+    wui_tk_rect2i r = {0};
     if (tb_drop_rect(tb, &l, size, &r)) {
         wui_tk_debug_part(out, "drop-preview", -1, wui_tk_rect2i_translate(r, o));
     }
     if (wui_tk_drop_indicator_active(&tb->state.drop)) {
         wui_tk_debug_part(out, "drop-mark", -1, tb->state.drop.rect);
     }
-    if (tb_new_tab_rect_at(tb, n, size, &r)) {
-        wui_tk_debug_part(out, "tab-new", -1, wui_tk_rect2i_translate(r, o));
+    if (l.new_tab_width > 0) {
+        int64_t nx = tb_round_d(base_x);
+        if (tb->state.external_drag) {
+            nx += (int64_t)tb_round_d((double)l.share) + l.gap;
+        }
+        int64_t max_x = (int64_t)size.x - l.pad.right - l.new_tab_width;
+        if (nx > max_x) nx = max_x;
+        if (nx >= l.pad.left) {
+            int32_t new_y = wui_tk_sat_i32(
+                (int64_t)l.pad.top + ((int64_t)l.height - l.pad.top - l.pad.bottom - l.new_tab_height) / 2);
+            r = wui_tk_rect2i_make(wui_tk_sat_i32(nx), new_y, l.new_tab_width, l.new_tab_height);
+            wui_tk_debug_part(out, "tab-new", -1, wui_tk_rect2i_translate(r, o));
+        }
     }
     if (tb_drag_rect(tb, &l, n, size, &r)) {
         wui_tk_debug_part(out, "tab-drag", -1, wui_tk_rect2i_translate(r, o));
@@ -1111,9 +1203,11 @@ static void free_labels(wui_tk_tabbar *tb) {
 
 static void tb_destroy(wui_tk_widget *widget) {
     wui_tk_tabbar *tb = tb_of(widget);
+    tb_a11y_cache_invalidate(tb);
     free_labels(tb);
     free(tb->state.tabs);
     tb->state.tabs = NULL;
+    tb->state.n_tabs = 0;
     tb->state.tab_cap = tb->state.capacity = 0;
 }
 
@@ -1141,13 +1235,71 @@ static bool tabbar_accessibility_child(
     size_t index,
     wui_tk_accessibility_node_spec *out) {
     const wui_tk_tabbar *tb = tb_of(widget);
-    if (index < (size_t)tb->state.n_tabs) {
+    int32_t n = tb->state.n_tabs;
+    wui_tk_vec2i size = tb->state.size;
+    if (n < 1 || size.x <= 0) {
+        return false;
+    }
+    /* Reuse layout and incremental x cursor across the sequential 0..n walk performed by
+     * accessibility tree publication so it runs in O(N) instead of O(N^2). */
+    bool cache_ok = g_tb_a11y_cache.valid &&
+                    g_tb_a11y_cache.tb == tb &&
+                    g_tb_a11y_cache.style_gen == widget->impl.style_generation &&
+                    wui_tk_vec2i_eq(g_tb_a11y_cache.size, size) &&
+                    g_tb_a11y_cache.n_tabs == n &&
+                    index > 0u &&
+                    (size_t)g_tb_a11y_cache.next_index == index;
+    if (!cache_ok) {
+        g_tb_a11y_cache.tb = tb;
+        g_tb_a11y_cache.style_gen = widget->impl.style_generation;
+        g_tb_a11y_cache.size = size;
+        g_tb_a11y_cache.n_tabs = n;
+        g_tb_a11y_cache.layout = tb_layout_for(tb, n, size);
+        g_tb_a11y_cache.base_x = (double)g_tb_a11y_cache.layout.pad.left;
+        g_tb_a11y_cache.next_index = 0;
+        g_tb_a11y_cache.valid = true;
+        int32_t upto = index < (size_t)n ? (int32_t)index : n;
+        for (int32_t i = 0; i < upto; i++) {
+            double open = (double)tb_open_progress(tb, i);
+            g_tb_a11y_cache.base_x +=
+                ((double)g_tb_a11y_cache.layout.share + (double)g_tb_a11y_cache.layout.gap) * open;
+        }
+        g_tb_a11y_cache.next_index = upto;
+    }
+    const tb_layout *l = &g_tb_a11y_cache.layout;
+    if (l->height <= 0) {
+        return false;
+    }
+    if (index < (size_t)n) {
         int32_t tab_index = (int32_t)index;
-        wui_tk_rect2i bounds = {0};
+        double open = (double)tb_open_progress(tb, tab_index);
+        double tw_f = (double)l->share * open;
+        int32_t tw = tb_round_d(tw_f);
+        if (tw < 0) tw = 0;
+        int64_t tx = (int64_t)tb_round_d(g_tb_a11y_cache.base_x) +
+                     tb_round_d((double)tb_tab_offset(tb, tab_index));
+        g_tb_a11y_cache.base_x += tw_f + (double)l->gap * open;
+        g_tb_a11y_cache.next_index = tab_index + 1;
+
         if (!tb->state.tabs || tab_index >= tb->state.tab_cap ||
             !tb->state.labels || tab_index >= tb->state.labels_cap ||
-            !wui_tk_tabbar_tab_rect(tb, tab_index, &bounds) ||
-            wui_tk_rect2i_is_empty(bounds)) {
+            tx >= size.x) {
+            return false;
+        }
+        int64_t w = tw;
+        int64_t max_right = (int64_t)size.x - l->pad.right;
+        if (tx + w > max_right) {
+            w = max_right - tx;
+        }
+        if (w <= 0) {
+            return false;
+        }
+        int32_t tab_y = wui_tk_sat_i32(
+            (int64_t)l->pad.top + ((int64_t)l->height - l->pad.top - l->pad.bottom - l->tab_height) / 2);
+        wui_tk_rect2i local = wui_tk_rect2i_make(
+            wui_tk_sat_i32(tx), tab_y, wui_tk_sat_i32(w), l->tab_height);
+        wui_tk_rect2i bounds = wui_tk_widget_rect_to_surface(widget, local);
+        if (wui_tk_rect2i_is_empty(bounds)) {
             return false;
         }
         out->id = tb->state.tabs[tab_index].accessibility_id;
@@ -1167,18 +1319,30 @@ static bool tabbar_accessibility_child(
         }
         return out->id != 0u;
     }
-    if (index != (size_t)tb->state.n_tabs || tb->state.new_accessibility_id == 0u) {
+    if (index != (size_t)n || tb->state.new_accessibility_id == 0u || l->new_tab_width <= 0) {
         return false;
     }
-    wui_tk_rect2i bounds = {0};
-    if (!wui_tk_tabbar_new_tab_rect(tb, &bounds) || wui_tk_rect2i_is_empty(bounds)) {
+    int64_t nx = tb_round_d(g_tb_a11y_cache.base_x);
+    if (tb->state.external_drag) {
+        nx += (int64_t)tb_round_d((double)l->share) + l->gap;
+    }
+    int64_t max_x = (int64_t)size.x - l->pad.right - l->new_tab_width;
+    if (nx > max_x) nx = max_x;
+    if (nx < l->pad.left) {
+        return false;
+    }
+    int32_t new_y = wui_tk_sat_i32(
+        (int64_t)l->pad.top + ((int64_t)l->height - l->pad.top - l->pad.bottom - l->new_tab_height) / 2);
+    wui_tk_rect2i bounds = wui_tk_widget_rect_to_surface(
+        widget, wui_tk_rect2i_make(wui_tk_sat_i32(nx), new_y, l->new_tab_width, l->new_tab_height));
+    if (wui_tk_rect2i_is_empty(bounds)) {
         return false;
     }
     out->id = tb->state.new_accessibility_id;
     out->role = WUI_TK_ACCESSIBILITY_ROLE_BUTTON;
     out->name = "New tab";
     out->bounds = bounds;
-    if (wui_tk_widget_has_focus(widget) && tb->state.keyboard_index == tb->state.n_tabs) {
+    if (wui_tk_widget_has_focus(widget) && tb->state.keyboard_index == n) {
         out->states |= WUI_TK_ACCESSIBILITY_STATE_FOCUSED;
     }
     out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
@@ -1339,15 +1503,16 @@ void wui_tk_tabbar_set_tabs(
     wui_tk_tabbar *tb,
     const wui_tk_tab_label *tabs,
     int32_t n_tabs) {
-    if (!tb) {
+    if (!tb || tb->widget.impl.destroyed) {
         return;
     }
+    tb_a11y_cache_invalidate(tb);
     int32_t n = n_tabs > 0 ? n_tabs : 0;
     wui_tk_widget_set_focusable(&tb->widget, n >= 2);
     if (same_labels(tb, tabs, n)) {
         return;
     }
-    if (!reserve_labels(tb, n)) {
+    if (!reserve_labels(tb, n) || !tb_ensure_tabs(tb, n)) {
         return;
     }
     if (tb->state.pressed_close >= 0) {
@@ -1377,7 +1542,6 @@ void wui_tk_tabbar_set_tabs(
     int32_t prev_n = tb->state.n_tabs;
     bool count_changed = (prev_n != n);
     tb->state.n_tabs = n;
-    tb_ensure_tabs(tb, n);
     if (count_changed && tb->state.pressed_new) {
         tb->state.pressed_new = false;
     }
@@ -1418,10 +1582,11 @@ void wui_tk_tabbar_set_bg_color(wui_tk_tabbar *tb, wui_tk_color bg) {
 }
 
 bool wui_tk_tabbar_insert_tab(wui_tk_tabbar *tb, int32_t slot) {
-    if (!tb || slot < 0 || slot > tb->state.tab_cap ||
-        !tb_ensure_capacity(tb, tb->state.tab_cap + 1)) {
+    if (!tb || tb->widget.impl.destroyed || slot < 0 || slot > tb->state.tab_cap ||
+        tb->state.tab_cap >= INT32_MAX || !tb_ensure_capacity(tb, tb->state.tab_cap + 1)) {
         return false;
     }
+    tb_a11y_cache_invalidate(tb);
     memmove(&tb->state.tabs[slot + 1], &tb->state.tabs[slot],
             (size_t)(tb->state.tab_cap - slot) * sizeof(*tb->state.tabs));
     tb->state.tabs[slot] = (wui_tk_tab_state){

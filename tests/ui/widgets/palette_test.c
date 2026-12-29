@@ -453,6 +453,46 @@ static void overlay_removed_on_detach_test(void) {
     teardown(&f);
 }
 
+static bool reopen_palette_on_activate(
+    wui_tk_widget *source,
+    const wui_tk_action *action,
+    void *userdata) {
+    (void)source;
+    struct fixture *f = userdata;
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        f->activations++;
+        static const wui_tk_palette_cmd SUB[] = {
+            { .label = "Sub Command", .action = 99 },
+        };
+        assert(wui_tk_cmd_palette_open(&f->palette, SUB, 1));
+    }
+    return true;
+}
+
+static void palette_destroyed_and_reopen_in_activate_test(void) {
+    /* Reopening the palette inside its activate handler must stay open. */
+    struct fixture f;
+    setup(&f, NULL, (wui_tk_css_scale_ctx){ .dpi_scale = 1, .cell_w = 8, .cell_h = 16 });
+    wui_tk_widget_set_action_handler(
+        wui_tk_cmd_palette_widget(&f.palette), reopen_palette_on_activate, &f);
+    wui_tk_surface_prepare(&f.surface);
+    wui_tk_ui_event enter = wui_tk_ui_event_key(
+        (wui_tk_key_event){ .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS }, 0u);
+    assert(wui_tk_surface_dispatch(&f.surface, &enter));
+    wui_tk_surface_prepare(&f.surface);
+    assert(f.activations == 1);
+    assert(wui_tk_cmd_palette_is_open(&f.palette));
+    assert(wui_tk_list_count(&f.palette.list) == 1);
+    teardown(&f);
+
+    /* Opening a destroyed palette fails cleanly without allocating or crashing. */
+    wui_tk_cmd_palette dead = {0};
+    wui_tk_cmd_palette_init(&dead);
+    wui_tk_widget_destroy(wui_tk_cmd_palette_widget(&dead));
+    assert(!wui_tk_cmd_palette_open(&dead, CMDS, N_CMDS));
+    assert(!wui_tk_cmd_palette_is_open(&dead));
+}
+
 int main(void) {
     overlay_open_close_open_test();
     overlay_removed_on_detach_test();
@@ -469,6 +509,7 @@ int main(void) {
     themed_scaled_and_empty_query_test();
     query_lines_up_with_labels_test();
     sheet_colors_follow_opacity_test();
+    palette_destroyed_and_reopen_in_activate_test();
     wui_tk_ui_shutdown();
     puts("PASS: palette tests");
     return 0;

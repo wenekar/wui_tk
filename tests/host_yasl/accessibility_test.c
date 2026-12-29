@@ -864,6 +864,31 @@ static void test_full_lazy_dlopen_lifecycle(unsigned long pid)
     assert(wui_tk_accessibility_provider_publish_snapshot(&ctx.provider, &tree));
     wui_tk_accessibility_tree_destroy(&tree);
 
+    /* Publish a follow-up snapshot removing the old text node and adding one with invalid UTF-8
+     * bytes so sanitized text runs match AccessKit values and removed nodes drop their runs. */
+    wui_tk_accessibility_tree tree2 = {0};
+    assert(wui_tk_accessibility_tree_add(&tree2, &(wui_tk_accessibility_node_spec){
+        .id = 1u,
+        .role = WUI_TK_ACCESSIBILITY_ROLE_WINDOW,
+        .name = "Test Window",
+        .bounds = { .x = 0, .y = 0, .width = 400, .height = 300 },
+    }));
+    assert(wui_tk_accessibility_tree_add(&tree2, &(wui_tk_accessibility_node_spec){
+        .id = 3u,
+        .parent_id = 1u,
+        .order = 0u,
+        .role = WUI_TK_ACCESSIBILITY_ROLE_TEXT_FIELD,
+        .states = WUI_TK_ACCESSIBILITY_STATE_FOCUSED,
+        .actions = WUI_TK_ACCESSIBILITY_ACTION_FOCUS |
+                   WUI_TK_ACCESSIBILITY_ACTION_SET_SELECTION,
+        .name = "Sanitized",
+        .value = "ok\xFF\xFE" "end",
+        .caret_offset = 2u,
+        .bounds = { .x = 10, .y = 50, .width = 200, .height = 30 },
+    }));
+    assert(wui_tk_accessibility_provider_publish_snapshot(&ctx.provider, &tree2));
+    wui_tk_accessibility_tree_destroy(&tree2);
+
     /* Send PropertiesChanged flipping ScreenReaderEnabled back to false. */
     mock_server_cmd(&ctx.srv, '0');
     assert(wait_for_active(ctx.loop, &ctx.provider, false, 3000));

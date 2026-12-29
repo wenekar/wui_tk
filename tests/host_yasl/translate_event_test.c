@@ -4,6 +4,7 @@
 #include "wui_tk/host_yasl.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -329,10 +330,28 @@ static void text_event_test(void) {
     assert(out.time_ms == 100u && out.kind == WUI_TK_EVENT_TEXT && out.data.text.len == 0u);
 }
 
+static void nonfinite_pointer_coords_test(void) {
+    wui_tk_ui_event out;
+    struct yasl_event ev = {
+        .type = YASL_EVENT_POINTER,
+        .action = YASL_POINTER_MOVE,
+        .x = NAN,
+        .y = INFINITY,
+    };
+    assert(wui_tk_host_yasl_translate_event(&ev, 1u, &out));
+    assert(out.data.pointer.pos.x == 0 && out.data.pointer.pos.y == 0);
+
+    ev.x = 1e30;
+    ev.y = -1e30;
+    assert(wui_tk_host_yasl_translate_event(&ev, 2u, &out));
+    assert(out.data.pointer.pos.x == INT32_MAX && out.data.pointer.pos.y == INT32_MIN);
+}
+
 int main(void) {
     null_and_unmapped_test();
     pointer_and_scroll_test();
     keys_mods_actions_and_editing_test();
     text_event_test();
+    nonfinite_pointer_coords_test();
     return 0;
 }

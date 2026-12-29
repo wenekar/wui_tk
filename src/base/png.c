@@ -81,8 +81,11 @@ static bool png_emit_chunk(wui_tk_png_write_fn write_fn, void *userdata,
 static bool png_encode_raw(wui_tk_png_write_fn write_fn, void *userdata,
                            int32_t width, int32_t height, uint8_t color_type,
                            const uint8_t *raw, size_t raw_len) {
+    if (raw_len > (size_t)0x7FFFFFFFu - 6u) {
+        return false;
+    }
     size_t blocks = raw_len / WUI_TK_PNG_STORED_MAX + 1u;
-    if (raw_len > (size_t)0x7FFFFFFFu - 6u - blocks * 5u) {
+    if (blocks > ((size_t)0x7FFFFFFFu - 6u - raw_len) / 5u) {
         return false;
     }
     size_t z_len = 2u + raw_len + blocks * 5u + 4u;
@@ -150,6 +153,9 @@ bool wui_tk_png_write_xrgb(const char *path, const uint32_t *px,
     }
 
     size_t row = 1u + (size_t)width * 3u;
+    if ((size_t)height > ((size_t)0x7FFFFFFFu - 11u) / row) {
+        return false;
+    }
     size_t raw_len = row * (size_t)height;
     uint8_t *raw = (uint8_t *)malloc(raw_len);
     if (!raw) {
@@ -191,6 +197,9 @@ bool wui_tk_png_encode_rgba8(const uint8_t *rgba, wui_tk_vec2i size,
     }
 
     size_t row = 1u + (size_t)width * 4u;
+    if ((size_t)height > ((size_t)0x7FFFFFFFu - 11u) / row) {
+        return false;
+    }
     size_t raw_len = row * (size_t)height;
     uint8_t *raw = (uint8_t *)malloc(raw_len);
     if (!raw) {

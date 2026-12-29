@@ -514,6 +514,68 @@ static void test_damage_containment_fast_path(void) {
     wui_tk_scene_destroy(&scene);
 }
 
+static void test_scene_ub_and_overflow_guards(void) {
+    /* Non-finite palette scale falls back safely without UB. */
+    wui_tk_metrics m_inf = wui_tk_metrics_default(INFINITY);
+    wui_tk_metrics m_nan = wui_tk_metrics_default(NAN);
+    assert(m_inf.body_size > 0.0f && m_nan.body_size > 0.0f);
+    assert(wui_tk_metrics_frame_height(&m_inf) > 0.0f);
+    wui_tk_metrics bad_m = { .body_size = INFINITY, .frame_padding_y = NAN, .scale = INFINITY };
+    assert(isfinite(wui_tk_metrics_frame_height(&bad_m)));
+
+    /* Shadow box math handles INT32_MAX extents without signed overflow. */
+    wui_tk_rect2i far_box = wui_tk_rect2i_make(INT32_MAX - 10, INT32_MAX - 10, 20, 20);
+    (void)wui_tk_shadow_box_alpha(far_box, 4, 8, wui_tk_vec2i_make(INT32_MAX - 5, INT32_MAX - 5));
+    uint8_t row_out[8] = {0};
+    wui_tk_shadow_box_row(far_box, 4, 8, INT32_MAX - 8, INT32_MAX - 12, 8, row_out);
+
+    /* Scene drawing and damage recording handle non-finite and huge coordinates safely. */
+    wui_tk_scene scene = {0};
+    wui_tk_scene_style style = { .color = wui_tk_rgb(255, 255, 255) };
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 400.0f, 300.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect(
+        &scene, wui_tk_rect2f_make(NAN, 1e30f, INFINITY, 10.0f),
+        wui_tk_rgb(255, 255, 255), 0.0f, wui_tk_rgba(0, 0, 0, 0), 0.0f,
+        WUI_TK_CORNER_NONE) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_f_px(
+        &scene, wui_tk_rect2f_make(NAN, 0.0f, 10.0f, 10.0f), &style) == WUI_TK_OK);
+    assert(wui_tk_scene_add_linear_gradient_px(
+        &scene, wui_tk_rect2f_make(0.0f, 0.0f, 20.0f, 20.0f),
+        wui_tk_vec2f_make(NAN, 0.0f), wui_tk_vec2f_make(INFINITY, 20.0f),
+        wui_tk_rgb(10, 20, 30), wui_tk_rgb(40, 50, 60), &style) == WUI_TK_OK);
+    assert(wui_tk_scene_add_wavy_underline_px(
+        &scene, wui_tk_rect2i_make(INT32_MAX - 4, 10, 20, 4),
+        2, 4, 2, wui_tk_rgb(255, 0, 0)) == WUI_TK_OK);
+
+    /* Text run ink saturates safely on huge or non-finite font sizes. */
+    wui_tk_scene_text_style ts = {
+        .size_px = 16.0f,
+        .color = wui_tk_rgb(255, 255, 255),
+    };
+    assert(wui_tk_scene_add_text_run_px(
+        &scene, wui_tk_rect2i_make(10, 10, 50, 20), WUI_TK_LIT("hi"), &ts) == WUI_TK_OK);
+    assert(scene.op_count > 0u);
+    scene.ops[scene.op_count - 1u].param0 = 1e30f;
+    assert(wui_tk_scene_intersects_rect(&scene, wui_tk_rect2i_make(0, 0, 100, 100)));
+    scene.ops[scene.op_count - 1u].param0 = INFINITY;
+    assert(wui_tk_scene_intersects_rect(&scene, wui_tk_rect2i_make(0, 0, 100, 100)));
+
+    /* Scene copy preserves unclosed scope state so validity matches the source. */
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 200.0f, 200.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(&scene, &scene, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(!wui_tk_scene_is_valid(&scene));
+    wui_tk_scene copy = {0};
+    assert(wui_tk_scene_copy(&copy, &scene) == WUI_TK_OK);
+    assert(!wui_tk_scene_is_valid(&copy));
+    assert(wui_tk_scene_end_scope(&copy) == WUI_TK_OK);
+    assert(wui_tk_scene_is_valid(&copy));
+    assert(wui_tk_scene_end_scope(&scene) == WUI_TK_OK);
+    assert(wui_tk_scene_is_valid(&scene));
+
+    wui_tk_scene_destroy(&copy);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     test_xform_zero_init();
     test_palette_presets_and_validation();
@@ -524,6 +586,7 @@ int main(void) {
     test_textured_tracking_fast_commit_and_batch_instances();
     test_image_filter_kinds();
     test_damage_containment_fast_path();
+    test_scene_ub_and_overflow_guards();
     printf("test_scene: all assertions passed\n");
     return 0;
 }

@@ -74,7 +74,8 @@ wui_tk_font_box wui_tk_ft_place_ink(int left, int above_baseline, int w, int h,
     wui_tk_font_box box = { left, wui_tk_font_thread_metrics.baseline - above_baseline, w, h };
 
     if (color || h > rows) {
-        box.w = (w * rows / h > 0) ? (w * rows / h) : 1;
+        int64_t scaled_w = (int64_t)w * (int64_t)rows / h;
+        box.w = scaled_w > 0 ? (int)scaled_w : 1;
         box.h = rows;
         box.x = (cols - box.w) / 2;
         box.y = (cell_h - box.h) / 2;
@@ -109,8 +110,10 @@ bool wui_tk_ft_prepare_canvas(wui_tk_glyph *g, wui_tk_font_box *ink,
 
     if (right - left > max_span) {
         int span = right - left;
-        ink->w = (ink->w * max_span / span) < 1 ? 1 : ink->w * max_span / span;
-        ink->h = (ink->h * max_span / span) < 1 ? 1 : ink->h * max_span / span;
+        int64_t scaled_w = (int64_t)ink->w * (int64_t)max_span / span;
+        int64_t scaled_h = (int64_t)ink->h * (int64_t)max_span / span;
+        ink->w = scaled_w < 1 ? 1 : (int)scaled_w;
+        ink->h = scaled_h < 1 ? 1 : (int)scaled_h;
         ink->x = (allocated - ink->w) / 2;
         canvas_span(ink, allocated, &left, &right);
     }

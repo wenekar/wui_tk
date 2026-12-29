@@ -277,6 +277,9 @@ static void test_cluster_next_and_fit(void) {
 
     assert(wui_tk_utf8_fit_cells(wui_tk_str_from(family, 18u),
                                  wui_tk_utf8_run_cells(wui_tk_str_from(family, 18u)) - 1) == 0u);
+
+    assert(wui_tk_utf8_fit_cells(WUI_TK_LIT("a\xE4\xB8\xAD"), INT32_MAX) == 4u);
+    assert(wui_tk_utf8_fit_cells(WUI_TK_LIT("a\xE4\xB8\xAD"), INT32_MIN) == 0u);
 }
 
 static void test_break_before(void) {

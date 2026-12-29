@@ -49,13 +49,52 @@ static uint8_t quantize_cov_f(float v) {
 }
 
 static int32_t floor_i32(float v) {
-    int32_t i = (int32_t)v;
-    return v < (float)i ? (i - 1) : i;
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double d = floor((double)v);
+    if (d <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
 }
 
 static int32_t ceil_i32(float v) {
-    int32_t i = (int32_t)v;
-    return v > (float)i ? (i + 1) : i;
+    if (!isfinite(v)) {
+        return 0;
+    }
+    double d = ceil((double)v);
+    if (d <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
+}
+
+static int32_t px_nonneg_i32(float v) {
+    if (!isfinite(v) || v <= 0.0f) {
+        return 0;
+    }
+    double d = (double)v;
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
+}
+
+static inline int32_t px_clamp_i64_i32(int64_t v, int32_t lo, int32_t hi) {
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return (int32_t)v;
 }
 
 static float select_corner_radius(float px, float py, uint8_t mask, float radius) {
@@ -101,15 +140,20 @@ static float shadow_erf(float x) {
 }
 
 static uint8_t sample_atlas_cov(const wui_tk_glyph_atlas_view *atlas, uint8_t corner_mask, float u, float v) {
-    if (!atlas || atlas->width == 0u || atlas->height == 0u) {
+    if (!atlas || atlas->width == 0u || atlas->height == 0u ||
+        atlas->width > (uint32_t)INT32_MAX || atlas->height > (uint32_t)INT32_MAX) {
         return 0u;
     }
-    int32_t ax = floor_i32(u * (float)atlas->width);
-    int32_t ay = floor_i32(v * (float)atlas->height);
-    if (ax < 0) ax = 0;
-    if (ay < 0) ay = 0;
-    if (ax >= (int32_t)atlas->width) ax = (int32_t)atlas->width - 1;
-    if (ay >= (int32_t)atlas->height) ay = (int32_t)atlas->height - 1;
+    double ud = isfinite(u) ? floor((double)u * (double)atlas->width) : 0.0;
+    double vd = isfinite(v) ? floor((double)v * (double)atlas->height) : 0.0;
+    double max_x = (double)(atlas->width - 1u);
+    double max_y = (double)(atlas->height - 1u);
+    if (ud < 0.0) ud = 0.0;
+    if (ud > max_x) ud = max_x;
+    if (vd < 0.0) vd = 0.0;
+    if (vd > max_y) vd = max_y;
+    int32_t ax = (int32_t)ud;
+    int32_t ay = (int32_t)vd;
 
     if ((corner_mask == 1u || corner_mask == 2u) && atlas->rgba8_pixels.data && atlas->rgba8_pixels.len > 0u) {
         size_t row_bytes = (size_t)atlas->width * 4u;
@@ -445,15 +489,30 @@ static wui_tk_rect2i compute_instance_bounds_px(
     if (min_y < clip.min_y) min_y = clip.min_y;
     if (max_x > clip.max_x) max_x = clip.max_x;
     if (max_y > clip.max_y) max_y = clip.max_y;
-    if (max_x <= min_x || max_y <= min_y) {
+    if (!isfinite(min_x) || !isfinite(max_x) || !isfinite(min_y) || !isfinite(max_y) ||
+        !(max_x > min_x && max_y > min_y) || wui_tk_rect2i_is_empty(target_clip)) {
         return wui_tk_rect2i_make(0, 0, 0, 0);
     }
-    wui_tk_rect2i px_rect = wui_tk_rect2i_make(
-        floor_i32(min_x * dpr) - 1,
-        floor_i32(min_y * dpr) - 1,
-        ceil_i32(max_x * dpr) - floor_i32(min_x * dpr) + 2,
-        ceil_i32(max_y * dpr) - floor_i32(min_y * dpr) + 2);
-    return wui_tk_rect2i_intersect(px_rect, target_clip);
+    double tx0 = (double)target_clip.x;
+    double ty0 = (double)target_clip.y;
+    double tx1 = (double)target_clip.x + (double)target_clip.width;
+    double ty1 = (double)target_clip.y + (double)target_clip.height;
+    double px0 = floor((double)min_x * (double)dpr) - 1.0;
+    double py0 = floor((double)min_y * (double)dpr) - 1.0;
+    double px1 = ceil((double)max_x * (double)dpr) + 1.0;
+    double py1 = ceil((double)max_y * (double)dpr) + 1.0;
+    if (!isfinite(px0) || !isfinite(py0) || !isfinite(px1) || !isfinite(py1)) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    if (px0 < tx0) px0 = tx0;
+    if (py0 < ty0) py0 = ty0;
+    if (px1 > tx1) px1 = tx1;
+    if (py1 > ty1) py1 = ty1;
+    if (px1 <= px0 || py1 <= py0) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    return wui_tk_rect2i_make(
+        (int32_t)px0, (int32_t)py0, (int32_t)(px1 - px0), (int32_t)(py1 - py0));
 }
 
 struct px_xform_inv {
@@ -1436,39 +1495,57 @@ static bool paint_cpu_glyph_fast(
 /* Samples straight-alpha RGBA8 pixels with bilinear filtering and clamp-to-edge addressing,
  * matching the GPU scene sampler, and writes channels scaled to [0, 1] into out. */
 static void sample_image_bilinear(const wui_tk_cpu_image *img, float u, float v, float out[4]) {
-    float x = u * (float)img->width - 0.5f;
-    float y = v * (float)img->height - 0.5f;
-    float fx = floorf(x);
-    float fy = floorf(y);
-    float tx = x - fx;
-    float ty = y - fy;
+    if (!img || !img->rgba || img->width == 0u || img->height == 0u ||
+        img->width > (uint32_t)INT32_MAX || img->height > (uint32_t)INT32_MAX) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     int32_t max_x = (int32_t)img->width - 1;
     int32_t max_y = (int32_t)img->height - 1;
+    double x = isfinite(u) ? (double)u * (double)img->width - 0.5 : 0.0;
+    double y = isfinite(v) ? (double)v * (double)img->height - 0.5 : 0.0;
+    if (x < 0.0) x = 0.0;
+    if (x > (double)max_x) x = (double)max_x;
+    if (y < 0.0) y = 0.0;
+    if (y > (double)max_y) y = (double)max_y;
+    double fx = floor(x);
+    double fy = floor(y);
+    float tx = (float)(x - fx);
+    float ty = (float)(y - fy);
     int32_t x0 = (int32_t)fx;
     int32_t y0 = (int32_t)fy;
-    int32_t x1 = x0 + 1;
-    int32_t y1 = y0 + 1;
-    x0 = x0 < 0 ? 0 : (x0 > max_x ? max_x : x0);
-    x1 = x1 < 0 ? 0 : (x1 > max_x ? max_x : x1);
-    y0 = y0 < 0 ? 0 : (y0 > max_y ? max_y : y0);
-    y1 = y1 < 0 ? 0 : (y1 > max_y ? max_y : y1);
+    int32_t x1 = x0 < max_x ? x0 + 1 : max_x;
+    int32_t y1 = y0 < max_y ? y0 + 1 : max_y;
     const uint8_t *r0 = img->rgba + (size_t)y0 * img->stride_bytes;
     const uint8_t *r1 = img->rgba + (size_t)y1 * img->stride_bytes;
+    size_t bx0 = (size_t)x0 * 4u;
+    size_t bx1 = (size_t)x1 * 4u;
     for (int c = 0; c < 4; c++) {
-        float top = (float)r0[x0 * 4 + c] + ((float)r0[x1 * 4 + c] - (float)r0[x0 * 4 + c]) * tx;
-        float bot = (float)r1[x0 * 4 + c] + ((float)r1[x1 * 4 + c] - (float)r1[x0 * 4 + c]) * tx;
+        float top = (float)r0[bx0 + (size_t)c] +
+                    ((float)r0[bx1 + (size_t)c] - (float)r0[bx0 + (size_t)c]) * tx;
+        float bot = (float)r1[bx0 + (size_t)c] +
+                    ((float)r1[bx1 + (size_t)c] - (float)r1[bx0 + (size_t)c]) * tx;
         out[c] = (top + (bot - top) * ty) * (1.0f / 255.0f);
     }
 }
 
 /* Writes the channels of the texel that contains (u, v), scaled to [0, 1], into out. */
 static void sample_image_nearest(const wui_tk_cpu_image *img, float u, float v, float out[4]) {
-    int32_t x = (int32_t)floorf(u * (float)img->width);
-    int32_t y = (int32_t)floorf(v * (float)img->height);
+    if (!img || !img->rgba || img->width == 0u || img->height == 0u ||
+        img->width > (uint32_t)INT32_MAX || img->height > (uint32_t)INT32_MAX) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     int32_t max_x = (int32_t)img->width - 1;
     int32_t max_y = (int32_t)img->height - 1;
-    x = x < 0 ? 0 : (x > max_x ? max_x : x);
-    y = y < 0 ? 0 : (y > max_y ? max_y : y);
+    double xd = isfinite(u) ? floor((double)u * (double)img->width) : 0.0;
+    double yd = isfinite(v) ? floor((double)v * (double)img->height) : 0.0;
+    if (xd < 0.0) xd = 0.0;
+    if (xd > (double)max_x) xd = (double)max_x;
+    if (yd < 0.0) yd = 0.0;
+    if (yd > (double)max_y) yd = (double)max_y;
+    int32_t x = (int32_t)xd;
+    int32_t y = (int32_t)yd;
     const uint8_t *p = img->rgba + (size_t)y * img->stride_bytes + (size_t)x * 4u;
     for (int c = 0; c < 4; c++) {
         out[c] = (float)p[c] * (1.0f / 255.0f);
@@ -1574,7 +1651,8 @@ static void paint_cpu_instance(
     if (wui_tk_instance_is_textured(inst) && images && images->lookup &&
         inst->anim_duration_ms == 0u && inst->anim_start_ms != 0u &&
         images->lookup(images->user, wui_tk_instance_image(inst), &image_px) &&
-        image_px.rgba && image_px.width > 0u && image_px.height > 0u) {
+        image_px.rgba && image_px.width > 0u && image_px.height > 0u &&
+        image_px.width <= (uint32_t)INT32_MAX && image_px.height <= (uint32_t)INT32_MAX) {
         image = &image_px;
     }
 
@@ -1688,32 +1766,43 @@ static void paint_cpu_instance(
         wui_tk_vec2f p1 = xf_trans_only
             ? wui_tk_vec2f_make(box_x + box_w + xf.dx, box_y + box_h + xf.dy)
             : wui_tk_xform_apply(xf, wui_tk_vec2f_make(box_x + box_w, box_y + box_h));
-        if (p0.x >= clip.min_x && p0.y >= clip.min_y && p1.x <= clip.max_x && p1.y <= clip.max_y) {
-            int32_t rx0 = (int32_t)floorf(p0.x * dpr + 0.5f);
-            int32_t ry0 = (int32_t)floorf(p0.y * dpr + 0.5f);
-            int32_t rx1 = (int32_t)floorf(p1.x * dpr + 0.5f);
-            int32_t ry1 = (int32_t)floorf(p1.y * dpr + 0.5f);
-            wui_tk_rect2i r = wui_tk_rect2i_intersect(
-                wui_tk_rect2i_make(rx0, ry0, rx1 - rx0, ry1 - ry0), target_clip);
-            if (!wui_tk_rect2i_is_empty(r)) {
-                uint32_t opaque_argb = color_to_argb32(fill) | 0xFF000000u;
-                struct wui_tk_blend_rect_cache rc;
-                wui_tk_blend_rect_cache_init(&rc);
-                for (int32_t y = r.y; y < r.y + r.height; y++) {
-                    uint32_t *row = px + (size_t)y * (size_t)stride_px + r.x;
-                    if (fill.a == 255u) {
-                        k->fill(row, r.width, opaque_argb);
+        if (p0.x >= clip.min_x && p0.y >= clip.min_y && p1.x <= clip.max_x && p1.y <= clip.max_y &&
+            isfinite(p0.x) && isfinite(p0.y) && isfinite(p1.x) && isfinite(p1.y)) {
+            double tx0 = (double)target_clip.x;
+            double ty0 = (double)target_clip.y;
+            double tx1 = (double)target_clip.x + (double)target_clip.width;
+            double ty1 = (double)target_clip.y + (double)target_clip.height;
+            double dx0 = floor((double)p0.x * (double)dpr + 0.5);
+            double dy0 = floor((double)p0.y * (double)dpr + 0.5);
+            double dx1 = floor((double)p1.x * (double)dpr + 0.5);
+            double dy1 = floor((double)p1.y * (double)dpr + 0.5);
+            if (isfinite(dx0) && isfinite(dy0) && isfinite(dx1) && isfinite(dy1)) {
+                if (dx0 < tx0) dx0 = tx0;
+                if (dy0 < ty0) dy0 = ty0;
+                if (dx1 > tx1) dx1 = tx1;
+                if (dy1 > ty1) dy1 = ty1;
+                if (dx1 > dx0 && dy1 > dy0) {
+                    wui_tk_rect2i r = wui_tk_rect2i_make(
+                        (int32_t)dx0, (int32_t)dy0, (int32_t)(dx1 - dx0), (int32_t)(dy1 - dy0));
+                    uint32_t opaque_argb = color_to_argb32(fill) | 0xFF000000u;
+                    struct wui_tk_blend_rect_cache rc;
+                    wui_tk_blend_rect_cache_init(&rc);
+                    for (int32_t y = r.y; y < r.y + r.height; y++) {
+                        uint32_t *row = px + (size_t)y * (size_t)stride_px + r.x;
+                        if (fill.a == 255u) {
+                            k->fill(row, r.width, opaque_argb);
 #if defined(WUI_TK_KERNEL_NEON)
-                    } else if (k->isa == WUI_TK_ISA_NEON) {
-                        wui_tk_blend_rect_row_cached_neon(row, r.width, opaque_argb, fill.a, &rc);
+                        } else if (k->isa == WUI_TK_ISA_NEON) {
+                            wui_tk_blend_rect_row_cached_neon(row, r.width, opaque_argb, fill.a, &rc);
 #endif
-                    } else if (k->isa == WUI_TK_ISA_SCALAR) {
-                        wui_tk_blend_rect_row_cached_scalar(row, r.width, opaque_argb, fill.a, &rc);
-                    } else {
-                        k->blend_rect(row, r.width, opaque_argb, fill.a);
+                        } else if (k->isa == WUI_TK_ISA_SCALAR) {
+                            wui_tk_blend_rect_row_cached_scalar(row, r.width, opaque_argb, fill.a, &rc);
+                        } else {
+                            k->blend_rect(row, r.width, opaque_argb, fill.a);
+                        }
                     }
+                    return;
                 }
-                return;
             }
         }
     }
@@ -2152,7 +2241,7 @@ wui_tk_status wui_tk_render_scene_cpu_images(
         }
     }
 
-    float safe_dpr = dpr > 0.0f ? dpr : 1.0f;
+    float safe_dpr = (isfinite(dpr) && dpr > 0.0f) ? dpr : 1.0f;
     const struct wui_tk_render_kernels *k = px_scene_kernels();
     wui_tk_srgb_ensure_luts();
     struct px_text_lut_cache lut_cache = {0};
@@ -2168,8 +2257,12 @@ wui_tk_status wui_tk_render_scene_cpu_images(
     }
 
     if (wui_tk_scene_has_pixel_ops(scene)) {
-        long scaled = lroundf(safe_dpr * 120.0f);
-        wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
+        double scaled = floor((double)safe_dpr * 120.0 + 0.5);
+        uint32_t scale_120 = 120u;
+        if (isfinite(scaled) && scaled >= 1.0) {
+            scale_120 = scaled >= (double)UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
+        }
+        wui_tk_grid_font ui_font = { .scale_120 = scale_120 };
         render_scene_cpu_clipped_images(
             scene, fonts, &ui_font, images, out_xrgb, width, height, stride_pixels, target,
             0u, NULL, NULL);
@@ -2825,17 +2918,11 @@ static void px_paint_rounded_rect(
     int64_t ctr_x = (int64_t)r.x + r.width - radius - 1;
     int64_t cbl_y = (int64_t)r.y + r.height - radius - 1;
     int32_t x0 = visible.x, x1 = visible.x + visible.width;
-    int64_t left_end64 = ctl_x < x1 ? ctl_x : x1;
-    int64_t band_start64 = ctl_x > x0 ? ctl_x : x0;
-    int64_t band_end64 = ctr_x + 1 < x1 ? ctr_x + 1 : x1;
+    int32_t left_end = px_clamp_i64_i32(ctl_x, x0, x1);
+    int32_t band_start = px_clamp_i64_i32(ctl_x, x0, x1);
+    int32_t band_end = px_clamp_i64_i32(ctr_x + 1, x0, x1);
     int64_t right_start64 = ctl_x > ctr_x + 1 ? ctl_x : ctr_x + 1;
-    if (right_start64 < x0) {
-        right_start64 = x0;
-    }
-    int32_t left_end = (int32_t)left_end64;
-    int32_t band_start = (int32_t)band_start64;
-    int32_t band_end = (int32_t)band_end64;
-    int32_t right_start = (int32_t)right_start64;
+    int32_t right_start = px_clamp_i64_i32(right_start64, x0, x1);
     uint32_t opaque = color | 0xFF000000u;
     int opaque_fg_l = 0;
     bool have_opaque_fg_l = false;
@@ -3013,8 +3100,8 @@ static void px_paint_rounded_rect_stroke(
     int64_t left_x1 = (int64_t)r.x + stroke;
     int64_t right_x0 = (int64_t)r.x + r.width - stroke;
     int32_t l_s = x0;
-    int32_t l_e = (int32_t)(left_x1 < x1 ? left_x1 : x1);
-    int32_t r_s = (int32_t)(right_x0 > x0 ? right_x0 : x0);
+    int32_t l_e = px_clamp_i64_i32(left_x1, x0, x1);
+    int32_t r_s = px_clamp_i64_i32(right_x0, x0, x1);
     int32_t r_e = x1;
     uint32_t opaque = color | 0xFF000000u;
     int opaque_fg_l = (int)wui_tk_blend_lum16_raw(opaque);
@@ -3232,9 +3319,7 @@ static float px_segment_distance2(wui_tk_vec2f a, wui_tk_vec2f b, float x, float
     float vx = b.x - a.x, vy = b.y - a.y;
     float wx = x - a.x, wy = y - a.y;
     float len = vx * vx + vy * vy;
-    float t = len > 0.0f ? (wx * vx + wy * vy) / len : 0.0f;
-    if (t < 0.0f) t = 0.0f;
-    if (t > 1.0f) t = 1.0f;
+    float t = clampf01(len > 0.0f ? (wx * vx + wy * vy) / len : 0.0f);
     float dx = wx - t * vx, dy = wy - t * vy;
     return dx * dx + dy * dy;
 }
@@ -3250,8 +3335,7 @@ static uint32_t px_gradient_color(const wui_tk_scene_op *op, float x, float y) {
         float len = vx * vx + vy * vy;
         t = len > 0.0f ? ((x - op->param0) * vx + (y - op->param1) * vy) / len : 0.0f;
     }
-    if (t < 0.0f) t = 0.0f;
-    if (t > 1.0f) t = 1.0f;
+    t = clampf01(t);
     uint32_t c0 = wui_tk_color_to_argb32(op->color0);
     uint32_t c1 = wui_tk_color_to_argb32(op->color1);
     unsigned q = (unsigned)(t * 255.0f + 0.5f);
@@ -3329,7 +3413,7 @@ static void px_paint_float_op(
     uint8_t blend_mode = (op->blend == WUI_TK_BLEND_PREMUL)
         ? (uint8_t)WUI_TK_BLEND_ALPHA
         : op->blend;
-    float fade_op = xf.fade > 0.0f ? wui_tk_xform_opacity(xf) : 1.0f;
+    float fade_op = xf.fade > 0.0f ? clampf01(wui_tk_xform_opacity(xf)) : 1.0f;
     uint32_t solid_color = wui_tk_color_to_argb32(op->color0);
     if (xf.fade > 0.0f) {
         uint32_t a = (uint32_t)lroundf((float)(solid_color >> 24) * fade_op);
@@ -3380,9 +3464,7 @@ static void px_paint_float_op(
                     }
                     float wx = fx - sg->ax;
                     float wy = fy - sg->ay;
-                    float t = sg->len > 0.0f ? (wx * sg->vx + wy * sg->vy) / sg->len : 0.0f;
-                    if (t < 0.0f) t = 0.0f;
-                    if (t > 1.0f) t = 1.0f;
+                    float t = clampf01(sg->len > 0.0f ? (wx * sg->vx + wy * sg->vy) / sg->len : 0.0f);
                     float dx = wx - t * sg->vx;
                     float dy = wy - t * sg->vy;
                     float d2 = dx * dx + dy * dy;
@@ -3601,7 +3683,7 @@ static void px_paint_glyph(
         return;
     }
     bool subpx = g->has_subpx_ink && g->subpx;
-    if (!subpx && !g->alpha && !g->has_color) {
+    if (!subpx && !g->alpha && !(g->has_color && g->color)) {
         return;
     }
     int64_t gx = (int64_t)x0 + g->x_offset;
@@ -3910,7 +3992,11 @@ struct px_image_tap {
 };
 
 static int64_t px_image_coord(int32_t i, int32_t n, int32_t src) {
-    return ((int64_t)(2 * i + 1) * src << 15) / n;
+    uint64_t num = (2ULL * (uint64_t)(uint32_t)i + 1ULL) * (uint64_t)(uint32_t)src;
+    uint64_t denom = (uint64_t)(uint32_t)n;
+    uint64_t q = num / denom;
+    uint64_t rem = num % denom;
+    return (int64_t)((q << 15) + ((rem << 15) / denom));
 }
 
 static struct px_image_tap px_image_tap_nearest(int32_t i, int32_t n, int32_t src) {
@@ -4273,14 +4359,15 @@ static bool px_paint_image(
     wui_tk_rect2i r = wui_tk_rect2i_intersect(dst, clip);
     r = wui_tk_rect2i_intersect(r, wui_tk_rect2i_make(0, 0, width, height));
     if (wui_tk_rect2i_is_empty(r) || dst.width <= 0 || dst.height <= 0 ||
-        uv.width <= 0 || uv.height <= 0) {
+        uv.width <= 0 || uv.height <= 0 || uv.x < 0 || uv.y < 0 ||
+        (int64_t)uv.x + uv.width > image->size.x ||
+        (int64_t)uv.y + uv.height > image->size.y) {
         return true;
     }
 
-    int32_t radius = (int32_t)op->corner_radii[0];
+    int32_t radius = px_nonneg_i32(op->corner_radii[0]);
     if (radius > dst.width / 2) radius = dst.width / 2;
     if (radius > dst.height / 2) radius = dst.height / 2;
-    if (radius < 0) radius = 0;
 
     uint32_t tint_word = wui_tk_color_to_argb32(op->color0);
     uint32_t tint = tint_word ? tint_word : 0xFFFFFFFFu;
@@ -4288,12 +4375,12 @@ static bool px_paint_image(
     bool linear = (op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) != 0u;
 
     if (dst.width == uv.width && dst.height == uv.height && !linear && plain && radius == 0) {
-        int32_t sx0 = uv.x + (r.x - dst.x);
-        int32_t sy0 = uv.y + (r.y - dst.y);
+        int64_t sx0 = (int64_t)uv.x + ((int64_t)r.x - dst.x);
+        int64_t sy0 = (int64_t)uv.y + ((int64_t)r.y - dst.y);
         px_blit_image_over_1to1(
             isa,
             px + (size_t)r.y * (size_t)stride + r.x, stride,
-            image->pixels + (size_t)sy0 * (size_t)image->size.x + sx0, image->size.x,
+            image->pixels + (size_t)sy0 * (size_t)image->size.x + (size_t)sx0, image->size.x,
             r.width, r.height);
         return true;
     }
@@ -4316,20 +4403,23 @@ static bool px_paint_image(
         }
     }
     for (int32_t i = 0; i < r.width; i++) {
-        int32_t step = r.x - dst.x + i;
+        int32_t step = (int32_t)((int64_t)r.x - dst.x + i);
         struct px_image_tap t = linear ? px_image_tap_linear(step, dst.width, uv.width)
                                        : px_image_tap_nearest(step, dst.width, uv.width);
         t.pos += uv.x;
         taps[i] = t;
     }
 
-    int32_t last_x = uv.x + uv.width - 1, last_y = uv.y + uv.height - 1;
+    int32_t last_x = (int32_t)((int64_t)uv.x + uv.width - 1);
+    int32_t last_y = (int32_t)((int64_t)uv.y + uv.height - 1);
+    int64_t corner_top = (int64_t)dst.y + radius;
+    int64_t corner_bot = (int64_t)dst.y + dst.height - radius;
     if (!linear) {
         for (int32_t j = 0; j < r.height; j++) {
             int32_t py = r.y + j;
-            bool corner_row = radius > 0 &&
-                (py < dst.y + radius || py >= dst.y + dst.height - radius);
-            struct px_image_tap ty = px_image_tap_nearest(r.y - dst.y + j, dst.height, uv.height);
+            bool corner_row = radius > 0 && ((int64_t)py < corner_top || (int64_t)py >= corner_bot);
+            struct px_image_tap ty = px_image_tap_nearest(
+                (int32_t)((int64_t)r.y - dst.y + j), dst.height, uv.height);
             const uint32_t *row0 = image->pixels + (size_t)(uv.y + ty.pos) * (size_t)image->size.x;
             uint32_t *out = px + (size_t)py * (size_t)stride + r.x;
             if (!corner_row) {
@@ -4366,9 +4456,9 @@ static bool px_paint_image(
     } else {
         for (int32_t j = 0; j < r.height; j++) {
             int32_t py = r.y + j;
-            bool corner_row = radius > 0 &&
-                (py < dst.y + radius || py >= dst.y + dst.height - radius);
-            struct px_image_tap ty = px_image_tap_linear(r.y - dst.y + j, dst.height, uv.height);
+            bool corner_row = radius > 0 && ((int64_t)py < corner_top || (int64_t)py >= corner_bot);
+            struct px_image_tap ty = px_image_tap_linear(
+                (int32_t)((int64_t)r.y - dst.y + j), dst.height, uv.height);
             int32_t sy0 = uv.y + ty.pos, sy1 = sy0 < last_y ? sy0 + 1 : sy0;
             const uint32_t *row0 = image->pixels + (size_t)sy0 * (size_t)image->size.x;
             const uint32_t *row1 = image->pixels + (size_t)sy1 * (size_t)image->size.x;
@@ -4423,37 +4513,45 @@ static void px_sample_cpu_image_cropped(
     int32_t lo_x, int32_t lo_y, int32_t hi_x, int32_t hi_y,
     bool linear, float out[4]) {
     if (!linear) {
-        int32_t x = floor_i32(u * (float)img->width);
-        int32_t y = floor_i32(v * (float)img->height);
-        if (x < lo_x) x = lo_x;
-        if (x > hi_x) x = hi_x;
-        if (y < lo_y) y = lo_y;
-        if (y > hi_y) y = hi_y;
+        double xd = isfinite(u) ? floor((double)u * (double)img->width) : (double)lo_x;
+        double yd = isfinite(v) ? floor((double)v * (double)img->height) : (double)lo_y;
+        if (xd < (double)lo_x) xd = (double)lo_x;
+        if (xd > (double)hi_x) xd = (double)hi_x;
+        if (yd < (double)lo_y) yd = (double)lo_y;
+        if (yd > (double)hi_y) yd = (double)hi_y;
+        int32_t x = (int32_t)xd;
+        int32_t y = (int32_t)yd;
         const uint8_t *p = img->rgba + (size_t)y * img->stride_bytes + (size_t)x * 4u;
         for (int c = 0; c < 4; c++) {
             out[c] = (float)p[c] * (1.0f / 255.0f);
         }
         return;
     }
-    float px = u * (float)img->width - 0.5f;
-    float py = v * (float)img->height - 0.5f;
-    if (px < (float)lo_x) px = (float)lo_x;
-    if (px > (float)hi_x) px = (float)hi_x;
-    if (py < (float)lo_y) py = (float)lo_y;
-    if (py > (float)hi_y) py = (float)hi_y;
-    int32_t x0 = floor_i32(px);
-    int32_t y0 = floor_i32(py);
-    float tx = px - (float)x0;
-    float ty = py - (float)y0;
+    double px = isfinite(u) ? (double)u * (double)img->width - 0.5 : (double)lo_x;
+    double py = isfinite(v) ? (double)v * (double)img->height - 0.5 : (double)lo_y;
+    if (px < (double)lo_x) px = (double)lo_x;
+    if (px > (double)hi_x) px = (double)hi_x;
+    if (py < (double)lo_y) py = (double)lo_y;
+    if (py > (double)hi_y) py = (double)hi_y;
+    double fx = floor(px);
+    double fy = floor(py);
+    int32_t x0 = (int32_t)fx;
+    int32_t y0 = (int32_t)fy;
+    float tx = (float)(px - fx);
+    float ty = (float)(py - fy);
     int32_t x1 = x0 < hi_x ? x0 + 1 : hi_x;
     int32_t y1 = y0 < hi_y ? y0 + 1 : hi_y;
     if (x0 < lo_x) x0 = lo_x;
     if (y0 < lo_y) y0 = lo_y;
     const uint8_t *r0 = img->rgba + (size_t)y0 * img->stride_bytes;
     const uint8_t *r1 = img->rgba + (size_t)y1 * img->stride_bytes;
+    size_t bx0 = (size_t)x0 * 4u;
+    size_t bx1 = (size_t)x1 * 4u;
     for (int c = 0; c < 4; c++) {
-        float top = (float)r0[x0 * 4 + c] + ((float)r0[x1 * 4 + c] - (float)r0[x0 * 4 + c]) * tx;
-        float bot = (float)r1[x0 * 4 + c] + ((float)r1[x1 * 4 + c] - (float)r1[x0 * 4 + c]) * tx;
+        float top = (float)r0[bx0 + (size_t)c] +
+                    ((float)r0[bx1 + (size_t)c] - (float)r0[bx0 + (size_t)c]) * tx;
+        float bot = (float)r1[bx0 + (size_t)c] +
+                    ((float)r1[bx1 + (size_t)c] - (float)r1[bx0 + (size_t)c]) * tx;
         out[c] = (top + (bot - top) * ty) * (1.0f / 255.0f);
     }
 }
@@ -4479,14 +4577,14 @@ static void px_paint_gpu_image(
     const wui_tk_cpu_image *img = NULL;
     if (images && images->lookup &&
         images->lookup(images->user, op->image, &cpu_img) &&
-        cpu_img.rgba && cpu_img.width > 0u && cpu_img.height > 0u) {
+        cpu_img.rgba && cpu_img.width > 0u && cpu_img.height > 0u &&
+        cpu_img.width <= (uint32_t)INT32_MAX && cpu_img.height <= (uint32_t)INT32_MAX) {
         img = &cpu_img;
     }
 
-    int32_t radius = (int32_t)op->corner_radii[0];
+    int32_t radius = px_nonneg_i32(op->corner_radii[0]);
     if (radius > dst.width / 2) radius = dst.width / 2;
     if (radius > dst.height / 2) radius = dst.height / 2;
-    if (radius < 0) radius = 0;
 
     wui_tk_rect2f uv = wui_tk_rect2f_is_empty(op->uv)
         ? wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f)
@@ -4501,18 +4599,26 @@ static void px_paint_gpu_image(
     if (img) {
         int32_t max_x = (int32_t)img->width - 1;
         int32_t max_y = (int32_t)img->height - 1;
-        lo_x = floor_i32(uv.x * (float)img->width);
-        lo_y = floor_i32(uv.y * (float)img->height);
-        if (lo_x < 0) lo_x = 0;
-        if (lo_x > max_x) lo_x = max_x;
-        if (lo_y < 0) lo_y = 0;
-        if (lo_y > max_y) lo_y = max_y;
-        hi_x = ceil_i32((uv.x + uv.width) * (float)img->width) - 1;
-        hi_y = ceil_i32((uv.y + uv.height) * (float)img->height) - 1;
-        if (hi_x < lo_x) hi_x = lo_x;
-        if (hi_x > max_x) hi_x = max_x;
-        if (hi_y < lo_y) hi_y = lo_y;
-        if (hi_y > max_y) hi_y = max_y;
+        double lo_xd = isfinite(uv.x) ? floor((double)uv.x * (double)img->width) : 0.0;
+        double lo_yd = isfinite(uv.y) ? floor((double)uv.y * (double)img->height) : 0.0;
+        if (lo_xd < 0.0) lo_xd = 0.0;
+        if (lo_xd > (double)max_x) lo_xd = (double)max_x;
+        if (lo_yd < 0.0) lo_yd = 0.0;
+        if (lo_yd > (double)max_y) lo_yd = (double)max_y;
+        lo_x = (int32_t)lo_xd;
+        lo_y = (int32_t)lo_yd;
+        double hi_xd = (isfinite(uv.x) && isfinite(uv.width))
+            ? ceil(((double)uv.x + (double)uv.width) * (double)img->width) - 1.0
+            : (double)max_x;
+        double hi_yd = (isfinite(uv.y) && isfinite(uv.height))
+            ? ceil(((double)uv.y + (double)uv.height) * (double)img->height) - 1.0
+            : (double)max_y;
+        if (hi_xd < (double)lo_x) hi_xd = (double)lo_x;
+        if (hi_xd > (double)max_x) hi_xd = (double)max_x;
+        if (hi_yd < (double)lo_y) hi_yd = (double)lo_y;
+        if (hi_yd > (double)max_y) hi_yd = (double)max_y;
+        hi_x = (int32_t)hi_xd;
+        hi_y = (int32_t)hi_yd;
     }
 
     for (int32_t py = vis.y; py < vis.y + vis.height; py++) {
@@ -4606,31 +4712,50 @@ static inline uint32_t px_lerp_argb(uint32_t fg, uint32_t bg, uint8_t m) {
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
+static wui_tk_rect2i px_rect_intersect_i64(
+    wui_tk_rect2i vis, int64_t rx, int64_t ry, int64_t rw, int64_t rh) {
+    if (rw <= 0 || rh <= 0 || wui_tk_rect2i_is_empty(vis)) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    int64_t ax0 = vis.x;
+    int64_t ay0 = vis.y;
+    int64_t ax1 = (int64_t)vis.x + vis.width;
+    int64_t ay1 = (int64_t)vis.y + vis.height;
+    int64_t x0 = ax0 > rx ? ax0 : rx;
+    int64_t y0 = ay0 > ry ? ay0 : ry;
+    int64_t x1 = ax1 < rx + rw ? ax1 : rx + rw;
+    int64_t y1 = ay1 < ry + rh ? ay1 : ry + rh;
+    if (x1 <= x0 || y1 <= y0) {
+        return wui_tk_rect2i_make(0, 0, 0, 0);
+    }
+    return wui_tk_rect2i_make((int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0));
+}
+
 static bool px_rclip_corner_rects(
     const struct px_rclip *rc, wui_tk_rect2i vis, wui_tk_rect2i out[4], int *out_count) {
     int n = 0;
-    int32_t x0 = rc->box.x;
-    int32_t y0 = rc->box.y;
-    int32_t x1 = rc->box.x + rc->box.width;
-    int32_t y1 = rc->box.y + rc->box.height;
-    int32_t tl = (int32_t)rc->radii[0];
-    int32_t tr = (int32_t)rc->radii[1];
-    int32_t br = (int32_t)rc->radii[2];
-    int32_t bl = (int32_t)rc->radii[3];
+    int64_t x0 = rc->box.x;
+    int64_t y0 = rc->box.y;
+    int64_t x1 = (int64_t)rc->box.x + rc->box.width;
+    int64_t y1 = (int64_t)rc->box.y + rc->box.height;
+    int32_t tl = px_nonneg_i32(rc->radii[0]);
+    int32_t tr = px_nonneg_i32(rc->radii[1]);
+    int32_t br = px_nonneg_i32(rc->radii[2]);
+    int32_t bl = px_nonneg_i32(rc->radii[3]);
     if (tl > 0) {
-        wui_tk_rect2i c = wui_tk_rect2i_intersect(vis, wui_tk_rect2i_make(x0, y0, tl, tl));
+        wui_tk_rect2i c = px_rect_intersect_i64(vis, x0, y0, tl, tl);
         if (!wui_tk_rect2i_is_empty(c)) out[n++] = c;
     }
     if (tr > 0) {
-        wui_tk_rect2i c = wui_tk_rect2i_intersect(vis, wui_tk_rect2i_make(x1 - tr, y0, tr, tr));
+        wui_tk_rect2i c = px_rect_intersect_i64(vis, x1 - tr, y0, tr, tr);
         if (!wui_tk_rect2i_is_empty(c)) out[n++] = c;
     }
     if (br > 0) {
-        wui_tk_rect2i c = wui_tk_rect2i_intersect(vis, wui_tk_rect2i_make(x1 - br, y1 - br, br, br));
+        wui_tk_rect2i c = px_rect_intersect_i64(vis, x1 - br, y1 - br, br, br);
         if (!wui_tk_rect2i_is_empty(c)) out[n++] = c;
     }
     if (bl > 0) {
-        wui_tk_rect2i c = wui_tk_rect2i_intersect(vis, wui_tk_rect2i_make(x0, y1 - bl, bl, bl));
+        wui_tk_rect2i c = px_rect_intersect_i64(vis, x0, y1 - bl, bl, bl);
         if (!wui_tk_rect2i_is_empty(c)) out[n++] = c;
     }
     *out_count = n;
@@ -4801,9 +4926,8 @@ static void render_scene_cpu_clipped_images(
                 float clamped[4];
                 bool any_r = false;
                 for (int c = 0; c < 4; c++) {
-                    int32_t rv = (int32_t)op->corner_radii[c];
+                    int32_t rv = px_nonneg_i32(op->corner_radii[c]);
                     if (rv > max_r) rv = max_r;
-                    if (rv < 0) rv = 0;
                     clamped[c] = (float)rv;
                     if (rv > 0) any_r = true;
                 }
@@ -4844,7 +4968,7 @@ static void render_scene_cpu_clipped_images(
             }
             if (rclip_count == 0u && op->blend == WUI_TK_BLEND_PREMUL &&
                 !(op->flags & WUI_TK_OP_FLAG_RECT_F) &&
-                (op->kind == WUI_TK_OP_BLEND_RECT || (int32_t)op->corner_radii[0] <= 0)) {
+                (op->kind == WUI_TK_OP_BLEND_RECT || px_nonneg_i32(op->corner_radii[0]) <= 0)) {
                 uint32_t col0 = wui_tk_color_to_argb32(op->color0);
                 uint8_t a0 = (op->kind == WUI_TK_OP_BLEND_RECT)
                     ? op->opacity
@@ -4862,7 +4986,7 @@ static void render_scene_cpu_clipped_images(
                         if ((nop->kind != WUI_TK_OP_BLEND_RECT && nop->kind != WUI_TK_OP_RECT) ||
                             nop->blend != WUI_TK_BLEND_PREMUL ||
                             (nop->flags & WUI_TK_OP_FLAG_RECT_F) != 0u ||
-                            (nop->kind == WUI_TK_OP_RECT && (int32_t)nop->corner_radii[0] > 0)) {
+                            (nop->kind == WUI_TK_OP_RECT && px_nonneg_i32(nop->corner_radii[0]) > 0)) {
                             break;
                         }
                         uint32_t c = wui_tk_color_to_argb32(nop->color0);
@@ -4919,8 +5043,8 @@ static void render_scene_cpu_clipped_images(
                 px_paint_float_op(out_xrgb, stride_pixels, width, height, scene, op, active);
             } else {
                 uint32_t col = wui_tk_color_to_argb32(op->color0);
-                int32_t radius = (int32_t)op->corner_radii[0];
-                int32_t stroke = (int32_t)op->stroke_width;
+                int32_t radius = px_nonneg_i32(op->corner_radii[0]);
+                int32_t stroke = px_nonneg_i32(op->stroke_width);
                 if (op->kind == WUI_TK_OP_RECT && radius > 0 &&
                     op->blend == WUI_TK_BLEND_PREMUL) {
                     if (stroke > 0) {
@@ -4967,7 +5091,7 @@ static void render_scene_cpu_clipped_images(
                     &rclip_save, rclips, rclip_count,
                     wui_tk_rect2i_intersect(op->bounds_px, active), out_xrgb, stride_pixels);
                 px_paint_circle(k, out_xrgb, stride_pixels, width, height,
-                                op->bounds_px, (int32_t)op->param0, active,
+                                op->bounds_px, px_nonneg_i32(op->param0), active,
                                 wui_tk_color_to_argb32(op->color0), op->opacity);
                 if (masked) {
                     px_rclips_apply_mask(&rclip_save, rclips, rclip_count, out_xrgb, stride_pixels);
@@ -4980,8 +5104,8 @@ static void render_scene_cpu_clipped_images(
                     &rclip_save, rclips, rclip_count,
                     wui_tk_rect2i_intersect(op->bounds_px, active), out_xrgb, stride_pixels);
                 px_paint_shadow(k, &lut_cache, out_xrgb, stride_pixels, width, height,
-                                op->bounds_px, (int32_t)op->corner_radii[0],
-                                (int32_t)op->stroke_width, active,
+                                op->bounds_px, px_nonneg_i32(op->corner_radii[0]),
+                                px_nonneg_i32(op->stroke_width), active,
                                 wui_tk_color_to_argb32(op->color0));
                 if (masked) {
                     px_rclips_apply_mask(&rclip_save, rclips, rclip_count, out_xrgb, stride_pixels);
@@ -5158,66 +5282,17 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
         }
     }
 
-    /* Aligned 4-byte-stride outputs render directly into out_rgba8 and swizzle only
-     * target in-place, avoiding a full-frame temporary allocation and preserving pixels
-     * outside paint_clip. */
-    if (((uintptr_t)out_rgba8 & 3u) == 0u && (stride_bytes & 3) == 0) {
-        int32_t stride_pixels = stride_bytes / 4;
-        wui_tk_status st = wui_tk_render_scene_cpu_images(
-            scene, fonts, atlas, images, (uint32_t *)(void *)out_rgba8, width, height,
-            stride_pixels, target, clear, dpr, frame_time_ms);
-        if (st == WUI_TK_OK) {
-            int32_t y_end = target.y + target.height;
-            int32_t x_end = target.x + target.width;
-#if defined(WUI_TK_KERNEL_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-            static const uint8_t swiz_idx[16] = {
-                2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15
-            };
-            uint8x16_t swiz = vld1q_u8(swiz_idx);
-            for (int32_t y = target.y; y < y_end; y++) {
-                uint8_t *row = out_rgba8 + (size_t)y * (size_t)stride_bytes;
-                int32_t x = target.x;
-                for (; x + 16 <= x_end; x += 16) {
-                    uint8_t *p = row + (size_t)x * 4u;
-                    vst1q_u8(p, vqtbl1q_u8(vld1q_u8(p), swiz));
-                    vst1q_u8(p + 16, vqtbl1q_u8(vld1q_u8(p + 16), swiz));
-                    vst1q_u8(p + 32, vqtbl1q_u8(vld1q_u8(p + 32), swiz));
-                    vst1q_u8(p + 48, vqtbl1q_u8(vld1q_u8(p + 48), swiz));
-                }
-                for (; x + 4 <= x_end; x += 4) {
-                    uint8_t *p = row + (size_t)x * 4u;
-                    vst1q_u8(p, vqtbl1q_u8(vld1q_u8(p), swiz));
-                }
-                for (; x < x_end; x++) {
-                    uint8_t *p = row + (size_t)x * 4u;
-                    uint8_t t = p[0];
-                    p[0] = p[2];
-                    p[2] = t;
-                }
-            }
-#else
-            for (int32_t y = target.y; y < y_end; y++) {
-                uint8_t *row = out_rgba8 + (size_t)y * (size_t)stride_bytes;
-                for (int32_t x = target.x; x < x_end; x++) {
-                    uint8_t *p = row + (size_t)x * 4u;
-                    uint32_t argb = 0u;
-                    memcpy(&argb, p, sizeof(argb));
-                    p[0] = (uint8_t)((argb >> 16) & 0xFFu);
-                    p[1] = (uint8_t)((argb >> 8) & 0xFFu);
-                    p[2] = (uint8_t)(argb & 0xFFu);
-                    p[3] = (uint8_t)((argb >> 24) & 0xFFu);
-                }
-            }
-#endif
-        }
-        return st;
-    }
-
+    /* Always render into an owned uint32_t buffer before writing RGBA8 bytes into
+     * out_rgba8 so callers backed by uint8_t[] arrays never hit strict-aliasing UB. */
     if ((size_t)width > SIZE_MAX / sizeof(uint32_t) ||
         (size_t)height > SIZE_MAX / ((size_t)width * sizeof(uint32_t))) {
         return WUI_TK_ERR_OVERFLOW;
     }
-    uint32_t *tmp = (uint32_t *)malloc((size_t)width * (size_t)height * sizeof(uint32_t));
+    size_t total_px = (size_t)width * (size_t)height;
+    uint32_t inline_tmp[4096];
+    uint32_t *tmp = total_px <= (sizeof(inline_tmp) / sizeof(inline_tmp[0]))
+        ? inline_tmp
+        : (uint32_t *)malloc(total_px * sizeof(uint32_t));
     if (!tmp) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -5272,6 +5347,8 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8_images(
         }
 #endif
     }
-    free(tmp);
+    if (tmp != inline_tmp) {
+        free(tmp);
+    }
     return st;
 }

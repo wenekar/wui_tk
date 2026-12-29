@@ -23,6 +23,8 @@ struct wui_tk_fs_watch {
     struct wui_tk_fs_watch_change *changes;
     size_t change_count;
     size_t change_capacity;
+    size_t *hash_slots;
+    size_t hash_cap;
 };
 
 void wui_tk_fs_watch_report(struct wui_tk_fs_watch *watch, const char *path, unsigned events);

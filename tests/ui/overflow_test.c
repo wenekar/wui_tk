@@ -1,6 +1,8 @@
 #include "../../src/ui/ui_internal.h"
 
 #include <assert.h>
+#include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1600,6 +1602,38 @@ static void tall_thumb_body_drag_test(void) {
     finish(&surface, list, &sheet);
 }
 
+static void nonfinite_and_extreme_scroll_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".timeline { overflow: scroll; }");
+    timeline t = { 0 };
+    wui_tk_widget_init(&t.widget, &TIMELINE_OPS, NULL);
+    assert(wui_tk_widget_set_class(&t.widget, "timeline") == WUI_TK_OK);
+    probe_init(&t.marker, 40, 20);
+    assert(wui_tk_widget_add_child(&t.widget, &t.marker.widget));
+    t.content = wui_tk_vec2i_make(INT32_MAX - 100, INT32_MAX - 100);
+    wui_tk_surface surface = { 0 };
+    show(&surface, &t.widget, &sheet, wui_tk_vec2i_make(200, 100));
+
+    /* Non-finite wheel/pan deltas must not invoke float-to-int UB. */
+    (void)pan(&surface, NAN, NAN);
+    (void)pan(&surface, INFINITY, -INFINITY);
+    (void)wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, NAN, 0u);
+    (void)wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -INFINITY, 0u);
+    assert(wui_tk_widget_scroll_offset(&t.widget).y >= 0);
+
+    /* Extreme thumb drag positions must clamp before scaling by max scroll range. */
+    assert(wui_tk_widget_set_scroll_offset(&t.widget, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(pointer(&surface, WUI_TK_POINTER_PRESS, 195, 5, 0u));
+    assert(surface.impl.scroll_drag == &t.widget && surface.impl.scroll_drag_thumb);
+    assert(pointer(&surface, WUI_TK_POINTER_MOTION, 195, INT32_MAX / 2, 0u));
+    assert(wui_tk_widget_scroll_offset(&t.widget).y == t.widget.impl.scroll->max.y);
+    assert(pointer(&surface, WUI_TK_POINTER_MOTION, 195, INT32_MIN / 2, 0u));
+    assert(wui_tk_widget_scroll_offset(&t.widget).y == 0);
+    assert(pointer(&surface, WUI_TK_POINTER_RELEASE, 195, 0, 0u));
+
+    finish(&surface, &t.widget, &sheet);
+}
+
 int main(void) {
     layout_offsets_and_clamping_test();
     unconstrained_children_test();
@@ -1628,6 +1662,7 @@ int main(void) {
     script_targets_scroll_test();
     list_keyboard_reveal_test();
     offset_axes_test();
+    nonfinite_and_extreme_scroll_test();
     wui_tk_ui_shutdown();
     printf("PASS: overflow scrolling tests\n");
     return 0;

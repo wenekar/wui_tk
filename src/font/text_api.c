@@ -30,6 +30,11 @@ static wui_tk_status text_prepare(wui_tk_font_session *session,
         return WUI_TK_ERR_INVALID_ARG;
     }
     float dpr = s->device_pixel_ratio > 0.0f ? s->device_pixel_ratio : 1.0f;
+    if (dpr < 0.5f) {
+        dpr = 0.5f;
+    } else if (dpr > 8.0f) {
+        dpr = 8.0f;
+    }
     float logical_size = s->size_px / dpr;
     if (!isfinite(logical_size) || logical_size > TEXT_MAX_LOGICAL_SIZE_PX) {
         return WUI_TK_ERR_INVALID_ARG;

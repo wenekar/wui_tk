@@ -6,14 +6,11 @@
 #include <string.h>
 
 bool wui_tk_grow(void *buf, uint32_t *cap, uint32_t need, size_t elem) {
-    if (!buf || !cap) {
+    if (!buf || !cap || elem == 0) {
         return false;
     }
     if (need <= *cap) {
         return true;
-    }
-    if (elem == 0) {
-        return false;
     }
     uint32_t n = *cap > 0 ? *cap : 8u;
     while (n < need) {
@@ -38,14 +35,11 @@ bool wui_tk_grow(void *buf, uint32_t *cap, uint32_t need, size_t elem) {
 }
 
 bool wui_tk_grow_i32(void *buf, int *cap, int need, size_t elem) {
-    if (!buf || !cap) {
+    if (!buf || !cap || need < 0 || elem == 0) {
         return false;
     }
     if (need <= *cap) {
         return true;
-    }
-    if (need < 0 || elem == 0) {
-        return false;
     }
     int n = *cap > 0 ? *cap : 8;
     while (n < need) {

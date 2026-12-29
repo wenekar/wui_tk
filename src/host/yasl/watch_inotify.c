@@ -63,24 +63,38 @@ static void on_ready(void *userdata, int fd, short revents) {
     struct wui_tk_fs_watch *watch = userdata;
     struct inotify_backend *backend = watch->platform;
     (void)revents;
-    char buffer[65536];
+    _Alignas(struct inotify_event) char buffer[65536];
     char path[PATH_MAX];
     for (;;) {
         ssize_t length = read(fd, buffer, sizeof(buffer));
-        if (length <= 0) {
+        if (length < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             break;
         }
-        for (char *cursor = buffer; cursor < buffer + length;) {
-            const struct inotify_event *event = (const struct inotify_event *)cursor;
-            cursor += sizeof(*event) + event->len;
-            const char *name = event->len ? event->name : "";
-            int written = name[0]
-                ? snprintf(path, sizeof(path), "%s/%s", backend->path, name)
+        if (length == 0) {
+            break;
+        }
+        const char *end = buffer + length;
+        for (const char *cursor = buffer;
+             (size_t)(end - cursor) >= sizeof(struct inotify_event);) {
+            struct inotify_event event;
+            memcpy(&event, cursor, sizeof(event));
+            const char *name_ptr = cursor + sizeof(event);
+            size_t rem = (size_t)(end - name_ptr);
+            if (event.len > rem) {
+                break;
+            }
+            cursor = name_ptr + event.len;
+            size_t name_len = event.len ? strnlen(name_ptr, event.len) : 0u;
+            int written = name_len > 0u
+                ? snprintf(path, sizeof(path), "%s/%.*s", backend->path, (int)name_len, name_ptr)
                 : snprintf(path, sizeof(path), "%s", backend->path);
             if (written < 0 || (size_t)written >= sizeof(path)) {
                 continue;
             }
-            wui_tk_fs_watch_report(watch, path, event_bits(event->mask));
+            wui_tk_fs_watch_report(watch, path, event_bits(event.mask));
         }
     }
     wui_tk_fs_watch_flush(watch);
@@ -91,6 +105,7 @@ int wui_tk_fs_watch_platform_open(struct wui_tk_fs_watch *watch) {
     if (!backend) {
         return -1;
     }
+    backend->wd = -1;
     backend->fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (backend->fd < 0) {
         free(backend);

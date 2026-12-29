@@ -380,24 +380,32 @@ void wui_tk_vk_abandon_image(wui_tk_gpu_target *target, uint32_t image_index,
     wui_tk_vk_swapchain *sc = &target->sc;
 
     if (used_serial == 0u) {
+        uint64_t consume_serial = 0u;
         if (acq_idx < sc->acquire_count && sc->acquire_in_flight[acq_idx]) {
-            uint64_t serial = 0u;
-            if (!submit_empty_consume(ctx, sc->acquire_sems[acq_idx], &serial)) {
+            if (!submit_empty_consume(ctx, sc->acquire_sems[acq_idx], &consume_serial)) {
                 target->needs_rebuild = true;
                 return;
             }
-            wui_tk_vk_mark_acquire_consumed(target, acq_idx, serial);
+            wui_tk_vk_mark_acquire_consumed(target, acq_idx, consume_serial);
         }
         if (sc->uses_maint1 && ctx->vk.ReleaseSwapchainImagesKHR &&
             image_index < sc->image_count && image_index < WUI_TK_VK_SWAPCHAIN_IMAGES_MAX) {
-            VkReleaseSwapchainImagesInfoKHR rel = {
-                .sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_KHR,
-                .swapchain = sc->swapchain,
-                .imageIndexCount = 1u,
-                .pImageIndices = &image_index,
-            };
-            if (ctx->vk.ReleaseSwapchainImagesKHR(ctx->device, &rel) != VK_SUCCESS) {
-                target->needs_rebuild = true;
+            if (consume_serial > 0u) {
+                /* Defer release until the empty semaphore-consume submission completes so we
+                 * satisfy VUID-VkReleaseSwapchainImagesInfoKHR-pImageIndices-07786. */
+                bump_target_serial(target, consume_serial);
+                sc->deferred_release_serial[image_index] = consume_serial;
+                sc->deferred_release_mask |= (1u << image_index);
+            } else {
+                VkReleaseSwapchainImagesInfoKHR rel = {
+                    .sType = VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_KHR,
+                    .swapchain = sc->swapchain,
+                    .imageIndexCount = 1u,
+                    .pImageIndices = &image_index,
+                };
+                if (ctx->vk.ReleaseSwapchainImagesKHR(ctx->device, &rel) != VK_SUCCESS) {
+                    target->needs_rebuild = true;
+                }
             }
         } else {
             target->needs_rebuild = true;

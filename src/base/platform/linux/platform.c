@@ -105,6 +105,9 @@ char **wui_tk_platform_locales_list(size_t *count) {
 }
 
 void wui_tk_platform_close_fds_from(int first) {
+    if (first < 0) {
+        first = 0;
+    }
     close_range((unsigned)first, ~0u, 0);
 }
 

@@ -13,6 +13,7 @@
 #include "wui_tk/unicode.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2148,6 +2149,145 @@ static void test_px_float_op_wide_span_heap_fallback(void) {
     wui_tk_scene_destroy(&s);
 }
 
+/* Regression tests for rounded-rect overflow clipping, non-finite inputs,
+ * strict-aliasing-safe RGBA8 output, owned preferred_device_name, offscreen
+ * overflow checks, and renderer-owned images drawn in grid frames. */
+static void test_scene_paint_ub_and_renderer_guards(void) {
+    enum { W = 32, H = 24 };
+    uint32_t out[W * H];
+    wui_tk_rect2i clip = wui_tk_rect2i_make(0, 0, W, H);
+
+    /* Huge rounded-rect fill/stroke width must not overflow out_xrgb row bounds. */
+    {
+        wui_tk_scene s = {0};
+        assert(wui_tk_scene_add_rounded_rect_px(
+                   &s, wui_tk_rect2i_make(10, 4, INT32_MAX - 10, 12), 6,
+                   from_argb(0xFF22AA44u)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rounded_rect_stroke_px(
+                   &s, wui_tk_rect2i_make(10, 4, INT32_MAX - 10, 12), 6, 2,
+                   from_argb(0xFFEECC11u)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rounded_rect_px(
+                   &s, wui_tk_rect2i_make(2, 2, 16, 16), INT32_MAX,
+                   from_argb(0xFF334455u)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_circle_px(
+                   &s, wui_tk_vec2i_make(16, 12), INT32_MAX,
+                   from_argb(0x80FFFFFFu), 128u) == WUI_TK_OK);
+        assert(wui_tk_scene_add_shadow_px(
+                   &s, wui_tk_rect2i_make(4, 4, 16, 12), INT32_MAX, 64,
+                   from_argb(0x80000000u)) == WUI_TK_OK);
+        wui_tk_scene_style st = { .color = from_argb(0xFFFFFFFFu), .blend = WUI_TK_BLEND_ALPHA };
+        assert(wui_tk_scene_add_linear_gradient_px(
+                   &s, wui_tk_rect2f_make(0.0f, 0.0f, 16.0f, 16.0f),
+                   wui_tk_vec2f_make(NAN, 0.0f), wui_tk_vec2f_make(INFINITY, 16.0f),
+                   from_argb(0xFFFF0000u), from_argb(0xFF0000FFu), &st) == WUI_TK_OK);
+        assert(wui_tk_scene_add_radial_gradient_px(
+                   &s, wui_tk_rect2f_make(0.0f, 0.0f, 16.0f, 16.0f),
+                   wui_tk_vec2f_make(8.0f, 8.0f), NAN,
+                   from_argb(0xFFFF0000u), from_argb(0xFF0000FFu), &st) == WUI_TK_OK);
+
+        fill_px(out, W * H, 0xFF000000u);
+        wui_tk_render_scene_cpu_clipped(&s, NULL, NULL, out, W, H, W, clip);
+        wui_tk_scene_destroy(&s);
+    }
+
+    /* Non-finite / huge DPR and RGBA8 output into a byte buffer trigger no UB. */
+    {
+        wui_tk_scene s = {0};
+        assert(wui_tk_scene_reset(&s, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect(
+                   &s, wui_tk_rect2f_make(2.0f, 2.0f, 12.0f, 12.0f),
+                   from_argb(0xFF1166CCu), 3.0f, from_argb(0u), 0.0f,
+                   WUI_TK_CORNER_ALL) == WUI_TK_OK);
+        const float bad_dprs[] = { NAN, INFINITY, -1.0f, 1e30f };
+        for (size_t i = 0; i < sizeof(bad_dprs) / sizeof(bad_dprs[0]); i++) {
+            assert(wui_tk_render_scene_cpu(
+                       &s, NULL, out, W, H, W, clip, from_argb(0xFF102030u),
+                       bad_dprs[i], 0u) == WUI_TK_OK);
+        }
+        uint8_t rgba[W * H * 4];
+        memset(rgba, 0, sizeof(rgba));
+        assert(wui_tk_render_scene_cpu_rgba8(
+                   &s, NULL, rgba, W, H, W * 4, clip, from_argb(0xFF102030u),
+                   1.0f, 0u) == WUI_TK_OK);
+        assert(rgba[0] == 0x10u && rgba[1] == 0x20u && rgba[2] == 0x30u && rgba[3] == 0xFFu);
+        wui_tk_scene_destroy(&s);
+    }
+
+    /* Owned preferred_device_name copy, offscreen overflow check, and GPU-handle
+     * CPU image drawing inside wui_tk_renderer_draw_grid(). */
+    {
+        char dev_name[32];
+        strcpy(dev_name, "stack-device");
+        wui_tk_renderer_desc rdesc = {0};
+        rdesc.fonts = g_test_fonts;
+        rdesc.disable_gpu = true;
+        rdesc.cpu_threads = WUI_TK_RENDER_NONE;
+        rdesc.gpu.preferred_device_name = wui_tk_cstr(dev_name);
+        wui_tk_renderer *r = wui_tk_renderer_create(&rdesc);
+        assert(r != NULL);
+        memset(dev_name, 'Z', sizeof(dev_name) - 1u);
+
+        /* Offscreen overflow check rejects width * height * 4 overflow cleanly. */
+        wui_tk_scene empty = {0};
+        assert(wui_tk_scene_reset(&empty, wui_tk_rect2f_make(0.0f, 0.0f, 8.0f, 8.0f)) == WUI_TK_OK);
+        uint8_t dummy[16];
+        assert(wui_tk_renderer_render_offscreen(
+                   r, &empty, UINT32_MAX, 2u, 1.0f, from_argb(0xFF000000u),
+                   0u, dummy, sizeof(dummy)) == WUI_TK_ERR_OVERFLOW);
+        wui_tk_scene_destroy(&empty);
+
+        /* Renderer-created image drawn through wui_tk_renderer_draw_grid() CPU path. */
+        uint8_t img_rgba[4 * 4 * 4];
+        for (size_t p = 0; p < 16u; p++) {
+            img_rgba[p * 4 + 0] = 0x10u;
+            img_rgba[p * 4 + 1] = 0xC0u;
+            img_rgba[p * 4 + 2] = 0x40u;
+            img_rgba[p * 4 + 3] = 0xFFu;
+        }
+        wui_tk_image_desc idesc = {
+            .width = 4u,
+            .height = 4u,
+            .format = WUI_TK_IMAGE_FORMAT_RGBA8,
+            .pixels = { .data = img_rgba, .len = sizeof(img_rgba) },
+        };
+        wui_tk_image_handle handle = wui_tk_renderer_create_image(r, &idesc);
+        assert(handle.index != 0u);
+
+        wui_tk_font_instance *fi = default_fi();
+        const wui_tk_cell_metrics *m = wui_tk_font_instance_metrics(fi);
+        struct test_grid gd;
+        test_grid_init(&gd, 2, 4, 0xFFE8EEF5u, 0xFF101820u);
+        int gw = gd.cols * m->cell_w;
+        int gh = gd.rows * m->cell_h;
+        const wui_tk_grid_view view = make_grid_view(
+            &gd, &test_ops, gd.cols, gd.rows, m->cell_w, m->cell_h,
+            gd.default_fg, gd.default_bg, gd.cursor_color);
+        struct grid_fb gfb;
+        grid_fb_init(&gfb, gw, gh);
+        wui_tk_scene ui = {0};
+        assert(wui_tk_scene_add_image_px(
+                   &ui, wui_tk_rect2i_make(2, 2, 4, 4), handle,
+                   wui_tk_rect2f_make(0.0f, 0.0f, 1.0f, 1.0f),
+                   wui_tk_rgba(255u, 255u, 255u, 255u), 0, false) == WUI_TK_OK);
+        const wui_tk_grid_frame frame = {
+            .grid = &view,
+            .ui = &ui,
+            .ui_font = {0},
+            .base = 0xFF000000u,
+            .repaint = true,
+            .cpu_only = true,
+        };
+        (void)wui_tk_renderer_draw_grid(r, &gfb.fb, &frame);
+        assert(gfb.fb.pixels[3 * gw + 3] == 0xFF10C040u);
+
+        wui_tk_renderer_retire_image(r, handle);
+        wui_tk_scene_destroy(&ui);
+        grid_fb_destroy(&gfb);
+        wui_tk_renderer_drop_gpu(r);
+        wui_tk_renderer_destroy(r);
+    }
+}
+
 int main(void) {
     wui_tk_srgb_build_luts();
     assert(wui_tk_font_new_session(&g_test_fonts) == WUI_TK_OK);
@@ -2171,6 +2311,7 @@ int main(void) {
     test_zero_reach_clip_and_bounded_reads();
     test_plan_shift_fast_paths();
     test_grapheme_cache_epoch_zero();
+    test_scene_paint_ub_and_renderer_guards();
     wui_tk_test_fc_unpin(g_test_fonts, fc_pinned);
     wui_tk_font_done_session(g_test_fonts);
     g_test_fonts = NULL;

@@ -345,6 +345,9 @@ static void measure_overlays(wui_tk_surface *surface) {
     wui_tk_rect2i viewport = wui_tk_rect2i_from_pos_size(
         wui_tk_vec2i_make(0, 0), surface->impl.viewport);
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
+        if (i > surface->impl.overlay_count) {
+            continue;
+        }
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
         if (!overlay_live(overlay)) {
             continue;
@@ -1053,6 +1056,9 @@ static bool is_interactive_widget(const wui_tk_widget *widget) {
 
 static wui_tk_widget *hit_test_bar(wui_tk_surface *surface, wui_tk_vec2i pos, wui_tk_scroll_hit *bar) {
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
+        if (i > surface->impl.overlay_count) {
+            continue;
+        }
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
         if (!overlay_live(overlay)) {
             continue;
@@ -1684,6 +1690,9 @@ bool wui_tk_surface_tick(wui_tk_surface *surface, uint64_t now_ms) {
     surface->impl.now_ms = now_ms;
     uint64_t deadline = surface->impl.root ? wui_tk_widget_tick(surface->impl.root, now_ms) : 0u;
     for (size_t i = surface->impl.overlay_count; i > 0u; i--) {
+        if (i > surface->impl.overlay_count) {
+            continue;
+        }
         wui_tk_widget *overlay = surface->impl.overlays[i - 1u];
         deadline = sooner(deadline, wui_tk_widget_tick(overlay, now_ms));
     }

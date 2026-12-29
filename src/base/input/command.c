@@ -5,6 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#else
+#  include <pthread.h>
+#endif
+
 static int ascii_strcasecmp(const char *a, const char *b) {
     for (;;) {
         unsigned char ca = (unsigned char)*a++;
@@ -105,7 +112,13 @@ static bool registry_add_at(
         return true;
     }
     if (reg->n == reg->cap) {
+        if (reg->cap > SIZE_MAX / 2u) {
+            return false;
+        }
         size_t cap = reg->cap ? reg->cap * 2u : WUI_TK_COMMAND_INITIAL_CAP;
+        if (cap > SIZE_MAX / sizeof(*reg->cmds)) {
+            return false;
+        }
         wui_tk_command *cmds = realloc(reg->cmds, cap * sizeof(*cmds));
         if (!cmds) {
             return false;
@@ -252,17 +265,37 @@ const char *wui_tk_command_label(
     return cmd && cmd->label ? cmd->label : "";
 }
 
-const wui_tk_command_registry *wui_tk_command_builtin(void) {
-    static wui_tk_command_registry registry;
-    static bool ready;
-    if (!ready) {
-        wui_tk_command_registry_init(&registry);
-        for (size_t i = 0; i < sizeof(g_app_commands) / sizeof(*g_app_commands); i++) {
-            const wui_tk_command *c = &g_app_commands[i];
-            registry_add_at(&registry, WUI_TK_COMMAND_SCOPE_APP, c->id,
-                            c->name, c->label);
-        }
-        ready = true;
+static wui_tk_command_registry g_builtin_registry;
+
+static void command_builtin_init_once(void) {
+    wui_tk_command_registry_init(&g_builtin_registry);
+    for (size_t i = 0; i < sizeof(g_app_commands) / sizeof(*g_app_commands); i++) {
+        const wui_tk_command *c = &g_app_commands[i];
+        registry_add_at(&g_builtin_registry, WUI_TK_COMMAND_SCOPE_APP, c->id,
+                        c->name, c->label);
     }
-    return &registry;
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK command_builtin_init_win32(
+    PINIT_ONCE once,
+    PVOID param,
+    PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    command_builtin_init_once();
+    return TRUE;
+}
+#endif
+
+const wui_tk_command_registry *wui_tk_command_builtin(void) {
+#ifdef _WIN32
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, command_builtin_init_win32, NULL, NULL);
+#else
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, command_builtin_init_once);
+#endif
+    return &g_builtin_registry;
 }

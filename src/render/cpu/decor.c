@@ -50,6 +50,9 @@ static void rows_fill(uint8_t *cov, const struct decor_geom *g, int y0, int y1,
     y1 = wui_tk_clamp_i32(y1, 0, g->ch);
     x0 = wui_tk_clamp_i32(x0, 0, g->cw);
     x1 = wui_tk_clamp_i32(x1, 0, g->cw);
+    if (x1 <= x0) {
+        return;
+    }
     for (int y = y0; y < y1; y++) {
         memset(cov + (size_t)y * (size_t)g->cw + (size_t)x0, 255, (size_t)(x1 - x0));
     }
@@ -247,8 +250,11 @@ struct wui_tk_decor_cache *wui_tk_decor_cache_create(void) {
 
 const struct wui_tk_decor_set *wui_tk_decor_get(
     struct wui_tk_decor_cache *c, const wui_tk_cell_metrics *m) {
+    if (!c || !m) {
+        return NULL;
+    }
     struct wui_tk_decor_key key = wui_tk_decor_key_of(m);
-    if (!c || key.cw <= 0 || key.ch <= 0 || key.ch > INT16_MAX) {
+    if (key.cw <= 0 || key.ch <= 0 || key.ch > INT16_MAX) {
         return NULL;
     }
     struct decor_entry *victim = NULL;

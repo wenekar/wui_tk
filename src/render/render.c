@@ -34,6 +34,7 @@ struct wui_tk_renderer {
     wui_tk_gpu_context *gpu;
     wui_tk_font_session *fonts;
     wui_tk_gpu_desc gpu_desc;
+    char *preferred_device_name;
     wui_tk_glyph_atlas_view last_atlas;
     bool has_atlas;
     bool atlas_from_font;
@@ -74,6 +75,9 @@ static void renderer_attach_gpu(wui_tk_renderer *r) {
         wui_tk_gpu_set_image_resolver(r->gpu, renderer_image_resolve, r);
         wui_tk_gpu_set_font_session(r->gpu, r->fonts);
         r->images_need_gpu = wui_tk_slot_pool_count(&r->images) > 0u;
+        if (r->has_atlas && !r->atlas_from_font) {
+            (void)wui_tk_gpu_sync_glyph_atlas(r->gpu, &r->last_atlas);
+        }
     }
 }
 
@@ -252,6 +256,23 @@ wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
     }
     r->fonts = cfg.fonts;
     r->gpu_desc = cfg.gpu;
+    if (cfg.gpu.preferred_device_name.data && cfg.gpu.preferred_device_name.len > 0u) {
+        size_t len = cfg.gpu.preferred_device_name.len;
+        if (len == SIZE_MAX) {
+            free(r);
+            return NULL;
+        }
+        r->preferred_device_name = (char *)malloc(len + 1u);
+        if (!r->preferred_device_name) {
+            free(r);
+            return NULL;
+        }
+        memcpy(r->preferred_device_name, cfg.gpu.preferred_device_name.data, len);
+        r->preferred_device_name[len] = '\0';
+        r->gpu_desc.preferred_device_name = wui_tk_str_from(r->preferred_device_name, len);
+    } else {
+        r->gpu_desc.preferred_device_name = wui_tk_str_from(NULL, 0u);
+    }
     r->disable_gpu = cfg.disable_gpu;
     r->cpu_threads = cfg.cpu_threads;
     r->cache_bytes = cfg.cache_bytes;
@@ -263,7 +284,7 @@ wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
 #endif
     if (!cfg.disable_gpu) {
         r->gpu_tried = true;
-        r->gpu = wui_tk_gpu_create(&cfg.gpu);
+        r->gpu = wui_tk_gpu_create(&r->gpu_desc);
         renderer_attach_gpu(r);
     }
     return r;
@@ -282,6 +303,7 @@ void wui_tk_renderer_destroy(wui_tk_renderer *r) {
     }
     free(r->image_data);
     wui_tk_slot_pool_destroy(&r->images);
+    free(r->preferred_device_name);
     free(r);
 }
 
@@ -560,7 +582,11 @@ wui_tk_status wui_tk_renderer_render_offscreen(
     if (width > (uint32_t)(INT32_MAX / 4) || height > (uint32_t)INT32_MAX) {
         return WUI_TK_ERR_OVERFLOW;
     }
-    if (out_bytes < (size_t)width * (size_t)height * 4u) {
+    size_t row_bytes = (size_t)width * 4u;
+    if ((size_t)height > SIZE_MAX / row_bytes) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    if (out_bytes < row_bytes * (size_t)height) {
         return WUI_TK_ERR_INVALID_ARG;
     }
     wui_tk_glyph_atlas_view scratch;
@@ -630,6 +656,12 @@ void wui_tk_framebuffer_history_release(wui_tk_framebuffer_history *h) {
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 
+void wui_tk_renderer_sync_gpu_images(wui_tk_renderer *r) {
+    if (r) {
+        renderer_images_sync_gpu(r);
+    }
+}
+
 static struct wui_tk_grid_renderer *grid_renderer_ensure(wui_tk_renderer *r) {
     if (!r) {
         return NULL;
@@ -652,7 +684,12 @@ wui_tk_grid_result wui_tk_renderer_draw_grid(
         }
         return res;
     }
-    return wui_tk_grid_draw_exec(r, gr, fb, frame);
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    wui_tk_cpu_image_source images = { .lookup = renderer_image_lookup, .user = r };
+    return wui_tk_grid_draw_exec(r, gr, &images, fb, frame);
+#else
+    return wui_tk_grid_draw_exec(r, gr, NULL, fb, frame);
+#endif
 }
 
 bool wui_tk_renderer_cursor_band(

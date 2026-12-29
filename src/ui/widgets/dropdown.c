@@ -120,19 +120,43 @@ static bool filter(wui_tk_dropdown *d) {
     return filter_items(d, d->state.items, d->state.count, d->state.selected, false) == WUI_TK_OK;
 }
 
+static void scroll_to_selection(wui_tk_dropdown *d) {
+    int32_t selected = wui_tk_list_selected(&d->list);
+    if (selected < 0) {
+        return;
+    }
+    wui_tk_rect2i row = wui_tk_list_item_rect(&d->list, selected);
+    wui_tk_rect2i view = d->scroll.widget.bounds;
+    if (wui_tk_rect2i_is_empty(row) || wui_tk_rect2i_is_empty(view)) {
+        return;
+    }
+    int64_t row_end = (int64_t)row.y + row.height;
+    int64_t view_end = (int64_t)view.y + view.height;
+    int64_t dy = row.y < view.y ? (int64_t)row.y - view.y
+               : (row_end > view_end ? row_end - view_end : 0);
+    if (dy != 0) {
+        wui_tk_scrollview_scroll_by(&d->scroll, wui_tk_sat_i32(dy));
+    }
+}
+
 static void reveal_selection(wui_tk_dropdown *d) {
+    if (wui_tk_list_selected(&d->list) < 0) {
+        return;
+    }
     struct wui_tk_surface *surface = wui_tk_widget_surface(&d->layer);
     if (!surface) {
         return;
     }
+    if (wui_tk_surface_busy(surface) &&
+        (wui_tk_widget_needs_layout(&d->layer) ||
+         wui_tk_rect2i_is_empty(d->scroll.widget.bounds))) {
+        d->state.pending_reveal = true;
+        wui_tk_widget_invalidate_flags(&d->layer, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+        return;
+    }
+    d->state.pending_reveal = false;
     wui_tk_surface_prepare(surface);
-    wui_tk_rect2i row = wui_tk_list_item_rect(&d->list, wui_tk_list_selected(&d->list));
-    wui_tk_rect2i view = d->scroll.widget.bounds;
-    int32_t dy = row.y < view.y ? row.y - view.y
-               : (row.y + row.height > view.y + view.height)
-                     ? row.y + row.height - view.y - view.height
-                     : 0;
-    wui_tk_scrollview_scroll_by(&d->scroll, dy);
+    scroll_to_selection(d);
 }
 
 static void step_page(wui_tk_dropdown *d, int32_t dir) {
@@ -150,9 +174,8 @@ static void step_page(wui_tk_dropdown *d, int32_t dir) {
     if (page < 1) {
         page = 1;
     }
-    int32_t target = selected + (dir > 0 ? page : -page);
-    if (target < 0) target = 0;
-    if (target >= count) target = count - 1;
+    int64_t target64 = (int64_t)selected + (dir > 0 ? (int64_t)page : -(int64_t)page);
+    int32_t target = target64 < 0 ? 0 : (target64 >= count ? count - 1 : (int32_t)target64);
     for (int32_t i = target; i >= 0 && i < count; i += dir) {
         const wui_tk_list_item *item = wui_tk_list_item_at(&d->list, i);
         if (item && (item->flags & (WUI_TK_LIST_ITEM_DISABLED | WUI_TK_LIST_ITEM_SEPARATOR)) == 0u) {
@@ -426,6 +449,14 @@ static void layer_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     place.anchor = d->widget.bounds;
     wui_tk_widget_set_placement(&d->panel.widget, place);
     wui_tk_widget_place_child(&d->panel.widget, bounds);
+    if (d->state.pending_reveal) {
+        d->state.pending_reveal = false;
+        int32_t before = wui_tk_scrollview_offset(&d->scroll);
+        scroll_to_selection(d);
+        if (wui_tk_scrollview_offset(&d->scroll) != before) {
+            wui_tk_widget_place(&d->scroll.widget, d->scroll.widget.bounds);
+        }
+    }
 }
 
 static const wui_tk_widget_ops LAYER_OPS = {
@@ -662,6 +693,7 @@ void wui_tk_dropdown_close(wui_tk_dropdown *d) {
         return;
     }
     d->state.open = false;
+    d->state.pending_reveal = false;
     wui_tk_button_set_checked_internal(&d->button, false);
     wui_tk_widget_set_hidden(&d->layer, true);
     struct wui_tk_surface *surface = wui_tk_widget_surface(&d->layer);

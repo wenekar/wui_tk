@@ -50,7 +50,7 @@ struct analysis {
 };
 
 static unsigned u16(struct analysis *a, unsigned off) {
-    if (off + 2u > a->t.len) {
+    if (a->t.len < 2u || off > a->t.len - 2u) {
         a->bad = true;
         return 0u;
     }
@@ -58,6 +58,10 @@ static unsigned u16(struct analysis *a, unsigned off) {
 }
 
 static unsigned u32(struct analysis *a, unsigned off) {
+    if (a->t.len < 4u || off > a->t.len - 4u) {
+        a->bad = true;
+        return 0u;
+    }
     return (u16(a, off) << 16) | u16(a, off + 2u);
 }
 
@@ -657,7 +661,12 @@ static void visit_lookup(struct analysis *a, unsigned index) {
         unsigned t = type;
         if ((gsub && type == 7u) || (!gsub && type == 9u)) {
             t = u16(a, st + 2u);
-            st += u32(a, st + 4u);
+            unsigned ext = u32(a, st + 4u);
+            if (a->bad || st > a->t.len || ext > a->t.len - st) {
+                a->bad = true;
+                break;
+            }
+            st += ext;
         }
         if (gsub) {
             visit_gsub(a, t, st);
@@ -805,7 +814,7 @@ static inline void al_mask_or(uint64_t dst[AL_WORDS], const uint64_t src[AL_WORD
 }
 
 static unsigned al_u16(struct ascii_link_ctx *c, unsigned off) {
-    if (off + 2u > c->t.len) {
+    if (c->t.len < 2u || off > c->t.len - 2u) {
         c->bad = true;
         return 0u;
     }
@@ -813,6 +822,10 @@ static unsigned al_u16(struct ascii_link_ctx *c, unsigned off) {
 }
 
 static unsigned al_u32(struct ascii_link_ctx *c, unsigned off) {
+    if (c->t.len < 4u || off > c->t.len - 4u) {
+        c->bad = true;
+        return 0u;
+    }
     return (al_u16(c, off) << 16) | al_u16(c, off + 2u);
 }
 
@@ -1340,7 +1353,12 @@ static void al_walk_table(hb_face_t *face, hb_tag_t tag, const hb_set_t *lookups
             unsigned ty = type;
             if ((gsub && type == 7u) || (!gsub && type == 9u)) {
                 ty = al_u16(c, st + 2u);
-                st += al_u32(c, st + 4u);
+                unsigned ext = al_u32(c, st + 4u);
+                if (c->bad || st > c->t.len || ext > c->t.len - st) {
+                    c->bad = true;
+                    break;
+                }
+                st += ext;
             }
             if (propagate_only) {
                 if (gsub) {

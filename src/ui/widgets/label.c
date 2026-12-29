@@ -90,6 +90,62 @@ static wui_tk_ui_font label_font(const wui_tk_label *label) {
     return font;
 }
 
+/* Fits a prefix of rest within cap without shaping or scanning the entire remainder of a
+ * long paragraph on every wrapped line. */
+static size_t fit_bounded_prefix(
+    const wui_tk_ui_font *font,
+    wui_tk_str rest,
+    int32_t cap,
+    int32_t *out_used,
+    size_t *out_probe) {
+    if (rest.len <= 256u || cap <= 0) {
+        if (out_probe) {
+            *out_probe = rest.len;
+        }
+        return wui_tk_ui_text_fit(font, rest, cap, out_used);
+    }
+    size_t probe = 256u;
+    if (!font->session) {
+        if (font->grid.advance > 0) {
+            size_t cells = (size_t)(cap / font->grid.advance);
+            probe = cells > (SIZE_MAX - 64u) / 4u ? rest.len : cells * 4u + 64u;
+        }
+    } else {
+        double cw = font->style.size_px > 2.0f ? (double)font->style.size_px * 0.25 : 1.0;
+        double est = (double)cap / cw + 64.0;
+        probe = est >= (double)rest.len ? rest.len : (size_t)est;
+    }
+    if (probe < 256u) {
+        probe = 256u;
+    }
+    if (probe > rest.len) {
+        probe = rest.len;
+    }
+    for (;;) {
+        size_t chunk = probe;
+        if (chunk < rest.len) {
+            chunk = wui_tk_utf8_cluster_next(
+                rest, wui_tk_utf8_clamp_boundary(rest, chunk), NULL);
+            size_t limit = rest.len - chunk < 64u ? rest.len : chunk + 64u;
+            while (chunk < limit && (unsigned char)rest.data[chunk] > ' ') {
+                chunk++;
+            }
+            if (chunk < rest.len) {
+                chunk = wui_tk_utf8_cluster_next(
+                    rest, wui_tk_utf8_clamp_boundary(rest, chunk), NULL);
+            }
+        }
+        size_t fit = wui_tk_ui_text_fit(font, wui_tk_str_from(rest.data, chunk), cap, out_used);
+        if (chunk >= rest.len || fit < chunk) {
+            if (out_probe) {
+                *out_probe = chunk;
+            }
+            return fit;
+        }
+        probe = chunk > rest.len / 2u ? rest.len : chunk * 2u;
+    }
+}
+
 static bool scan_line(label_scan *it, wui_tk_label_line *line) {
     if (it->done) {
         return false;
@@ -108,7 +164,8 @@ static bool scan_line(label_scan *it, wui_tk_label_line *line) {
     *line = (wui_tk_label_line){ .start = it->off };
     wui_tk_str rest = wui_tk_str_from(text + it->off, it->end - it->off);
     int32_t used = 0;
-    size_t pos = it->off + wui_tk_ui_text_fit(it->font, rest, it->cap, &used);
+    size_t probe_len = rest.len;
+    size_t pos = it->off + fit_bounded_prefix(it->font, rest, it->cap, &used, &probe_len);
     wui_tk_label_wrap wrap = it->wrap;
     if (pos < it->end && wrap == WUI_TK_LABEL_WRAP_WORD) {
         size_t wrap_at = wui_tk_utf8_break_before(
@@ -120,7 +177,8 @@ static bool scan_line(label_scan *it, wui_tk_label_line *line) {
     }
     if (pos < it->end && wrap == WUI_TK_LABEL_ELLIPSIS) {
         int32_t ellipsis = 0;
-        pos = it->off + wui_tk_ui_text_fit_ellipsis(it->font, rest, it->cap, &used, &ellipsis);
+        wui_tk_str ell_src = wui_tk_str_from(rest.data, probe_len);
+        pos = it->off + wui_tk_ui_text_fit_ellipsis(it->font, ell_src, it->cap, &used, &ellipsis);
         line->ellipsis = ellipsis;
     } else if (pos == it->off && pos < it->end && wrap <= WUI_TK_LABEL_WRAP_CHAR) {
         pos = wui_tk_utf8_cluster_next(wui_tk_str_from(text, it->end), pos, NULL);
@@ -151,8 +209,15 @@ static bool lines_reserve(wui_tk_label_lines *lines, size_t count) {
     if (count <= lines->capacity) {
         return true;
     }
+    if (count > SIZE_MAX / sizeof(*lines->items)) {
+        return false;
+    }
     size_t capacity = lines->capacity ? lines->capacity : 8u;
     while (capacity < count) {
+        if (capacity > SIZE_MAX / 2u / sizeof(*lines->items)) {
+            capacity = count;
+            break;
+        }
         capacity *= 2u;
     }
     wui_tk_label_line *items = (wui_tk_label_line *)realloc(
@@ -257,7 +322,7 @@ static wui_tk_rect2i line_rect_offset(
     if (row == 0 && lines_for(label, font, content.width)->count == 1u) {
         y = wui_tk_ui_text_center_y_offset(font, content.y, content.height, true, acenter_y_offset);
     }
-    return wui_tk_rect2i_make(content.x + dx, y, width, font->line_h);
+    return wui_tk_rect2i_make(wui_tk_sat_i32((int64_t)content.x + dx), y, width, font->line_h);
 }
 
 static wui_tk_rect2i line_rect(
@@ -312,7 +377,7 @@ static void paint_line(
         int32_t after = hi == end ? line->width : wui_tk_ui_text_caret_x(font, text, hi - line->start);
         int32_t width = after > before ? after - before : 0;
         wui_tk_rect2i selection = rect;
-        selection.x += before;
+        selection.x = wui_tk_sat_i32((int64_t)selection.x + before);
         selection.width = width;
         wui_tk_css_style sel = label_part(label, label_parts_ids()->selection);
         float sel_opacity = opacity * wui_tk_css_effective_opacity(&sel);
@@ -324,15 +389,15 @@ static void paint_line(
         wui_tk_paint_rect(paint, selection, bg);
         paint_span(label, font, paint, rect, line->start, lo, color, y_off);
         paint_span(label, font, paint, selection, lo, hi, fg, y_off);
-        rect.x += after;
-        paint_span(label, font, paint, rect, hi, end, color, y_off);
-        rect.x -= after;
+        wui_tk_rect2i tail = rect;
+        tail.x = wui_tk_sat_i32((int64_t)tail.x + after);
+        paint_span(label, font, paint, tail, hi, end, color, y_off);
     } else {
         paint_span(label, font, paint, rect, line->start, end, color, y_off);
     }
     if (line->ellipsis > 0) {
         wui_tk_rect2i marker = rect;
-        marker.x += line->width;
+        marker.x = wui_tk_sat_i32((int64_t)marker.x + line->width);
         marker.width = line->ellipsis;
         wui_tk_ui_text_draw_offset(
             font, paint->scene, marker, color, wui_tk_str_from("\xE2\x80\xA6", 3u), y_off);
@@ -343,7 +408,7 @@ static void paint_line(
             link.border_width, 0.0f, 1.0f, &label->widget.style_scale, true);
         thickness = wui_tk_clamp_i32(thickness, 0, rect.height);
         wui_tk_rect2i underline = rect;
-        underline.y += rect.height - thickness;
+        underline.y = wui_tk_sat_i32((int64_t)underline.y + rect.height - thickness);
         underline.height = thickness;
         if (thickness > 0) {
             wui_tk_paint_rect(paint, underline, color);
@@ -897,7 +962,7 @@ wui_tk_status wui_tk_label_set_textf(wui_tk_label *label, const char *format, ..
 }
 
 void wui_tk_label_set_wrap(wui_tk_label *label, wui_tk_label_wrap wrap) {
-    if (!label || wrap > WUI_TK_LABEL_ELLIPSIS) {
+    if (!label || (unsigned)wrap > (unsigned)WUI_TK_LABEL_ELLIPSIS) {
         return;
     }
     label_ensure_init(label);
@@ -909,7 +974,7 @@ void wui_tk_label_set_wrap(wui_tk_label *label, wui_tk_label_wrap wrap) {
 }
 
 void wui_tk_label_set_align(wui_tk_label *label, wui_tk_label_align align) {
-    if (!label || align > WUI_TK_LABEL_RIGHT) {
+    if (!label || (unsigned)align > (unsigned)WUI_TK_LABEL_RIGHT) {
         return;
     }
     label_ensure_init(label);

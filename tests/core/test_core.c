@@ -15,8 +15,10 @@
 #include "base/spi/handle.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -405,6 +407,65 @@ static void test_uax29_grapheme_and_word(void) {
     assert(wui_tk_utf8_prev_word(words, words.len) == w4);
 }
 
+static bool png_noop_write(void *ud, const void *bytes, size_t n) {
+    (void)ud;
+    (void)bytes;
+    (void)n;
+    return true;
+}
+
+static void test_ub_and_boundary_guards(void) {
+    /* wui_tk_grow_i32 rejects negative need and elem == 0 even when need <= *cap. */
+    int *buf = NULL;
+    int cap = 0;
+    assert(!wui_tk_grow_i32(&buf, &cap, -1, sizeof(*buf)));
+    assert(!wui_tk_grow_i32(&buf, &cap, 0, 0u));
+    uint32_t ucap = 4u;
+    assert(!wui_tk_grow(&buf, &ucap, 2u, 0u));
+    assert(buf == NULL && cap == 0);
+
+    /* Arena allocations with stricter alignment than header align succeed past default block size. */
+    wui_tk_arena arena = {0};
+    void *aligned = wui_tk_arena_alloc(&arena, 8192u, 64u);
+    assert(aligned != NULL);
+    assert(((uintptr_t)aligned & 63u) == 0u);
+    wui_tk_arena_destroy(&arena);
+
+    /* Damage helpers clamp out-of-range count instead of reading past rects[]. */
+    wui_tk_damage dmg = {0};
+    wui_tk_damage_add(&dmg, wui_tk_rect2i_make(10, 20, 30, 40));
+    dmg.count = WUI_TK_DAMAGE_MAX_RECTS + 5;
+    wui_tk_rect2i b = wui_tk_damage_bounds(&dmg);
+    assert(b.width >= 30 && b.height >= 40);
+    assert(wui_tk_damage_intersects(&dmg, wui_tk_rect2i_make(15, 25, 2, 2)));
+
+    /* PNG encoder rejects dimensions exceeding the 31-bit IDAT limit without underflow. */
+    uint8_t dummy_px[4] = { 0, 0, 0, 255 };
+    wui_tk_vec2i huge = wui_tk_vec2i_make((1 << 24) / 4, 10000);
+    assert(!wui_tk_png_encode_rgba8(dummy_px, huge, huge.x * 4, png_noop_write, NULL));
+
+    /* sRGB LUT sentinels saturate at the upper endpoint. */
+    wui_tk_srgb_build_luts();
+    assert(wui_tk_srgb_to_linear[256] == 65535u);
+    assert(wui_tk_srgb_to_linear[257] == 65535u);
+    assert(wui_tk_srgb_from_linear[65536] == 255u);
+    assert(wui_tk_srgb_from_linear[65539] == 255u);
+
+    /* UTF-8 step decoder rejects NULL pointers and out-of-range states safely. */
+    uint32_t st = 99u;
+    uint32_t cp = 0u;
+    assert(wui_tk_utf8_decode_step(NULL, &cp, 'A') == WUI_TK_UTF8_REJECT);
+    assert(wui_tk_utf8_decode_step(&st, NULL, 'A') == WUI_TK_UTF8_REJECT);
+    assert(wui_tk_utf8_decode_step(&st, &cp, 'A') == WUI_TK_UTF8_REJECT);
+    assert(st == WUI_TK_UTF8_REJECT);
+
+    /* Sanitize dup handles {NULL, SIZE_MAX} and {non-NULL, SIZE_MAX} without wrap. */
+    char *empty = wui_tk_utf8_sanitize_dup(wui_tk_str_from(NULL, SIZE_MAX));
+    assert(empty != NULL && empty[0] == '\0');
+    free(empty);
+    assert(wui_tk_utf8_sanitize_dup(wui_tk_str_from("a", SIZE_MAX)) == NULL);
+}
+
 int main(void) {
     test_version_and_status();
     test_poisoned_empty_slices();
@@ -416,6 +477,7 @@ int main(void) {
     test_png_writer();
     test_unicode_and_time();
     test_uax29_grapheme_and_word();
+    test_ub_and_boundary_guards();
     printf("test_core: all assertions passed\n");
     return 0;
 }

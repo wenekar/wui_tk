@@ -121,6 +121,9 @@ static void appended_sheets_test(void) {
     wui_tk_css_sheet_clear(&both);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
 static void append_rule(size_t *len, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

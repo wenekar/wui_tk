@@ -51,6 +51,7 @@ wui_tk_status wui_tk_font_new_session(wui_tk_font_session **asession) {
     atomic_init(&session->cache.retire_pending, NULL);
     session->cache.next_instance_id = 1u;
 
+    wui_tk_font_mutex_init(&session->tile.mu);
     atomic_init(&session->tile.default_lut_ready, false);
     atomic_init(&session->tile.default_lut_fg, 0u);
     atomic_init(&session->tile.default_lut_bg, 0u);
@@ -90,6 +91,7 @@ void wui_tk_font_done_session(wui_tk_font_session *session) {
     wui_tk_font_mutex_destroy(&session->intern.mu);
     wui_tk_font_mutex_destroy(&session->cache.pool_mu);
     wui_tk_font_mutex_destroy(&session->cache.retire_mu);
+    wui_tk_font_mutex_destroy(&session->tile.mu);
     wui_tk_font_mutex_destroy(&session->backend_mu);
     free(session);
 }

@@ -668,13 +668,23 @@ void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target);
 
 /* ---- frame.c helpers ---- */
 
+typedef struct wui_tk_vk_wait_list {
+    VkSemaphoreSubmitInfo inline_items[16];
+    VkSemaphoreSubmitInfo *items;
+    uint32_t count;
+    uint32_t cap;
+} wui_tk_vk_wait_list;
+
+void wui_tk_vk_wait_list_init(wui_tk_vk_wait_list *list);
+void wui_tk_vk_wait_list_release(wui_tk_vk_wait_list *list);
+bool wui_tk_vk_wait_list_push(wui_tk_vk_wait_list *list, const VkSemaphoreSubmitInfo *info);
+
 bool wui_tk_vk_flush_image_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
                                    VkCommandBuffer cmd);
 void wui_tk_vk_commit_image_uploads(wui_tk_gpu_context *ctx);
 void wui_tk_vk_abort_image_uploads(wui_tk_gpu_context *ctx);
-void wui_tk_vk_queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
-                                VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count,
-                                uint32_t max_extra_waits);
+bool wui_tk_vk_queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
+                                wui_tk_vk_wait_list *waits);
 
 /* ---- grid_frame.c helpers ---- */
 
@@ -696,8 +706,7 @@ void wui_tk_vk_grid_last_stats(const wui_tk_gpu_context *ctx, wui_tk_vk_grid_sta
 wui_tk_status wui_tk_vk_grid_begin_scene(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, VkFormat format, uint32_t slot_idx,
-    uint32_t *out_total_insts, VkSemaphoreSubmitInfo *extra_waits,
-    uint32_t *extra_wait_count, uint32_t max_extra_waits);
+    uint32_t *out_total_insts, wui_tk_vk_wait_list *extra_waits);
 bool wui_tk_vk_grid_record_uploads(
     wui_tk_gpu_context *ctx, VkCommandBuffer cmd, uint32_t slot_idx);
 void wui_tk_vk_grid_record_draws(

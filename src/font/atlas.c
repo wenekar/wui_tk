@@ -10,6 +10,9 @@ static uint32_t next_pow2_u32(uint32_t v) {
     if (v <= 64u) {
         return 64u;
     }
+    if (v >= 16384u) {
+        return 16384u;
+    }
     v--;
     v |= v >> 1;
     v |= v >> 2;
@@ -23,8 +26,8 @@ bool wui_tk_raster_bitmap_alloc(wui_tk_raster_bitmap *bm, uint32_t width, uint32
     if (!bm) {
         return false;
     }
-    bm->width = width;
-    bm->height = height;
+    bm->width = 0u;
+    bm->height = 0u;
     bm->is_color = color;
     bm->is_subpx = false;
     if (width == 0u || height == 0u) {
@@ -59,6 +62,8 @@ bool wui_tk_raster_bitmap_alloc(wui_tk_raster_bitmap *bm, uint32_t width, uint32
         }
         memset(bm->rgba8, 0, rgba_bytes);
     }
+    bm->width = width;
+    bm->height = height;
     return true;
 }
 
@@ -220,12 +225,22 @@ static void atlas_refresh_all_uvs(wui_tk_font_system *sys) {
 
 static bool atlas_grow(wui_tk_font_system *sys, uint32_t required_w, uint32_t required_h) {
     wui_tk_atlas_storage *atlas = &sys->atlas;
+    if (atlas->width >= atlas->max_size || required_w > atlas->max_size ||
+        required_h > atlas->max_size) {
+        return false;
+    }
     uint32_t next_dim = atlas->width * 2u;
-    while (next_dim <= atlas->max_size &&
-           (required_w > next_dim || atlas->shelf_y + atlas->shelf_height + required_h > next_dim)) {
+    while (next_dim < atlas->max_size &&
+           (required_w > next_dim ||
+            atlas->shelf_y > next_dim ||
+            atlas->shelf_height > next_dim - atlas->shelf_y ||
+            required_h > next_dim - atlas->shelf_y - atlas->shelf_height)) {
         next_dim *= 2u;
     }
-    if (next_dim > atlas->max_size) {
+    if (next_dim > atlas->max_size || required_w > next_dim ||
+        atlas->shelf_y > next_dim ||
+        atlas->shelf_height > next_dim - atlas->shelf_y ||
+        required_h > next_dim - atlas->shelf_y - atlas->shelf_height) {
         return false;
     }
 
@@ -292,25 +307,32 @@ bool wui_tk_atlas_pack(wui_tk_font_system *sys, const wui_tk_raster_bitmap *bm,
     }
 
     wui_tk_atlas_storage *atlas = &sys->atlas;
-    uint32_t padded_w = bm->width + 2u;
-    uint32_t padded_h = bm->height + 2u;
-    if (padded_w > atlas->max_size || padded_h > atlas->max_size) {
+    if (atlas->max_size < 3u ||
+        bm->width > atlas->max_size - 3u ||
+        bm->height > atlas->max_size - 3u) {
         return false;
     }
+    uint32_t padded_w = bm->width + 2u;
+    uint32_t padded_h = bm->height + 2u;
 
     if (atlas->shelf_x + padded_w > atlas->width) {
         atlas->shelf_x = 1u;
         atlas->shelf_y += atlas->shelf_height;
         atlas->shelf_height = 0u;
     }
-    if (atlas->shelf_y + padded_h > atlas->height) {
-        if (!atlas_grow(sys, padded_w, padded_h)) {
+    if (atlas->shelf_x + padded_w > atlas->width ||
+        atlas->shelf_y + padded_h > atlas->height) {
+        if (!atlas_grow(sys, 1u + padded_w, padded_h)) {
             return false;
         }
         if (atlas->shelf_x + padded_w > atlas->width) {
             atlas->shelf_x = 1u;
             atlas->shelf_y += atlas->shelf_height;
             atlas->shelf_height = 0u;
+        }
+        if (atlas->shelf_x + padded_w > atlas->width ||
+            atlas->shelf_y + padded_h > atlas->height) {
+            return false;
         }
     }
 

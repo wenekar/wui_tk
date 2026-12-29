@@ -9,6 +9,7 @@
 #include "wui_tk/platform.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -40,7 +41,13 @@ bool wui_tk_config_parse_file(const char *path, wui_tk_config_kv_fn fn, void *ct
         return false;
     }
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) < 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
         close(fd);
         errno = EINVAL;
         return false;
@@ -61,7 +68,9 @@ bool wui_tk_config_parse_file(const char *path, wui_tk_config_kv_fn fn, void *ct
     char buf[1024];
     int line = 0;
     while (fgets(buf, (int)sizeof(buf), f)) {
-        line++;
+        if (line < INT_MAX) {
+            line++;
+        }
         if (!strchr(buf, '\n') && !feof(f)) {
             bool overlong = false;
             int c;

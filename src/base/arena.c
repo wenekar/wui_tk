@@ -179,7 +179,8 @@ void *wui_tk_arena_alloc(wui_tk_arena *arena, size_t size, size_t align) {
         }
     }
 
-    size_t extra = align > WUI_TK_ARENA_HEADER_ALIGN ? (align - 1u) : 0u;
+    /* Reserve worst-case alignment slack because malloc alignment can be narrower than header align. */
+    size_t extra = align > 1u ? (align - 1u) : 0u;
     if (size > SIZE_MAX - extra) {
         return NULL;
     }

@@ -4,6 +4,7 @@
 
 #ifdef WUI_TK_ENABLE_ACCESSIBILITY
 
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -65,19 +66,25 @@ static void accessibility_cancel_timer(struct wui_tk_yasl_accessibility *accessi
     }
 }
 
+static inline uint64_t a11y_hash_u64(uint64_t h, uint64_t v)
+{
+    h = wui_tk_hash64_step(h, (uint32_t)v);
+    return wui_tk_hash64_step(h, (uint32_t)(v >> 32));
+}
+
 static uint64_t accessibility_state_sig(const wui_tk_yasl_window *window)
 {
     const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(window);
     const wui_tk_surface *screen = &ui->screen;
     uint64_t h = WUI_TK_HASH64_BASIS;
-    h = wui_tk_hash64_step(h, (uint64_t)(uintptr_t)screen->impl.root);
-    h = wui_tk_hash64_step(h, (uint64_t)(uintptr_t)screen->impl.focused);
-    h = wui_tk_hash64_step(h, (uint64_t)(uintptr_t)screen->impl.modal);
-    h = wui_tk_hash64_step(h, (uint64_t)screen->impl.overlay_count);
-    h = wui_tk_hash64_step(h, ((uint64_t)(uint32_t)screen->impl.viewport.x << 32) |
-                              (uint32_t)screen->impl.viewport.y);
-    h = wui_tk_hash64_step(h, screen->impl.style.generation);
-    h = wui_tk_hash64_step(h, (uint64_t)(uint32_t)ui->menu_popups);
+    h = a11y_hash_u64(h, (uint64_t)(uintptr_t)screen->impl.root);
+    h = a11y_hash_u64(h, (uint64_t)(uintptr_t)screen->impl.focused);
+    h = a11y_hash_u64(h, (uint64_t)(uintptr_t)screen->impl.modal);
+    h = wui_tk_hash64_step(h, (uint32_t)screen->impl.overlay_count);
+    h = wui_tk_hash64_step(h, (uint32_t)screen->impl.viewport.x);
+    h = wui_tk_hash64_step(h, (uint32_t)screen->impl.viewport.y);
+    h = a11y_hash_u64(h, screen->impl.style.generation);
+    h = wui_tk_hash64_step(h, (uint32_t)ui->menu_popups);
     h = wui_tk_hash64_step(h, window->focused ? 1u : 0u);
     if (window->title) {
         h = wui_tk_fnv1a64_bytes((const uint8_t *)window->title, strlen(window->title), h);
@@ -92,11 +99,12 @@ static uint64_t accessibility_scene_sig(const wui_tk_yasl_window *window)
         return 0u;
     }
     uint64_t h = WUI_TK_HASH64_BASIS;
-    h = wui_tk_hash64_step(h, ((uint64_t)scene->scope_count << 32) | scene->op_count);
+    h = wui_tk_hash64_step(h, scene->scope_count);
+    h = wui_tk_hash64_step(h, scene->op_count);
     const wui_tk_scene_scope *scopes = scene->scopes;
     uint32_t n = scene->scope_count;
     for (uint32_t i = 0u; i < n; i++) {
-        h = wui_tk_hash64_step(h, scopes[i].key ^ (scopes[i].hash * UINT64_C(0x9E3779B97F4A7C15)));
+        h = a11y_hash_u64(h, scopes[i].key ^ (scopes[i].hash * UINT64_C(0x9E3779B97F4A7C15)));
     }
     return wui_tk_hash64_finish(h);
 }
@@ -182,8 +190,10 @@ static void wake_owner_locked(struct wui_tk_yasl_accessibility *accessibility)
     }
     uint64_t wake = 1;
     /* The owner closes this fd under the same mutex, so the write never reaches a closed fd. */
-    ssize_t ignored = write(accessibility->event_wr, &wake, sizeof(wake));
-    (void)ignored;
+    ssize_t written;
+    do {
+        written = write(accessibility->event_wr, &wake, sizeof(wake));
+    } while (written < 0 && errno == EINTR);
 }
 
 static void action_sink(
@@ -241,8 +251,13 @@ static void actions_ready(void *userdata, int fd, short revents)
 {
     (void)revents;
     struct wui_tk_yasl_accessibility *accessibility = userdata;
-    uint64_t wake;
-    while (read(fd, &wake, sizeof(wake)) > 0) {
+    uint64_t wake[8];
+    for (;;) {
+        ssize_t n = read(fd, wake, sizeof(wake));
+        if (n > 0 || (n < 0 && errno == EINTR)) {
+            continue;
+        }
+        break;
     }
 
     pthread_mutex_lock(&accessibility->mutex);

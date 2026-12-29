@@ -105,6 +105,7 @@ struct wui_tk_font_session {
 
     /* Default pre-blended tile LUT state (glyph/tile.c). */
     struct {
+        wui_tk_font_mutex mu;
         uint32_t default_lut[256];
         wui_tk_font_tile_lut default_subpx_lut;
         _Atomic bool default_lut_ready;

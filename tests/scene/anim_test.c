@@ -116,11 +116,40 @@ static void test_ripple_math(void) {
     assert(!wui_tk_ripple_eval(&r, 1300u, &radius, &alpha));
 }
 
+static void test_extreme_and_nonfinite_guards(void) {
+    /* Ripple start/eval must not overflow signed 32-bit integers or float-to-int casts. */
+    wui_tk_ripple r = {0};
+    wui_tk_rect2i huge = wui_tk_rect2i_make(INT32_MIN / 2, INT32_MIN / 2, INT32_MAX, INT32_MAX);
+    wui_tk_ripple_start(&r, huge, wui_tk_vec2i_make(INT32_MAX / 2, INT32_MAX / 2),
+                        wui_tk_rgba(255u, 255u, 255u, 200u), 100u, 200u);
+    assert(r.active && r.max_radius > 0);
+    r.max_radius = INT32_MAX;
+    int32_t radius = 0;
+    uint8_t alpha = 0u;
+    assert(wui_tk_ripple_eval(&r, 299u, &radius, &alpha));
+    assert(radius >= 0 && radius <= INT32_MAX);
+
+    /* Non-finite spring inputs keep state finite (dt=NAN clamps to 0 so spring stays active
+     * without advancing; finite dt with non-finite desc falls back to defaults). */
+    wui_tk_spring_state sp = {
+        .position = 1.0f, .target = 2.0f, .velocity = 0.0f, .initialized = 1u
+    };
+    wui_tk_spring_desc bad_desc = {
+        .omega = INFINITY, .zeta = NAN, .settle_epsilon = NAN
+    };
+    assert(wui_tk_spring_step(&sp, &bad_desc, NAN));
+    assert(sp.position == 1.0f && sp.velocity == 0.0f);
+    assert(wui_tk_spring_step(&sp, &bad_desc, 0.016f));
+    assert(isfinite(sp.position) && isfinite(sp.velocity));
+    assert(sp.position > 1.0f);
+}
+
 int main(void) {
     test_easing_curves();
     test_tweens_and_hover();
     test_color_lerp_and_scale_alpha();
     test_ripple_math();
+    test_extreme_and_nonfinite_guards();
     printf("PASS: anim tests\n");
     return 0;
 }

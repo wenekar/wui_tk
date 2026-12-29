@@ -52,11 +52,17 @@ bool wui_tk_grid_surface_reserve(wui_tk_grid_surface *s, int32_t rows) {
     if (!s || rows < 0) {
         return false;
     }
-    if (rows <= s->cap && s->ui) {
+    if (rows <= s->cap && s->keys && s->ui && s->reach) {
         return true;
     }
     int32_t cap = rows > s->cap ? rows : s->cap;
     size_t n = cap > 0 ? (size_t)cap : 1u;
+    if (n > SIZE_MAX / sizeof(*s->keys) ||
+        n > SIZE_MAX / sizeof(*s->ui) - 1u ||
+        n > SIZE_MAX / sizeof(*s->reach)) {
+        s->valid = false;
+        return false;
+    }
     uint64_t *keys = (uint64_t *)realloc(s->keys, n * sizeof(*keys));
     if (!keys) {
         s->valid = false;
@@ -92,25 +98,29 @@ void wui_tk_grid_surface_commit(
     if (!s) {
         return;
     }
-    if (!key || rows < 0 || rows > s->cap || !s->ui) {
+    if (!key || rows < 0 || rows > s->cap || !s->keys || !s->ui || !s->reach) {
         s->valid = false;
         return;
     }
     size_t n = (size_t)rows;
-    if (keys) {
-        memmove(s->keys, keys, n * sizeof(*keys));
-    } else if (n > 0u) {
-        memset(s->keys, 0, n * sizeof(*s->keys));
+    if (n > 0u) {
+        if (keys) {
+            memmove(s->keys, keys, n * sizeof(*keys));
+        } else {
+            memset(s->keys, 0, n * sizeof(*s->keys));
+        }
     }
     if (ui) {
         memmove(s->ui, ui, (n + 1u) * sizeof(*ui));
     } else {
         memset(s->ui, 0, (n + 1u) * sizeof(*s->ui));
     }
-    if (reach) {
-        memmove(s->reach, reach, n * sizeof(*reach));
-    } else if (n > 0u) {
-        memset(s->reach, 0, n * sizeof(*s->reach));
+    if (n > 0u) {
+        if (reach) {
+            memmove(s->reach, reach, n * sizeof(*reach));
+        } else {
+            memset(s->reach, 0, n * sizeof(*s->reach));
+        }
     }
     s->key = *key;
     s->rows = rows;

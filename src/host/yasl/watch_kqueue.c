@@ -71,18 +71,21 @@ static void snapshot_free(struct kqueue_backend *backend) {
     backend->name_cap = 0u;
 }
 
-static bool snapshot_contains(struct kqueue_backend *backend, const char *name) {
-    for (size_t i = 0u; i < backend->name_count; i++) {
-        if (strcmp(backend->names[i], name) == 0) {
-            return true;
-        }
-    }
-    return false;
+static int cmp_cstr_ptr(const void *a, const void *b) {
+    const char *const *sa = (const char *const *)a;
+    const char *const *sb = (const char *const *)b;
+    return strcmp(*sa, *sb);
 }
 
 static bool snapshot_add(struct kqueue_backend *backend, const char *name) {
     if (backend->name_count == backend->name_cap) {
+        if (backend->name_cap > SIZE_MAX / 2u) {
+            return false;
+        }
         size_t cap = backend->name_cap ? backend->name_cap * 2u : 16u;
+        if (cap > SIZE_MAX / sizeof(*backend->names)) {
+            return false;
+        }
         char **grown = realloc(backend->names, cap * sizeof(*grown));
         if (!grown) {
             return false;
@@ -121,35 +124,47 @@ static bool snapshot_read(const char *path, struct kqueue_backend *snapshot) {
         errno = error;
         return false;
     }
+    if (snapshot->name_count > 1u) {
+        qsort(snapshot->names, snapshot->name_count, sizeof(*snapshot->names), cmp_cstr_ptr);
+    }
     return true;
 }
 
-static void report_snapshot_diff(struct wui_tk_fs_watch *watch,
-                                 struct kqueue_backend *before,
-                                 struct kqueue_backend *after,
-                                 unsigned events) {
+static void report_child_event(struct wui_tk_fs_watch *watch, const char *name, unsigned events) {
     const struct kqueue_backend *backend = watch->platform;
-    for (size_t i = 0u; i < before->name_count; i++) {
-        const char *name = before->names[i];
-        if (!snapshot_contains(after, name)) {
-            char child[PATH_MAX];
-            int len = snprintf(child, sizeof(child), "%s/%s", backend->path, name);
-            if (len >= 0 && (size_t)len < sizeof(child)) {
-                wui_tk_fs_watch_report(watch, child, events);
-            }
-        }
+    char child[PATH_MAX];
+    int len = snprintf(child, sizeof(child), "%s/%s", backend->path, name);
+    if (len >= 0 && (size_t)len < sizeof(child)) {
+        wui_tk_fs_watch_report(watch, child, events);
     }
 }
 
-/* Rescans the directory and reports created/deleted children. */
+/* Rescans the directory and reports created/deleted children via O(N) merge of sorted snapshots. */
 static void directory_diff(struct wui_tk_fs_watch *watch) {
     struct kqueue_backend *backend = watch->platform;
     struct kqueue_backend next = {0};
     if (!snapshot_read(backend->path, &next)) {
         return;
     }
-    report_snapshot_diff(watch, backend, &next, WUI_TK_FS_WATCH_DELETED);
-    report_snapshot_diff(watch, &next, backend, WUI_TK_FS_WATCH_CREATED);
+    size_t i = 0u;
+    size_t j = 0u;
+    while (i < backend->name_count && j < next.name_count) {
+        int cmp = strcmp(backend->names[i], next.names[j]);
+        if (cmp < 0) {
+            report_child_event(watch, backend->names[i++], WUI_TK_FS_WATCH_DELETED);
+        } else if (cmp > 0) {
+            report_child_event(watch, next.names[j++], WUI_TK_FS_WATCH_CREATED);
+        } else {
+            i++;
+            j++;
+        }
+    }
+    while (i < backend->name_count) {
+        report_child_event(watch, backend->names[i++], WUI_TK_FS_WATCH_DELETED);
+    }
+    while (j < next.name_count) {
+        report_child_event(watch, next.names[j++], WUI_TK_FS_WATCH_CREATED);
+    }
     snapshot_free(backend);
     backend->names = next.names;
     backend->name_count = next.name_count;
@@ -167,7 +182,13 @@ static void on_ready(void *userdata, int fd, short revents) {
     struct timespec zero = {0, 0};
     for (;;) {
         int n = kevent(backend->kq_fd, NULL, 0u, events, 16, &zero);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
             break;
         }
         for (int i = 0; i < n; i++) {
@@ -234,7 +255,11 @@ int wui_tk_fs_watch_platform_add(struct wui_tk_fs_watch *watch, const char *path
                       NOTE_REVOKE | NOTE_ATTRIB;
     struct kevent change;
     EV_SET(&change, (uintptr_t)backend->vnode_fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0, NULL);
-    if (kevent(backend->kq_fd, &change, 1u, NULL, 0u, NULL) < 0 ||
+    int krc;
+    do {
+        krc = kevent(backend->kq_fd, &change, 1u, NULL, 0u, NULL);
+    } while (krc < 0 && errno == EINTR);
+    if (krc < 0 ||
         (directory && !snapshot_read(path, backend))) {
         int error = errno;
         snapshot_free(backend);

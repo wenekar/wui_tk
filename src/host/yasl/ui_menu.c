@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -33,27 +34,26 @@ static const wui_tk_widget_ops POPUP_ROOT_OPS = {
     .child_limit = 1,
 };
 
-/* Frees the popup array when it holds no popup. A popup that is marked for
- * closing keeps the array until wui_tk_yasl_menu_reap() destroys it. The loop
- * asserts that no popup is inside a dispatch. */
+static bool popup_open(const struct wui_tk_yasl_menu_popup *p)
+{
+    return p->surface != NULL;
+}
+
+/* Frees the popup array when it holds no open, closing, or busy popup. */
 static void menu_popup_maybe_free(struct wui_tk_yasl_ui *ui)
 {
     if (!ui->menu_popup || ui->menu_popups > 0) {
         return;
     }
     for (int d = 0; d < WUI_TK_MENU_MAX_LEVELS; d++) {
-        if (ui->menu_popup[d].closing) {
+        if (popup_open(&ui->menu_popup[d]) ||
+            ui->menu_popup[d].closing ||
+            wui_tk_surface_busy(&ui->menu_popup[d].ui)) {
             return;
         }
-        assert(!wui_tk_surface_busy(&ui->menu_popup[d].ui));
     }
     free(ui->menu_popup);
     ui->menu_popup = NULL;
-}
-
-static bool popup_open(const struct wui_tk_yasl_menu_popup *p)
-{
-    return p->surface != NULL;
 }
 
 /* True when a popup deeper than depth still holds its surface. Each such
@@ -157,7 +157,7 @@ void wui_tk_yasl_menu_reap(wui_tk_yasl_window *w)
         return;
     }
     bool reaped = false;
-    for (int d = WUI_TK_MENU_MAX_LEVELS - 1; d >= 0; d--) {
+    for (int d = WUI_TK_MENU_MAX_LEVELS - 1; d >= 0 && ui->menu_popup; d--) {
         if (ui->menu_popup[d].closing && !wui_tk_surface_busy(&ui->menu_popup[d].ui)) {
             ui->menu_popup[d].closing = false;
             close_popup(w, d);
@@ -186,6 +186,21 @@ static wui_tk_vec2i measure_popup(wui_tk_yasl_window *w, int depth)
     return size;
 }
 
+static int popup_ceil_dim(double v)
+{
+    if (!isfinite(v) || v <= 0.0) {
+        return 0;
+    }
+    double c = ceil(v);
+    if (!isfinite(c) || c <= 0.0) {
+        return 0;
+    }
+    if (c >= (double)INT_MAX) {
+        return INT_MAX;
+    }
+    return (int)c;
+}
+
 /* The UI works in device pixels. The yasl popup API takes logical units. The
  * size rounds up, so that the popup canvas always holds the content. */
 static struct yasl_popup_options popup_options(
@@ -203,8 +218,8 @@ static struct yasl_popup_options popup_options(
         w, (wui_tk_vec2i){ .x = shadow.left, .y = shadow.top });
     wui_tk_yasl_logical_point content_size = wui_tk_yasl_window_logical(w, level->measured_size);
     return (struct yasl_popup_options){
-        .width = (int)ceil(logical_size.x - 1e-6),
-        .height = (int)ceil(logical_size.y - 1e-6),
+        .width = popup_ceil_dim(logical_size.x - 1e-6),
+        .height = popup_ceil_dim(logical_size.y - 1e-6),
         .x = at.x,
         .y = at.y,
         .anchor_width = extent.x,
@@ -248,7 +263,14 @@ static bool open_popup(wui_tk_yasl_window *w, int depth, wui_tk_rect2i anchor)
     wui_tk_surface_set_sheet(&p->ui, ui->sheet);
     wui_tk_surface_set_overlay_sheet(&p->ui, ui->theme_sheet);
     wui_tk_surface_set_scale(&p->ui, wui_tk_yasl_ui_scale(w));
-    wui_tk_surface_set_root(&p->ui, &p->root);
+    if (!wui_tk_surface_set_root(&p->ui, &p->root)) {
+        wui_tk_surface_destroy(&p->ui);
+        wui_tk_widget_remove_child(&p->root, level);
+        wui_tk_widget_destroy(&p->root);
+        *p = (struct wui_tk_yasl_menu_popup){0};
+        menu_popup_maybe_free(ui);
+        return false;
+    }
 
     wui_tk_vec2i size = measure_popup(w, depth);
     struct yasl_surface *parent = depth == 0
@@ -399,9 +421,14 @@ wui_tk_surface *wui_tk_yasl_ui_surface_of(
 
 wui_tk_surface *wui_tk_yasl_ui_surface_at(wui_tk_yasl_window *w, int popup)
 {
-    return (popup > 0 && popup <= wui_tk_yasl_ui_ptr(w)->menu_popups)
-        ? &wui_tk_yasl_ui_ptr(w)->menu_popup[popup - 1].ui
-        : &wui_tk_yasl_ui_ptr(w)->screen;
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_ptr(w);
+    if (popup == 0) {
+        return &ui->screen;
+    }
+    if (popup > 0 && ui->menu_popup && popup <= ui->menu_popups) {
+        return &ui->menu_popup[popup - 1].ui;
+    }
+    return NULL;
 }
 
 wui_tk_surface *wui_tk_yasl_ui_key_surface(wui_tk_yasl_window *w)

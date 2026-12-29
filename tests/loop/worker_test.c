@@ -13,6 +13,7 @@
 #include <yasl/yasl.h>
 
 #include <assert.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -156,10 +157,28 @@ static void test_cancel_at_shutdown(void) {
     yasl_loop_destroy(loop);
 }
 
+static void test_destroy_does_not_double_close_fd(void) {
+    int sentinel[2] = {-1, -1};
+    assert(pipe(sentinel) == 0);
+    yasl_loop *loop = yasl_loop_create();
+    assert(loop);
+    for (int i = 0; i < 16; i++) {
+        struct wui_tk_loop_worker *worker = wui_tk_loop_worker_create(loop);
+        assert(worker);
+        wui_tk_loop_worker_destroy(worker);
+        assert(fcntl(sentinel[0], F_GETFD) >= 0);
+        assert(fcntl(sentinel[1], F_GETFD) >= 0);
+    }
+    yasl_loop_destroy(loop);
+    close(sentinel[0]);
+    close(sentinel[1]);
+}
+
 int main(void) {
     g_loop_thread = pthread_self();
     test_submit_does_not_block();
     test_cancel_at_shutdown();
+    test_destroy_does_not_double_close_fd();
     puts("worker-test: ok");
     return 0;
 }

@@ -119,13 +119,26 @@ static wui_tk_app_geometry yasl_app_geometry(wui_tk_app_window *window) {
 
 static double yasl_app_scale(const yasl_app_window *state) {
     struct yasl_surface_info info = yasl_surface_get_info(state->surface);
-    if (info.scale > 0.0) {
+    if (isfinite(info.scale) && info.scale > 0.0) {
         return info.scale;
     }
     if (info.width > 0 && info.pixel_width > 0) {
         return (double)info.pixel_width / (double)info.width;
     }
     return 1.0;
+}
+
+static int32_t yasl_app_round_i32(double v) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    if (v <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (v >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)llround(v);
 }
 
 static wui_tk_vec2i yasl_app_ui_size(wui_tk_app_window *window) {
@@ -184,7 +197,8 @@ static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event
                 (!event->drop.mime[0] || ascii_ieq(event->drop.mime, "text/uri-list"))) {
                 double scale = yasl_app_scale(state);
                 wui_tk_vec2i pos = wui_tk_vec2i_make(
-                    (int32_t)lround(event->x * scale), (int32_t)lround(event->y * scale));
+                    yasl_app_round_i32(event->x * scale),
+                    yasl_app_round_i32(event->y * scale));
                 wui_tk_ui_event drop = wui_tk_ui_event_drop_files(event->text, event->length, now);
                 wui_tk_surface_prepare(ui);
                 wui_tk_widget *target = wui_tk_surface_drop_target(ui, pos);
@@ -201,7 +215,8 @@ static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event
                 if (event->action != YASL_POINTER_LEAVE) {
                     double scale = yasl_app_scale(state);
                     converted.data.pointer.pos = wui_tk_vec2i_make(
-                        (int32_t)lround(event->x * scale), (int32_t)lround(event->y * scale));
+                        yasl_app_round_i32(event->x * scale),
+                        yasl_app_round_i32(event->y * scale));
                 }
             } else if (event->type == YASL_EVENT_KEY) {
                 switch (event->key.key) {
@@ -299,6 +314,9 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
 
 static void yasl_app_copy(void *userdata, wui_tk_str text) {
     (void)userdata;
+    if (!text.data) {
+        text.len = 0u;
+    }
     if (text.len == SIZE_MAX) {
         return;
     }
@@ -588,9 +606,14 @@ static wui_tk_grid_result yasl_app_present_gpu(
     wui_tk_framebuffer_history *history,
     const wui_tk_grid_frame *frame,
     const wui_tk_app_geometry *geometry) {
+    if (!window || !frame || !geometry ||
+        geometry->pixels.x <= 0 || geometry->pixels.y <= 0) {
+        return (wui_tk_grid_result){0};
+    }
     yasl_app_window *state = window->state;
     if (window->drawable.metal_layer && state->metal_observer) {
-        uint32_t refresh_ns = (uint32_t)yasl_surface_frame_interval_ns(state->surface);
+        uint64_t interval_ns = yasl_surface_frame_interval_ns(state->surface);
+        uint32_t refresh_ns = interval_ns > UINT32_MAX ? UINT32_MAX : (uint32_t)interval_ns;
         return wui_tk_host_metal_draw_grid(
             window->renderer, history, frame, &window->drawable,
             geometry->pixels, refresh_ns, state->metal_observer);

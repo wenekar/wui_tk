@@ -86,9 +86,13 @@ uint32_t *wui_tk_grid_thread_scratch(int32_t words) {
         }
         cap *= 2;
     }
+    size_t cap_sz = (size_t)cap;
+    if (cap_sz > SIZE_MAX / sizeof(*g_scratch_words)) {
+        return NULL;
+    }
     /* Contents are overwritten on every walk, so allocate fresh memory instead
      * of copying stale data through realloc. */
-    uint32_t *p = (uint32_t *)malloc((size_t)cap * sizeof(*p));
+    uint32_t *p = (uint32_t *)malloc(cap_sz * sizeof(*p));
     if (!p) {
         return NULL;
     }
@@ -117,8 +121,12 @@ static wui_tk_grid_cell *thread_row_cells(int32_t cols) {
         }
         cap *= 2;
     }
+    size_t cap_sz = (size_t)cap;
+    if (cap_sz > SIZE_MAX / sizeof(*g_row_cells)) {
+        return NULL;
+    }
     wui_tk_grid_cell *p =
-        (wui_tk_grid_cell *)malloc((size_t)cap * sizeof(*p));
+        (wui_tk_grid_cell *)malloc(cap_sz * sizeof(*p));
     if (!p) {
         return NULL;
     }

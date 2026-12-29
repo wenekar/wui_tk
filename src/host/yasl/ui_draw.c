@@ -227,6 +227,10 @@ bool wui_tk_yasl_ui_build_frame(
         return false;
     }
     *out = (wui_tk_yasl_ui_frame){0};
+    struct wui_tk_yasl_ui *state = wui_tk_yasl_ui_of(w);
+    if (!state) {
+        return false;
+    }
     bool is_main = (surface == wui_tk_yasl_window_surface(w));
     int surface_id = WUI_TK_YASL_DEBUG_MAIN;
     wui_tk_surface *ui = wui_tk_yasl_ui_surface_of(w, surface);
@@ -234,7 +238,6 @@ bool wui_tk_yasl_ui_build_frame(
         return false;
     }
     begin_font_frame(w);
-    struct wui_tk_yasl_ui *state = wui_tk_yasl_ui_of(w);
     if (!is_main) {
         bool found = false;
         for (int i = 0; i < state->menu_popups; i++) {
@@ -294,16 +297,15 @@ void wui_tk_yasl_ui_frame_done(
         return;
     }
     int surface_id = WUI_TK_YASL_DEBUG_MAIN;
-    if (frame->surface != wui_tk_yasl_window_surface(w)) {
-        struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
-        for (int i = 0; i < ui->menu_popups; i++) {
-            if (ui->menu_popup[i].surface == frame->surface) {
+    struct wui_tk_yasl_ui *state = wui_tk_yasl_ui_of(w);
+    if (state && frame->surface != wui_tk_yasl_window_surface(w)) {
+        for (int i = 0; i < state->menu_popups; i++) {
+            if (state->menu_popup[i].surface == frame->surface) {
                 surface_id = i + 1;
             }
         }
     }
     wui_tk_yasl_debug_presented(w, surface_id, frame);
-    struct wui_tk_yasl_ui *state = wui_tk_yasl_ui_of(w);
     if (state && wui_tk_font_needs_frame(wui_tk_yasl_host_fonts(wui_tk_yasl_window_host(w)))) {
         /* The frame omitted glyphs because the glyph atlas was full, and the next font frame
          * empties the atlas. The next scene can match this one, so the next frame repaints

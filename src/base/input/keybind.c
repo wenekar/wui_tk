@@ -370,16 +370,28 @@ static inline uint32_t hash_chord(uint64_t chord) {
 }
 
 static bool rebuild_hash(wui_tk_keymap *km) {
+    if (km->n > SIZE_MAX / 2u) {
+        return false;
+    }
+    size_t min_cap = km->n * 2u;
     size_t cap = 256u;
-    while (cap < km->n * 2u) {
+    while (cap < min_cap) {
+        if (cap > SIZE_MAX / 2u) {
+            return false;
+        }
         cap *= 2u;
     }
     if (cap != km->hash_cap) {
+        if (cap > SIZE_MAX / sizeof(*km->hash_chord)) {
+            return false;
+        }
         uint64_t *chord = realloc(km->hash_chord, cap * sizeof(*chord));
         if (!chord) {
             return false;
         }
         km->hash_chord = chord;
+        /* Reset hash_cap before reallocating hash_action so an OOM cannot leave mismatched capacities. */
+        km->hash_cap = 0u;
         uint16_t *action = realloc(km->hash_action, cap * sizeof(*action));
         if (!action) {
             return false;
@@ -441,6 +453,7 @@ static bool keymap_set(
     uint16_t key,
     uint16_t action) {
     if (!km || scope >= WUI_TK_COMMAND_SCOPE_COUNT ||
+        codepoint > 0x10FFFFu ||
         (!codepoint && key == WUI_TK_INPUT_KEY_NONE)) {
         return false;
     }
@@ -454,7 +467,13 @@ static bool keymap_set(
         }
     }
     if (km->n == km->cap) {
+        if (km->cap > SIZE_MAX / 2u) {
+            return false;
+        }
         size_t cap = km->cap ? km->cap * 2u : WUI_TK_KEYMAP_INITIAL_CAP;
+        if (cap > SIZE_MAX / sizeof(*km->binds)) {
+            return false;
+        }
         wui_tk_keybind *binds = realloc(km->binds, cap * sizeof(*binds));
         if (!binds) {
             return false;
@@ -553,8 +572,10 @@ bool wui_tk_keymap_apply_spec_registry(
             if (b->scope == scope && b->mods == mods &&
                 b->codepoint == codepoint && b->key == key) {
                 km->n--;
-                memmove(&km->binds[i], &km->binds[i + 1],
-                        (km->n - i) * sizeof(km->binds[0]));
+                if (i < km->n) {
+                    memmove(&km->binds[i], &km->binds[i + 1],
+                            (km->n - i) * sizeof(km->binds[0]));
+                }
                 km->hash_valid = false;
                 return true;
             }
@@ -578,15 +599,16 @@ static bool lookup_scope(
         hash_lookup(km, make_chord(scope, mods, chord_token(0u, (uint16_t)ev->keypad)), out)) {
         return true;
     }
-    if (ev->codepoint &&
+    if (ev->codepoint && ev->codepoint <= 0x10FFFFu &&
         hash_lookup(km, make_chord(scope, mods, chord_token(ev->codepoint, WUI_TK_INPUT_KEY_NONE)), out)) {
         return true;
     }
-    if (ev->shifted && lower_cp(ev->shifted) != lower_cp(ev->codepoint) &&
+    if (ev->shifted && ev->shifted <= 0x10FFFFu &&
+        lower_cp(ev->shifted) != lower_cp(ev->codepoint) &&
         hash_lookup(km, make_chord(scope, mods, chord_token(ev->shifted, WUI_TK_INPUT_KEY_NONE)), out)) {
         return true;
     }
-    if (ev->base && (!ev->codepoint || ev->codepoint >= 0x80) &&
+    if (ev->base && ev->base <= 0x10FFFFu && (!ev->codepoint || ev->codepoint >= 0x80) &&
         hash_lookup(km, make_chord(scope, mods, chord_token(ev->base, WUI_TK_INPUT_KEY_NONE)), out)) {
         return true;
     }

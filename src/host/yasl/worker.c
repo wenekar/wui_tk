@@ -98,8 +98,13 @@ static void *worker_main(void *userdata) {
 static void on_wake(void *userdata, int fd, short revents) {
     struct wui_tk_loop_worker *worker = userdata;
     (void)revents;
-    uint64_t count = 0u;
-    while (read(fd, &count, sizeof(count)) == (ssize_t)sizeof(count)) {
+    uint64_t buf[8];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0 || (n < 0 && errno == EINTR)) {
+            continue;
+        }
+        break;
     }
 
     pthread_mutex_lock(&worker->mutex);
@@ -149,10 +154,7 @@ struct wui_tk_loop_worker *wui_tk_loop_worker_create(struct yasl_loop *loop) {
 fail_thread:
     yasl_loop_del_fd(loop, worker->watch);
 fail_watch:
-    close(worker->wake_fd);
-    if (worker->wake_wr >= 0) {
-        close(worker->wake_wr);
-    }
+    wui_tk_proc_eventfd_close(worker->wake_fd, worker->wake_wr);
 fail_wake:
     pthread_cond_destroy(&worker->ready);
 fail_cond:
@@ -191,10 +193,7 @@ void wui_tk_loop_worker_destroy(struct wui_tk_loop_worker *worker) {
 
     cancel_all(queued);
     cancel_all(done);
-    close(worker->wake_fd);
-    if (worker->wake_wr >= 0) {
-        close(worker->wake_wr);
-    }
+    wui_tk_proc_eventfd_close(worker->wake_fd, worker->wake_wr);
     pthread_cond_destroy(&worker->ready);
     pthread_mutex_destroy(&worker->mutex);
     free(worker);

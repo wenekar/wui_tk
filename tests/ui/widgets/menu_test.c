@@ -625,6 +625,16 @@ static void menu_action_focus_survives_close_test(void) {
     teardown(&f);
 }
 
+static void menu_empty_null_text_event_test(void) {
+    struct fixture f;
+    setup(&f, NULL);
+    open_menu(&f, ITEMS, N_ITEMS);
+    wui_tk_ui_event empty = wui_tk_ui_event_text(NULL, 0u, 0u);
+    (void)wui_tk_surface_dispatch(&f.surface, &empty);
+    assert(wui_tk_menu_is_open(&f.menu));
+    teardown(&f);
+}
+
 int main(void) {
     close_handler_can_close_again_test();
     closed_menu_does_nothing_test();
@@ -642,6 +652,7 @@ int main(void) {
     menu_show_desc_test();
     horizontal_escape_test();
     utf8_turkish_mnemonic_test();
+    menu_empty_null_text_event_test();
     wui_tk_ui_shutdown();
     puts("PASS: menu tests");
     return 0;

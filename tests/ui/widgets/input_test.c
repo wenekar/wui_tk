@@ -1530,6 +1530,38 @@ static void focus_out_commit_and_modifiers_test(void) {
     wui_tk_widget_destroy(root);
 }
 
+static void input_ub_and_edge_guards_test(void) {
+    struct ime_host_probe probe = {0};
+    wui_tk_surface_host host = { .set_text_input = ime_host_set_text_input };
+    struct fixture f;
+    setup_host_scaled(&f, &host, &probe, "", (wui_tk_css_scale_ctx){0});
+    wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(240, 32));
+    wui_tk_surface_prepare(&f.surface);
+
+    /* Unhandled / navigation edit commands report false from can_command. */
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_NONE));
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_START));
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_END));
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_LEFT));
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_RIGHT));
+
+    /* Mid-UTF-8 byte offsets in WUI_TK_EVENT_TEXT_EDIT snap to UTF-8 boundaries safely. */
+    wui_tk_ui_event ev = wui_tk_ui_event_text("\xc4\x9f" "a", 3u, 0u);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    wui_tk_ime_text_event mid_edit = {
+        .data = "X", .len = 1u, .begin = 1, .end = 1, .revision = probe.revision,
+    };
+    ev = wui_tk_ui_event_text_edit(&mid_edit, 0u);
+    assert(wui_tk_surface_dispatch(&f.surface, &ev));
+    assert(wui_tk_input_caret(&f.in) <= strlen(text(&f)));
+
+    /* Huge timestamps advance caret blink in O(1) without looping or UB. */
+    (void)wui_tk_surface_tick(&f.surface, 100u);
+    (void)wui_tk_surface_tick(&f.surface, 1000000000000ull);
+    (void)wui_tk_surface_tick(&f.surface, UINT64_MAX);
+    teardown(&f);
+}
+
 int main(void) {
     submit_and_disable_test();
     ancestor_submit_test();
@@ -1574,6 +1606,7 @@ int main(void) {
     keys_for_the_parent_pass_through_test();
     attached_layout_is_stable_test();
     ime_text_edit_and_composition_test();
+    input_ub_and_edge_guards_test();
     wui_tk_ui_shutdown();
     puts("PASS: input tests");
     return 0;

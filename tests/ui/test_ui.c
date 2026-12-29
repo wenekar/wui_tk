@@ -1,6 +1,7 @@
 /* Unit tests for retained UI views, CSS, look, chrome, audits, input scripts, and SDL3 host. */
 
 #include "../../src/ui/chrome_internal.h"
+#include "../../src/ui/ui_internal.h"
 #include "../../src/ui/widgets_internal.h"
 
 #include "wui_tk/wui_tk.h"
@@ -358,6 +359,9 @@ static void test_window_chrome_layouts_and_hit_testing(void) {
     assert(wui_tk_chrome_compute_hit_area(&in, 998.0f, 2.0f) == WUI_TK_HIT_RESIZE_TOP_RIGHT);
     assert(wui_tk_chrome_compute_hit_area(&in, 2.0f, 598.0f) == WUI_TK_HIT_RESIZE_BOTTOM_LEFT);
     assert(wui_tk_chrome_compute_hit_area(&in, 998.0f, 598.0f) == WUI_TK_HIT_RESIZE_BOTTOM_RIGHT);
+    assert(wui_tk_chrome_compute_hit_area(&in, NAN, 20.0f) == WUI_TK_HIT_NORMAL);
+    assert(wui_tk_chrome_compute_hit_area(&in, 20.0f, NAN) == WUI_TK_HIT_NORMAL);
+    assert(wui_tk_chrome_compute_hit_area(&in, INFINITY, 20.0f) == WUI_TK_HIT_NORMAL);
 
     in.resize_border = 0.0f;
     assert(wui_tk_chrome_compute_hit_area(&in, 998.0f, 2.0f) == WUI_TK_HIT_NORMAL);
@@ -1607,6 +1611,55 @@ static void test_css_x11_grays_and_script_key_parsing(void) {
     }
 }
 
+static wui_tk_vec2f huge_slice_measure(wui_tk_vec2f avail, void *userdata) {
+    (void)avail;
+    int *mode = (int *)userdata;
+    if (*mode == 0) {
+        return wui_tk_vec2f_make(1e30f, INFINITY);
+    }
+    return wui_tk_vec2f_make(NAN, -1e30f);
+}
+
+static void test_ui_ub_guards(void) {
+    /* Large icon heights saturate instead of overflowing float-to-int conversion. */
+    for (int id = (int)WUI_TK_SVG_NONE + 1; id < (int)WUI_TK_SVG_COUNT; id++) {
+        int32_t w = wui_tk_svg_icon_width((wui_tk_svg_icon_id)id, INT32_MAX);
+        assert(w > 0 && w <= INT32_MAX);
+    }
+
+    /* Fallback monospace width saturates in int64 without overflowing float-to-int. */
+    wui_tk_ui_font mono = { .grid = { .advance = INT32_MAX / 2, .cell_h = 16 }, .line_h = 16 };
+    assert(wui_tk_ui_text_width(&mono, WUI_TK_LIT("abcd")) == INT32_MAX);
+
+    /* Empty tooltip strings with NULL data must not pass NULL to memcmp. */
+    wui_tk_widget *box = wui_tk_column_new(NULL);
+    assert(box != NULL);
+    assert(wui_tk_widget_set_tooltip_str(box, wui_tk_str_from(NULL, 0u)) == WUI_TK_OK);
+    assert(wui_tk_widget_set_tooltip_str(box, wui_tk_str_from(NULL, 0u)) == WUI_TK_OK);
+    wui_tk_widget_set_placement(
+        box, (wui_tk_placement){ .kind = WUI_TK_PLACE_CENTER, .y_fraction = NAN });
+    wui_tk_widget_destroy(box);
+
+    /* Declarative slice callbacks returning huge or non-finite floats must not trigger UB. */
+    for (int mode = 0; mode < 2; mode++) {
+        wui_tk_node_desc node = {0};
+        node.kind = WUI_TK_NODE_SLICE;
+        node.key = WUI_TK_LIT("huge_slice");
+        node.props.slice.measure = huge_slice_measure;
+        node.props.slice.userdata = &mode;
+        wui_tk_view_diagnostic diag = {0};
+        struct wui_tk_view *view = wui_tk_view_mount(&node, &diag);
+        assert(view != NULL);
+        wui_tk_surface *surface = wui_tk_surface_create(NULL);
+        assert(surface != NULL);
+        wui_tk_surface_resize(surface, wui_tk_vec2i_make(200, 100));
+        assert(wui_tk_surface_set_root(surface, wui_tk_view_root(view)));
+        wui_tk_surface_prepare(surface);
+        wui_tk_surface_destroy(surface);
+        wui_tk_view_destroy(view);
+    }
+}
+
 int main(void) {
     test_poisoned_empty_slices();
     test_retained_view_css_look_and_slice_node();
@@ -1621,6 +1674,7 @@ int main(void) {
     test_host_sdl3_observe_event();
 #endif
     test_css_x11_grays_and_script_key_parsing();
+    test_ui_ub_guards();
     /* Smoke-test OS double-click interval query for ASan/LSan hygiene. */
     (void)wui_tk_platform_double_click_ms();
     wui_tk_ui_shutdown();

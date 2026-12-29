@@ -6,7 +6,21 @@
 #  include "host/yasl/events.h"
 #  include "host/yasl/native_input_internal.h"
 #  include <yasl/yasl.h>
+#  include <math.h>
 #  include <string.h>
+
+static int32_t yasl_trunc_f64_to_i32(double v) {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    if (v <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (v >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)v;
+}
 
 uint32_t wui_tk_yasl_translate_mods(unsigned mods) {
     uint32_t out = 0u;
@@ -94,7 +108,7 @@ bool wui_tk_host_yasl_translate_event(
         case YASL_EVENT_POINTER:
             out_event->kind = WUI_TK_EVENT_POINTER;
             out_event->data.pointer.pos = wui_tk_vec2i_make(
-                (int32_t)event->x, (int32_t)event->y);
+                yasl_trunc_f64_to_i32(event->x), yasl_trunc_f64_to_i32(event->y));
             out_event->data.pointer.mods = wui_tk_yasl_translate_mods(event->mods);
             switch (event->action) {
                 case YASL_POINTER_MOVE:

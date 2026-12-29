@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "wui_tk/css.h"
@@ -924,6 +925,24 @@ static void test_incremental_line_col_accuracy(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+static void test_oversized_selector_rejected_safely(void) {
+    const size_t name_len = 70000u;
+    const char *tail = " { color: #ff0000; } .ok { color: #00ff00; }";
+    size_t tail_len = strlen(tail);
+    char *buf = (char *)malloc(1u + name_len + tail_len + 1u);
+    assert(buf != NULL);
+    buf[0] = '.';
+    memset(buf + 1u, 'a', name_len);
+    memcpy(buf + 1u + name_len, tail, tail_len + 1u);
+
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_parse(&sheet, wui_tk_str_from(buf, 1u + name_len + tail_len)) == WUI_TK_OK);
+    wui_tk_css_style ok = resolve_class(&sheet, "ok");
+    expect_text(&ok, 0xFF00FF00u);
+    wui_tk_css_sheet_clear(&sheet);
+    free(buf);
+}
+
 int main(void) {
     test_declaration_diagnostics();
     test_incremental_line_col_accuracy();
@@ -952,6 +971,7 @@ int main(void) {
     test_font_lengths_and_helpers();
     test_appended_sheet_holds_app_rules();
     test_core_state_colors_follow_theme();
+    test_oversized_selector_rejected_safely();
     wui_tk_css_shutdown();
     printf("PASS: CSS parser tests\n");
     return 0;

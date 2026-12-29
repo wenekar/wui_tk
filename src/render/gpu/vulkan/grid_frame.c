@@ -72,7 +72,8 @@ enum grid_pipe_id {
     PIPE_UBER_PREMUL = 1,
     PIPE_COPY = 2,
     PIPE_FB_BLEND = 3,
-    PIPE_FB_SUBPX = PIPE_FB_BLEND + WUI_TK_GPU_BLEND_COUNT,
+    PIPE_FB_BLEND_NONE_RCLIP = PIPE_FB_BLEND + WUI_TK_GPU_BLEND_COUNT,
+    PIPE_FB_SUBPX = PIPE_FB_BLEND_NONE_RCLIP + 1,
     PIPE_COUNT = PIPE_FB_SUBPX + 3
 };
 
@@ -97,6 +98,7 @@ struct wui_tk_vk_grid_texture {
     VkDescriptorSet set;
     VkDescriptorPool pool;
     VkImageLayout layout;
+    VkImageLayout prev_layout;
     wui_tk_vec2i size;
 };
 
@@ -366,6 +368,8 @@ static bool texture_make_image(
     };
     ctx->vk.UpdateDescriptorSets(device, 1u, &write, 0u, NULL);
     t->size = size;
+    t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    t->prev_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }
 
@@ -427,6 +431,19 @@ static VkPipelineColorBlendAttachmentState blend_attachment(int blend, bool dual
             .colorBlendOp = VK_BLEND_OP_ADD,
             .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
             .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = GRID_ALL_CHANNELS,
+        };
+    }
+    if (blend == -2) {
+        /* Fallback rounded-clip BLEND_NONE blends src.rgb over dst using rclip_cov in alpha. */
+        return (VkPipelineColorBlendAttachmentState){
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
             .alphaBlendOp = VK_BLEND_OP_ADD,
             .colorWriteMask = GRID_ALL_CHANNELS,
         };
@@ -658,6 +675,11 @@ static struct wui_tk_vk_grid_pipe_set *pipelines_ensure(
             ps->pipelines[PIPE_FB_BLEND + b] = pipeline_make(
                 ctx, g, vert, frag_single, b, false, GRID_ALL_CHANNELS, format);
             ok = (ps->pipelines[PIPE_FB_BLEND + b] != VK_NULL_HANDLE);
+        }
+        if (ok) {
+            ps->pipelines[PIPE_FB_BLEND_NONE_RCLIP] = pipeline_make(
+                ctx, g, vert, frag_single, -2, false, GRID_ALL_CHANNELS, format);
+            ok = (ps->pipelines[PIPE_FB_BLEND_NONE_RCLIP] != VK_NULL_HANDLE);
         }
         const VkColorComponentFlags masks[3] = {
             VK_COLOR_COMPONENT_R_BIT,
@@ -1425,15 +1447,27 @@ static enum frame_submit_result frame_submit(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
         .commandBuffer = slot->cmd,
     };
-    VkSemaphoreSubmitInfo waits[17];
+    VkSemaphoreSubmitInfo waits_inline[17];
+    VkSemaphoreSubmitInfo *waits = waits_inline;
+    if (extra_wait_count > 16u) {
+        size_t n_waits = (size_t)extra_wait_count + 1u;
+        if (n_waits == 0u || n_waits > SIZE_MAX / sizeof(*waits)) {
+            wui_tk_vk_abandon_image(t, image_index, acq_idx, 0u);
+            return SUBMIT_FAILED;
+        }
+        waits = (VkSemaphoreSubmitInfo *)malloc(n_waits * sizeof(*waits));
+        if (!waits) {
+            wui_tk_vk_abandon_image(t, image_index, acq_idx, 0u);
+            return SUBMIT_FAILED;
+        }
+    }
     waits[0] = (VkSemaphoreSubmitInfo){
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = acq_sem,
         .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
     };
-    uint32_t n_extra = extra_wait_count > 16u ? 16u : extra_wait_count;
-    if (n_extra > 0u) {
-        memcpy(&waits[1], extra_waits, (size_t)n_extra * sizeof(*extra_waits));
+    if (extra_wait_count > 0u) {
+        memcpy(&waits[1], extra_waits, (size_t)extra_wait_count * sizeof(*extra_waits));
     }
     VkSemaphoreSubmitInfo sigs[2] = {
         {
@@ -1450,14 +1484,18 @@ static enum frame_submit_result frame_submit(
     };
     VkSubmitInfo2 sinfo = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = 1u + n_extra,
+        .waitSemaphoreInfoCount = 1u + extra_wait_count,
         .pWaitSemaphoreInfos = waits,
         .commandBufferInfoCount = 1u,
         .pCommandBufferInfos = &cinfo,
         .signalSemaphoreInfoCount = 2u,
         .pSignalSemaphoreInfos = sigs,
     };
-    if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    if (waits != waits_inline) {
+        free(waits);
+    }
+    if (submit_res != VK_SUCCESS) {
         wui_tk_vk_abandon_image(t, image_index, acq_idx, 0u);
         return SUBMIT_FAILED;
     }
@@ -1556,6 +1594,13 @@ static bool uploads_record(
     const struct wui_tk_gpu_build *b = &g->build;
     struct barriers barriers = {0};
 
+    /* Snapshot pre-record layouts so aborting an unsubmitted command buffer restores the
+     * true GPU layout instead of dropping the next frame's WAR barrier to UNDEFINED. */
+    g->atlas.prev_layout = g->atlas.layout;
+    for (int i = 0; i < b->n_images; i++) {
+        g->images[i].prev_layout = g->images[i].layout;
+    }
+
     if (b->atlas.n_uploads) {
         barriers_add(&barriers, &g->atlas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
@@ -1613,11 +1658,9 @@ static bool uploads_record(
 
 static void uploads_forget(struct wui_tk_vk_grid_state *g) {
     const struct wui_tk_gpu_build *b = &g->build;
-    g->atlas.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g->atlas.layout = g->atlas.prev_layout;
     for (int i = 0; i < b->n_images; i++) {
-        if (wui_tk_gpu_image_needs_upload(b, i)) {
-            g->images[i].layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        }
+        g->images[i].layout = g->images[i].prev_layout;
     }
 }
 
@@ -1666,7 +1709,7 @@ static void pack_grid_instances(
 
 static bool resolve_gpu_images(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, uint32_t slot_idx,
-    VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count, uint32_t max_extra_waits) {
+    wui_tk_vk_wait_list *extra_waits) {
     int count = g->build.n_gpu_images;
     if (count <= 0) {
         return true;
@@ -1729,7 +1772,9 @@ static bool resolve_gpu_images(
             entry->view = img->view;
             entry->gen = img->handle_gen;
         }
-        wui_tk_vk_queue_image_wait(ctx, idx, extra_waits, extra_wait_count, max_extra_waits);
+        if (!wui_tk_vk_queue_image_wait(ctx, idx, extra_waits)) {
+            return false;
+        }
         g->resolved_gpu_sets[k] = entry->set;
     }
     return true;
@@ -1970,7 +2015,9 @@ static void commands_record_rect(
             if (blend >= WUI_TK_GPU_BLEND_COUNT) {
                 blend = WUI_TK_GPU_BLEND_PREMUL;
             }
-            pipe_idx = PIPE_FB_BLEND + (int)blend;
+            pipe_idx = (blend == WUI_TK_GPU_BLEND_NONE && c->rclip >= 0)
+                ? PIPE_FB_BLEND_NONE_RCLIP
+                : (PIPE_FB_BLEND + (int)blend);
             is_subpx = false;
         }
 
@@ -2006,8 +2053,7 @@ static void commands_record_rect(
 wui_tk_status wui_tk_vk_grid_begin_scene(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, VkFormat format, uint32_t slot_idx,
-    uint32_t *out_total_insts, VkSemaphoreSubmitInfo *extra_waits,
-    uint32_t *extra_wait_count, uint32_t max_extra_waits) {
+    uint32_t *out_total_insts, wui_tk_vk_wait_list *extra_waits) {
     *out_total_insts = 0u;
     struct wui_tk_vk_grid_state *g = grid_state_get(ctx);
     if (!g || width == 0u || height == 0u || width > (uint32_t)INT32_MAX ||
@@ -2017,8 +2063,15 @@ wui_tk_status wui_tk_vk_grid_begin_scene(
     if (!pipelines_ensure(ctx, g, format)) {
         return WUI_TK_ERR_IO;
     }
-    long scaled = lroundf((dpr > 0.0f ? dpr : 1.0f) * 120.0f);
-    wui_tk_grid_font ui_font = { .scale_120 = scaled > 0L ? (uint32_t)scaled : 120u };
+    double safe_dpr = (isfinite(dpr) && dpr > 0.0f) ? (double)dpr : 1.0;
+    if (safe_dpr > 1024.0) {
+        safe_dpr = 1024.0;
+    }
+    uint32_t scale_120 = (uint32_t)floor(safe_dpr * 120.0 + 0.5);
+    if (scale_120 == 0u) {
+        scale_120 = 120u;
+    }
+    wui_tk_grid_font ui_font = { .scale_120 = scale_120 };
     if (!wui_tk_gpu_build_scene(
             &g->build, scene, ctx->fonts, &ui_font,
             wui_tk_vec2i_make((int32_t)width, (int32_t)height))) {
@@ -2036,7 +2089,7 @@ wui_tk_status wui_tk_vk_grid_begin_scene(
         (total_insts && !wui_tk_vk_buffer_ensure(
             ctx, &g->grid_instances[slot_idx], instance_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) ||
         !uploads_stage(ctx, g, slot_idx) ||
-        !resolve_gpu_images(ctx, g, slot_idx, extra_waits, extra_wait_count, max_extra_waits)) {
+        !resolve_gpu_images(ctx, g, slot_idx, extra_waits)) {
         wui_tk_gpu_build_abort(&g->build);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -2121,13 +2174,14 @@ static wui_tk_gpu_grid_status draw_built(
     }
     uint32_t total_insts = (uint32_t)total_u64;
     size_t instance_bytes = (size_t)total_insts * sizeof(struct grid_uber_inst);
-    VkSemaphoreSubmitInfo extra_waits[16];
-    uint32_t extra_wait_count = 0u;
+    wui_tk_vk_wait_list extra_waits;
+    wui_tk_vk_wait_list_init(&extra_waits);
     if (!textures_sync(ctx, g) ||
         (total_insts && !wui_tk_vk_buffer_ensure(
             ctx, &g->grid_instances[slot_idx], instance_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) ||
         !uploads_stage(ctx, g, slot_idx) ||
-        !resolve_gpu_images(ctx, g, slot_idx, extra_waits, &extra_wait_count, 16u)) {
+        !resolve_gpu_images(ctx, g, slot_idx, &extra_waits)) {
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_GPU_GRID_UNUSED;
     }
@@ -2138,6 +2192,7 @@ static wui_tk_gpu_grid_status draw_built(
     const wui_tk_gpu_target_desc *td = frame_drawable_desc(fb);
     if (!img->held &&
         !grid_image_acquire(ctx, g, gs, fb, td, wait_ns, observed_completed, img)) {
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_GPU_GRID_DROPPED;
     }
@@ -2145,12 +2200,19 @@ static wui_tk_gpu_grid_status draw_built(
         pipelines_ensure(ctx, g, gs->target->sc.surface_format.format);
     wui_tk_vk_frame_slot *slot = &ctx->slots[slot_idx];
     if (!pset || !frame_begin(ctx, slot)) {
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_GPU_GRID_DROPPED;
     }
-    if ((g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, slot->cmd)) ||
-        !uploads_record(ctx, g, slot->cmd, slot_idx)) {
+    if (g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, slot->cmd)) {
         (void)ctx->vk.EndCommandBuffer(slot->cmd);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        wui_tk_vk_abort_image_uploads(ctx);
+        return WUI_TK_GPU_GRID_DROPPED;
+    }
+    if (!uploads_record(ctx, g, slot->cmd, slot_idx)) {
+        (void)ctx->vk.EndCommandBuffer(slot->cmd);
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_GPU_GRID_DROPPED;
@@ -2174,8 +2236,9 @@ static wui_tk_gpu_grid_status draw_built(
     img->held = false;
     enum frame_submit_result submit = frame_submit(
         ctx, gs, slot, img->index, img->acquire, observed_completed,
-        extra_waits, extra_wait_count, stretch ? NULL : &gs->damage.unshown,
+        extra_waits.items, extra_waits.count, stretch ? NULL : &gs->damage.unshown,
         td->allow_tearing, fb->transaction, td->present);
+    wui_tk_vk_wait_list_release(&extra_waits);
     if (submit != SUBMIT_PRESENTED) {
         wui_tk_damage_add_all(&gs->damage.pending[img->index]);
     }
@@ -2214,6 +2277,7 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     if (!slot_acquire(ctx, g, resizing ? GRID_RESIZE_WAIT_NS : 0u, &slot_idx, &completed)) {
         return WUI_TK_GPU_GRID_DROPPED;
     }
+    wui_tk_gpu_collect_retirements(ctx);
     /* A partial redraw needs the image before the build, because the damage depends on the frame
      * that the image holds. Other frames build first: a frame that the GPU cannot draw then
      * returns to the CPU path without taking an image. */
@@ -2265,13 +2329,13 @@ static wui_tk_status offscreen_draw_built(
     }
     uint32_t total_insts = (uint32_t)total_u64;
     size_t instance_bytes = (size_t)total_insts * sizeof(struct grid_uber_inst);
-    VkSemaphoreSubmitInfo extra_waits[16];
-    uint32_t extra_wait_count = 0u;
+    wui_tk_vk_wait_list extra_waits;
+    wui_tk_vk_wait_list_init(&extra_waits);
     if (!textures_sync(ctx, g) ||
         (total_insts && !wui_tk_vk_buffer_ensure(
             ctx, &g->grid_instances[slot_idx], instance_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) ||
         !uploads_stage(ctx, g, slot_idx) ||
-        !resolve_gpu_images(ctx, g, slot_idx, extra_waits, &extra_wait_count, 16u) ||
+        !resolve_gpu_images(ctx, g, slot_idx, &extra_waits) ||
         !wui_tk_vk_create_image_2d(
             ctx, (uint32_t)size.x, (uint32_t)size.y, GRID_TEXEL_FORMAT,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -2279,6 +2343,7 @@ static wui_tk_status offscreen_draw_built(
         (region && !wui_tk_vk_buffer_ensure(
             ctx, previous, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) ||
         !wui_tk_vk_buffer_ensure_readback(ctx, readback, bytes)) {
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -2288,13 +2353,20 @@ static wui_tk_status offscreen_draw_built(
 
     wui_tk_vk_frame_slot *slot = &ctx->slots[slot_idx];
     if (!frame_begin(ctx, slot)) {
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_ERR_IO;
     }
     VkCommandBuffer cmd = slot->cmd;
-    if ((g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, cmd)) ||
-        !uploads_record(ctx, g, cmd, slot_idx)) {
+    if (g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, cmd)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        wui_tk_vk_abort_image_uploads(ctx);
+        return WUI_TK_ERR_IO;
+    }
+    if (!uploads_record(ctx, g, cmd, slot_idx)) {
+        (void)ctx->vk.EndCommandBuffer(cmd);
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_ERR_IO;
@@ -2343,6 +2415,7 @@ static wui_tk_status offscreen_draw_built(
     };
     ctx->vk.CmdPipelineBarrier2(cmd, &dep);
     if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
+        wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_ERR_IO;
@@ -2361,14 +2434,16 @@ static wui_tk_status offscreen_draw_built(
     };
     VkSubmitInfo2 sinfo = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = extra_wait_count,
-        .pWaitSemaphoreInfos = extra_wait_count > 0u ? extra_waits : NULL,
+        .waitSemaphoreInfoCount = extra_waits.count,
+        .pWaitSemaphoreInfos = extra_waits.count > 0u ? extra_waits.items : NULL,
         .commandBufferInfoCount = 1u,
         .pCommandBufferInfos = &cinfo,
         .signalSemaphoreInfoCount = 1u,
         .pSignalSemaphoreInfos = &sig,
     };
-    if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    wui_tk_vk_wait_list_release(&extra_waits);
+    if (submit_res != VK_SUCCESS) {
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_ERR_IO;
@@ -2489,6 +2564,7 @@ static bool present_pixels(
     }
 
     VkCommandBuffer cmd = slot->cmd;
+    VkImageLayout prev_layout = gs->pixels.layout;
     struct barriers barriers = {0};
     if (n > 0) {
         VkBufferImageCopy copies[WUI_TK_DAMAGE_MAX_RECTS];
@@ -2514,7 +2590,7 @@ static bool present_pixels(
     barriers_release(&barriers);
     if (!ok) {
         (void)ctx->vk.EndCommandBuffer(cmd);
-        gs->pixels.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        gs->pixels.layout = prev_layout;
         wui_tk_vk_abandon_image(gs->target, image_index, acq_idx, 0u);
         return false;
     }
@@ -2536,7 +2612,7 @@ static bool present_pixels(
         ctx, gs, slot, image_index, acq_idx, observed_completed,
         NULL, 0u, NULL, td->allow_tearing, fb->transaction, td->present);
     if (submit == SUBMIT_FAILED) {
-        gs->pixels.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        gs->pixels.layout = prev_layout;
         return false;
     }
     return submit == SUBMIT_PRESENTED;
@@ -2562,6 +2638,7 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     if (!slot_acquire(ctx, g, resizing ? GRID_RESIZE_WAIT_NS : 0u, &slot_idx, &completed)) {
         return WUI_TK_GPU_GRID_DROPPED;
     }
+    wui_tk_gpu_collect_retirements(ctx);
     return present_pixels(
         ctx, g, gs, slot_idx, &completed, fb, damage,
         resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS)

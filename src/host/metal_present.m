@@ -4,6 +4,7 @@
 #import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -272,7 +273,10 @@ static inline double darwin_host_time_offset_ns(uint64_t now_ns)
 static inline uint64_t darwin_host_time_ns(double seconds, double offset_ns)
 {
     double ns = seconds * 1e9 + offset_ns;
-    return seconds > 0.0 && ns > 0.0 ? (uint64_t)(ns + 0.5) : 0u;
+    if (!(seconds > 0.0) || !isfinite(ns) || ns <= 0.0 || ns >= 18446744073709551616.0) {
+        return 0u;
+    }
+    return (uint64_t)(ns + 0.5);
 }
 
 static void report_app_presented(
@@ -298,7 +302,8 @@ static void *acquire_app_metal_drawable(void *ud)
 {
     struct app_metal_acquire_state *state = ud;
     if (!state->drawable) {
-        if (!state->base_drawable || !state->base_drawable->metal_layer) {
+        if (!state->base_drawable || !state->base_drawable->metal_layer ||
+            state->pixels.x <= 0 || state->pixels.y <= 0) {
             return NULL;
         }
         CAMetalLayer *layer = (__bridge CAMetalLayer *)state->base_drawable->metal_layer;
@@ -381,6 +386,10 @@ wui_tk_grid_result wui_tk_host_metal_draw_grid(
     wui_tk_host_metal_observer_box *observer)
 {
     wui_tk_grid_result result = {0};
+    if (!renderer || !frame || !base_drawable || !base_drawable->metal_layer ||
+        pixels.x <= 0 || pixels.y <= 0) {
+        return result;
+    }
     observer_box_ref(observer);
     @autoreleasepool {
         struct app_metal_acquire_state state = {

@@ -17,6 +17,12 @@
 
 #define DBG_TIMEOUT_MS 3000
 #define DBG_TICK_MS 50
+#define DBG_MAX_IN_BUF (16u * 1024u * 1024u)
+#define DBG_MAX_OUT_BUF (64u * 1024u * 1024u)
+
+#ifndef MSG_NOSIGNAL
+#  define MSG_NOSIGNAL 0
+#endif
 
 struct dbg_pending {
     struct wui_tk_yasl_dbg_client *client;
@@ -118,21 +124,33 @@ static void client_send(
     const char *data,
     size_t len)
 {
-    if (!c || c->dead) {
+    if (!c || c->dead || (len > 0u && !data)) {
         return;
     }
     /* Moves the waiting bytes to the front when the sent prefix fills half
      * the buffer. A move copies no more bytes than it frees, so the copies
      * stay linear in the size of the reply. */
     if (c->out_off && c->out_off >= c->out_cap / 2) {
-        memmove(c->out, c->out + c->out_off, client_unsent(c));
-        c->out_len -= c->out_off;
+        size_t unsent = client_unsent(c);
+        if (unsent > 0u) {
+            memmove(c->out, c->out + c->out_off, unsent);
+        }
+        c->out_len = unsent;
         c->out_off = 0;
     }
-    if (c->out_len + len + 1 > c->out_cap) {
-        size_t cap = c->out_cap ? c->out_cap : 4096;
-        while (cap < c->out_len + len + 1) {
-            cap *= 2;
+    if (len > DBG_MAX_OUT_BUF - 1u || c->out_len > DBG_MAX_OUT_BUF - 1u - len) {
+        c->dead = true;
+        return;
+    }
+    size_t need = c->out_len + len + 1u;
+    if (need > c->out_cap) {
+        size_t cap = c->out_cap ? c->out_cap : 4096u;
+        while (cap < need) {
+            if (cap > DBG_MAX_OUT_BUF / 2u) {
+                cap = DBG_MAX_OUT_BUF;
+                break;
+            }
+            cap *= 2u;
         }
         char *out = realloc(c->out, cap);
         if (!out) {
@@ -142,7 +160,9 @@ static void client_send(
         c->out = out;
         c->out_cap = cap;
     }
-    memcpy(c->out + c->out_len, data, len);
+    if (len > 0u) {
+        memcpy(c->out + c->out_len, data, len);
+    }
     c->out_len += len;
     c->out[c->out_len++] = '\n';
     client_flush(c);
@@ -424,7 +444,9 @@ static void client_process(struct wui_tk_yasl_dbg_client *c)
             memcpy(line, c->in, used - 1);
             line[used - 1] = '\0';
         }
-        memmove(c->in, c->in + used, c->in_len - used);
+        if (c->in_len > used) {
+            memmove(c->in, c->in + used, c->in_len - used);
+        }
         c->in_len -= used;
         if (!line) {
             c->dead = true;
@@ -446,7 +468,13 @@ static bool client_read(struct wui_tk_yasl_dbg_client *c)
 {
     for (;;) {
         if (c->in_len == c->in_cap) {
-            size_t cap = c->in_cap ? c->in_cap * 2 : 4096;
+            if (c->in_cap >= DBG_MAX_IN_BUF) {
+                return false;
+            }
+            size_t cap = c->in_cap ? c->in_cap * 2u : 4096u;
+            if (cap > DBG_MAX_IN_BUF) {
+                cap = DBG_MAX_IN_BUF;
+            }
             char *grown = realloc(c->in, cap);
             if (!grown) {
                 return false;
@@ -509,16 +537,34 @@ static void listen_ready(void *ud, int fd, short revents)
     (void)revents;
     (void)ud;
     for (;;) {
+#ifdef __linux__
+        int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
         int cfd = accept(fd, NULL, NULL);
+#endif
         if (cfd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             break;
         }
-        if (!peer_is_owner(cfd) ||
-            fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK) < 0) {
+#ifndef __linux__
+        int flags = fcntl(cfd, F_GETFL);
+        if (fcntl(cfd, F_SETFD, FD_CLOEXEC) < 0 ||
+            flags < 0 ||
+            fcntl(cfd, F_SETFL, flags | O_NONBLOCK) < 0) {
             close(cfd);
             continue;
         }
-        fcntl(cfd, F_SETFD, FD_CLOEXEC);
+#endif
+#ifdef SO_NOSIGPIPE
+        int nosigpipe = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+#endif
+        if (!peer_is_owner(cfd)) {
+            close(cfd);
+            continue;
+        }
         struct wui_tk_yasl_dbg_client *c = calloc(1, sizeof(*c));
         if (!c) {
             close(cfd);
@@ -538,6 +584,10 @@ static void listen_ready(void *ud, int fd, short revents)
 
 static int unix_socket(bool nonblock)
 {
+#ifdef __linux__
+    int type = SOCK_STREAM | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+    return socket(AF_UNIX, type, 0);
+#else
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         return -1;
@@ -551,6 +601,7 @@ static int unix_socket(bool nonblock)
         return -1;
     }
     return fd;
+#endif
 }
 
 static bool clear_stale_socket(const char *path)
@@ -593,7 +644,7 @@ bool wui_tk_yasl_debug_server_start(
     wui_tk_yasl_host *host,
     const char *path)
 {
-    if (srv.listen_fd >= 0 || !path || !*path) {
+    if (!loop || !host || srv.listen_fd >= 0 || !path || !*path) {
         return false;
     }
     if (strlen(path) >= sizeof(srv.path)) {
@@ -617,6 +668,9 @@ bool wui_tk_yasl_debug_server_start(
     if (bound < 0 || listen(fd, 8) < 0) {
         fprintf(stderr, "[debug] cannot listen on %s: %s\n", path, strerror(errno));
         close(fd);
+        if (bound == 0) {
+            unlink(path);
+        }
         return false;
     }
     int watch = yasl_loop_add_fd(loop, fd, POLLIN, listen_ready, NULL);

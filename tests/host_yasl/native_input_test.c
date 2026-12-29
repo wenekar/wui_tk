@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -621,6 +622,59 @@ static void file_paste_keeps_type_test(void)
     }
 }
 
+static void nonfinite_and_invalid_native_input_test(void)
+{
+    fresh_window();
+    struct yasl_event ptr = {
+        .type = YASL_EVENT_POINTER,
+        .action = YASL_POINTER_MOVE,
+        .x = NAN,
+        .y = 1e30,
+    };
+    wui_tk_input_mouse_event m = feed(&ptr);
+    assert(m.pos.x == 0 && m.pos.y == INT32_MAX);
+
+    struct yasl_event pen = {
+        .type = YASL_EVENT_PEN,
+        .action = YASL_PEN_MOVE,
+        .x = -1e30,
+        .y = INFINITY,
+        .pen = { .pressure = NAN, .tilt_x = NAN, .tilt_y = INFINITY },
+    };
+    m = feed(&pen);
+    assert(m.pos.x == INT32_MIN && m.pos.y == 0);
+    assert(m.pen.pressure == 0u && m.pen.tilt_x == 0 && m.pen.tilt_y == 0);
+
+    struct yasl_event comp = {
+        .type = YASL_EVENT_COMPOSITION,
+        .text = "ab",
+        .length = 2u,
+        .ime = { .begin = SIZE_MAX, .end = SIZE_MAX, .revision = 3u },
+    };
+    wui_tk_yasl_window_native_input(w, &comp);
+    wui_tk_input_event out;
+    assert(wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out));
+    assert(out.kind == WUI_TK_INPUT_KIND_IME);
+    assert(out.ime.begin == INT_MAX && out.ime.end == INT_MAX);
+    wui_tk_input_event_release(&out);
+
+    /* Key + NULL text payload with non-zero length must not dereference NULL in memcpy. */
+    struct yasl_event key = {
+        .type = YASL_EVENT_KEY,
+        .action = YASL_KEY_PRESS,
+        .key = { .key = YASL_KEY_A, .text_id = 42u },
+    };
+    wui_tk_yasl_window_native_input(w, &key);
+    struct yasl_event bad_text = {
+        .type = YASL_EVENT_TEXT,
+        .text = NULL,
+        .length = 5u,
+        .ime = { .key_id = 42u },
+    };
+    wui_tk_yasl_window_native_input(w, &bad_text);
+    assert(!wui_tk_input_queue_take(wui_tk_yasl_window_input_queue(w), &out));
+}
+
 int main(void)
 {
     drag_survives_second_button_test();
@@ -645,6 +699,7 @@ int main(void)
     iso_level3_shift_test();
     scroll_notches_test();
     scroll_vector_test();
+    nonfinite_and_invalid_native_input_test();
     if (w) {
         wui_tk_yasl_window_destroy(w);
         w = NULL;

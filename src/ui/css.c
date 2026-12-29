@@ -286,7 +286,9 @@ static bool css_token_take(css_token *tok, const char *s, size_t len) {
     if (!tok->text) {
         return false;
     }
-    memcpy(tok->text, s, len);
+    if (len > 0u) {
+        memcpy(tok->text, s, len);
+    }
     tok->text[len] = '\0';
     return true;
 }
@@ -417,6 +419,9 @@ static bool is_srgb_interpolation(const char *s, const char *end) {
 }
 
 static uint8_t css_channel_u8(float v) {
+    if (!isfinite(v)) {
+        return 0u;
+    }
     return (uint8_t)wui_tk_clamp_f(floorf(v + 0.5f), 0.0f, 255.0f);
 }
 
@@ -1299,14 +1304,20 @@ static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
 /* --- Selector compiler --- */
 
 static bool rule_add_part(css_rule *r, uint32_t offset, uint16_t length) {
+    if (r->part_count == UINT16_MAX) {
+        return false;
+    }
     if (r->part_count == r->part_cap) {
-        uint16_t cap = r->part_cap ? (uint16_t)(r->part_cap * 2u) : 4u;
-        css_sel_part *next = (css_sel_part *)realloc(r->parts, (size_t)cap * sizeof(*next));
+        uint32_t next_cap = r->part_cap ? (uint32_t)r->part_cap * 2u : 4u;
+        if (next_cap > UINT16_MAX) {
+            next_cap = UINT16_MAX;
+        }
+        css_sel_part *next = (css_sel_part *)realloc(r->parts, (size_t)next_cap * sizeof(*next));
         if (!next) {
             return false;
         }
         r->parts = next;
-        r->part_cap = cap;
+        r->part_cap = (uint16_t)next_cap;
     }
     css_sel_part *part = &r->parts[r->part_count++];
     memset(part, 0, sizeof(*part));
@@ -1316,14 +1327,20 @@ static bool rule_add_part(css_rule *r, uint32_t offset, uint16_t length) {
 }
 
 static bool rule_add_class(css_rule *r, uint32_t offset, uint16_t length) {
+    if (r->class_count == UINT16_MAX) {
+        return false;
+    }
     if (r->class_count == r->class_cap) {
-        uint16_t cap = r->class_cap ? (uint16_t)(r->class_cap * 2u) : 4u;
-        css_class_tok *next = (css_class_tok *)realloc(r->classes, (size_t)cap * sizeof(*next));
+        uint32_t next_cap = r->class_cap ? (uint32_t)r->class_cap * 2u : 4u;
+        if (next_cap > UINT16_MAX) {
+            next_cap = UINT16_MAX;
+        }
+        css_class_tok *next = (css_class_tok *)realloc(r->classes, (size_t)next_cap * sizeof(*next));
         if (!next) {
             return false;
         }
         r->classes = next;
-        r->class_cap = cap;
+        r->class_cap = (uint16_t)next_cap;
     }
     css_class_tok *tok = &r->classes[r->class_count++];
     tok->offset = offset;
@@ -1407,6 +1424,10 @@ static bool rule_compile_selector(css_rule *r, bool *supported) {
         if (i == n) break;
         size_t start = i;
         while (i < n && !css_is_space((unsigned char)s[i])) i++;
+        if (start > UINT32_MAX || i - start > UINT16_MAX) {
+            *supported = false;
+            return true;
+        }
         if (!rule_add_part(r, (uint32_t)start, (uint16_t)(i - start))) {
             return false;
         }
@@ -1605,6 +1626,10 @@ static bool rule_set_var_prop(
         return false;
     }
     if (r->var_prop_count == r->var_prop_cap) {
+        if (r->var_prop_cap > INT_MAX / 2) {
+            free(copy);
+            return false;
+        }
         int cap = r->var_prop_cap ? r->var_prop_cap * 2 : 4;
         css_var_prop *next = (css_var_prop *)realloc(r->var_props, (size_t)cap * sizeof(*next));
         if (!next) {
@@ -1677,6 +1702,11 @@ static bool sheet_set_var(
         return false;
     }
     if (sh->var_count == sh->var_cap) {
+        if (sh->var_cap > INT_MAX / 2) {
+            free(ncopy);
+            free(vcopy);
+            return false;
+        }
         int cap = sh->var_cap ? sh->var_cap * 2 : 16;
         css_var *vars = (css_var *)realloc(sh->vars, (size_t)cap * sizeof(*vars));
         if (!vars) {
@@ -1862,12 +1892,19 @@ static css_var_status expand_var_text(
 /* --- Sheet rule storage, sorting & indexing --- */
 
 static bool sheet_reserve(struct wui_tk_css_sheet_impl *sh, int extra) {
-    if (sh->rule_count + extra <= sh->rule_cap) {
+    if (extra < 0 || extra > INT_MAX - sh->rule_count) {
+        return false;
+    }
+    int needed = sh->rule_count + extra;
+    if (needed <= sh->rule_cap) {
         return true;
     }
     int cap = sh->rule_cap ? sh->rule_cap : 32;
-    while (cap < sh->rule_count + extra) {
-        cap *= 2;
+    while (cap < needed) {
+        cap = cap > INT_MAX / 2 ? needed : cap * 2;
+    }
+    if ((size_t)cap > SIZE_MAX / sizeof(css_rule)) {
+        return false;
     }
     css_rule *rules = (css_rule *)realloc(sh->rules, (size_t)cap * sizeof(*rules));
     if (!rules) {
@@ -2365,7 +2402,7 @@ static int cmp_index_entry(const void *pa, const void *pb) {
         return a->kind < b->kind ? -1 : 1;
     }
     size_t n = a->key_len < b->key_len ? a->key_len : b->key_len;
-    int c = memcmp(a->key, b->key, n);
+    int c = n > 0u ? memcmp(a->key, b->key, n) : 0;
     if (c) {
         return c;
     }
@@ -2698,7 +2735,7 @@ static bool sheet_build_index(struct wui_tk_css_sheet_impl *sh) {
                 uint32_t nb = bb ? bb->rule_count : 0u;
                 const uint32_t *ra = ba ? (rule_ids + ba->rule_start) : NULL;
                 const uint32_t *rb = bb ? (rule_ids + bb->rule_start) : NULL;
-                if (na + nb > 256u) {
+                if (na > 256u || nb > 256u - na) {
                     continue;
                 }
                 uint32_t ia = 0u, ib = 0u, mcount = 0u;

@@ -1294,13 +1294,19 @@ static inline WUI_TK_ALWAYS_INLINE void mask_blend_scaled(
         }
         const uint8_t *cov = faint ? m->faint : m->cov;
         const uint8_t *src_row = cov + (size_t)my * (size_t)cw;
+        uint32_t *row_dst = dst + (size_t)y * ds;
         uint8_t cov_exp[256];
-        int n = cw < 128 ? cw : 128;
-        for (int i = 0; i < n; i++) {
-            cov_exp[2 * i] = src_row[i];
-            cov_exp[2 * i + 1] = src_row[i];
+        int rem_dst = cell_w;
+        for (int off = 0; off < cw && rem_dst > 0; off += 128) {
+            int n = cw - off < 128 ? cw - off : 128;
+            int out_n = 2 * n < rem_dst ? 2 * n : rem_dst;
+            for (int i = 0; i < n; i++) {
+                cov_exp[2 * i] = src_row[off + i];
+                cov_exp[2 * i + 1] = src_row[off + i];
+            }
+            wui_tk_kernel_blend_any(isa, row_dst + 2 * off, cov_exp, out_n, color);
+            rem_dst -= out_n;
         }
-        wui_tk_kernel_blend_any(isa, dst + (size_t)y * ds, cov_exp, cell_w, color);
     }
 }
 
@@ -1531,62 +1537,74 @@ static inline WUI_TK_ALWAYS_INLINE void compose_double_w_body(
                 uint32_t *row_dst = d + (size_t)y * ds;
                 switch (ink->kind) {
                 case KIND_ALPHA: {
-                    const uint8_t *a = g->alpha[gy] + lo;
-                    int m = n < 128 ? n : 128;
-                    for (int i = 0; i < m; i++) {
-                        a_exp[2 * i] = a[i];
-                        a_exp[2 * i + 1] = a[i];
-                    }
-                    if (lut) {
-                        wui_tk_kernel_compose_alpha_lut(isa, row_dst, a_exp, 2 * m, lut);
-                    } else if (use_const_bg) {
-#if defined(WUI_TK_KERNEL_NEON)
-                        if (isa == WUI_TK_ISA_NEON) {
-                            wui_tk_blend_const_bg_neon(row_dst, a_exp, 2 * m, &pctx, faint);
-                        } else
-#elif defined(WUI_TK_KERNEL_X86)
-                        if (isa == WUI_TK_ISA_AVX512) {
-                            blend_const_bg_avx512_rows(
-                                row_dst, 0u, NULL, a_exp, 0, 1, 0, 2 * m, &pctx, faint);
-                        } else if (isa == WUI_TK_ISA_AVX2) {
-                            blend_const_bg_avx2_rows(
-                                row_dst, 0u, NULL, a_exp, 0, 1, 0, 2 * m, &pctx, faint);
-                        } else
-#endif
-                        {
-                            wui_tk_blend_const_bg_scalar(row_dst, a_exp, 2 * m, &pctx, faint);
+                    const uint8_t *a_row = g->alpha[gy] + lo;
+                    for (int off = 0; off < n; off += 128) {
+                        const uint8_t *a = a_row + off;
+                        uint32_t *dst_chunk = row_dst + 2 * off;
+                        int m = n - off < 128 ? n - off : 128;
+                        for (int i = 0; i < m; i++) {
+                            a_exp[2 * i] = a[i];
+                            a_exp[2 * i + 1] = a[i];
                         }
-                    } else {
-                        blend_alpha_cov(isa, c->tmp, row_dst, a_exp, 2 * m, fg, faint);
+                        if (lut) {
+                            wui_tk_kernel_compose_alpha_lut(isa, dst_chunk, a_exp, 2 * m, lut);
+                        } else if (use_const_bg) {
+#if defined(WUI_TK_KERNEL_NEON)
+                            if (isa == WUI_TK_ISA_NEON) {
+                                wui_tk_blend_const_bg_neon(dst_chunk, a_exp, 2 * m, &pctx, faint);
+                            } else
+#elif defined(WUI_TK_KERNEL_X86)
+                            if (isa == WUI_TK_ISA_AVX512) {
+                                blend_const_bg_avx512_rows(
+                                    dst_chunk, 0u, NULL, a_exp, 0, 1, 0, 2 * m, &pctx, faint);
+                            } else if (isa == WUI_TK_ISA_AVX2) {
+                                blend_const_bg_avx2_rows(
+                                    dst_chunk, 0u, NULL, a_exp, 0, 1, 0, 2 * m, &pctx, faint);
+                            } else
+#endif
+                            {
+                                wui_tk_blend_const_bg_scalar(dst_chunk, a_exp, 2 * m, &pctx, faint);
+                            }
+                        } else {
+                            blend_alpha_cov(isa, c->tmp, dst_chunk, a_exp, 2 * m, fg, faint);
+                        }
                     }
                     break;
                 }
                 case KIND_SUBPX: {
-                    const uint8_t *s = g->subpx[gy] + (size_t)lo * 3u;
-                    int m = n < 128 ? n : 128;
-                    for (int i = 0; i < m; i++) {
-                        s_exp[6 * i + 0] = s[3 * i + 0];
-                        s_exp[6 * i + 1] = s[3 * i + 1];
-                        s_exp[6 * i + 2] = s[3 * i + 2];
-                        s_exp[6 * i + 3] = s[3 * i + 0];
-                        s_exp[6 * i + 4] = s[3 * i + 1];
-                        s_exp[6 * i + 5] = s[3 * i + 2];
-                    }
-                    if (have_subpx_ch) {
-                        compose_subpx_ch_row(row_dst, s_exp, 2 * m, tr, tg, tb, bg, faint);
-                    } else {
-                        blend_subpx_cov(isa, c->tmp, row_dst, s_exp, 2 * m, fg, faint);
+                    const uint8_t *s_row = g->subpx[gy] + (size_t)lo * 3u;
+                    for (int off = 0; off < n; off += 128) {
+                        const uint8_t *s = s_row + (size_t)off * 3u;
+                        uint32_t *dst_chunk = row_dst + 2 * off;
+                        int m = n - off < 128 ? n - off : 128;
+                        for (int i = 0; i < m; i++) {
+                            s_exp[6 * i + 0] = s[3 * i + 0];
+                            s_exp[6 * i + 1] = s[3 * i + 1];
+                            s_exp[6 * i + 2] = s[3 * i + 2];
+                            s_exp[6 * i + 3] = s[3 * i + 0];
+                            s_exp[6 * i + 4] = s[3 * i + 1];
+                            s_exp[6 * i + 5] = s[3 * i + 2];
+                        }
+                        if (have_subpx_ch) {
+                            compose_subpx_ch_row(dst_chunk, s_exp, 2 * m, tr, tg, tb, bg, faint);
+                        } else {
+                            blend_subpx_cov(isa, c->tmp, dst_chunk, s_exp, 2 * m, fg, faint);
+                        }
                     }
                     break;
                 }
                 case KIND_COLOR: {
-                    const uint32_t *cpx = g->color + (size_t)gy * (size_t)g->width + lo;
-                    int m = n < 128 ? n : 128;
-                    for (int i = 0; i < m; i++) {
-                        c_exp[2 * i] = cpx[i];
-                        c_exp[2 * i + 1] = cpx[i];
+                    const uint32_t *c_row = g->color + (size_t)gy * (size_t)g->width + lo;
+                    for (int off = 0; off < n; off += 128) {
+                        const uint32_t *cpx = c_row + off;
+                        uint32_t *dst_chunk = row_dst + 2 * off;
+                        int m = n - off < 128 ? n - off : 128;
+                        for (int i = 0; i < m; i++) {
+                            c_exp[2 * i] = cpx[i];
+                            c_exp[2 * i + 1] = cpx[i];
+                        }
+                        wui_tk_kernel_compose_color(isa, dst_chunk, c_exp, 2 * m, faint);
                     }
-                    wui_tk_kernel_compose_color(isa, row_dst, c_exp, 2 * m, faint);
                     break;
                 }
                 }
@@ -1993,7 +2011,9 @@ static inline WUI_TK_ALWAYS_INLINE void cell_slow(
     } else if (sx0 >= c->x0 && sx0 + cell_w <= c->x1) {
         compose_dst = c->row + sx0;
         compose_ds = c->stride;
-    } else if (c->w->scratch) {
+    } else if (c->w->scratch && c->ch > 0 && cell_w > 0 &&
+               (size_t)cell_w <= SIZE_MAX / (size_t)c->ch &&
+               c->w->scratch_px >= (size_t)cell_w * (size_t)c->ch) {
         if (c->preserve_background) {
             int lo = wui_tk_max_i32(sx0, c->x0);
             int hi = wui_tk_min_i32(sx0 + cell_w, c->x1);
@@ -2211,6 +2231,9 @@ static bool scratch_room(struct wui_tk_raster_worker *w, size_t px) {
     if (px <= w->scratch_px) {
         return true;
     }
+    if (px > SIZE_MAX / sizeof(*w->scratch)) {
+        return false;
+    }
     uint32_t *p = (uint32_t *)realloc(w->scratch, px * sizeof(*p));
     if (!p) {
         return false;
@@ -2232,8 +2255,13 @@ static inline WUI_TK_ALWAYS_INLINE int row_body(
         ? grid->ops->line_size(grid->source, job->row)
         : WUI_TK_LINE_SINGLE;
     bool double_w = (line != WUI_TK_LINE_SINGLE);
+    if (double_w && cw > INT32_MAX / 2) {
+        return -1;
+    }
     int cell_w = double_w ? 2 * cw : cw;
     int row_cols = double_w ? (f->cols / 2 > 0 ? f->cols / 2 : (f->cols > 0 ? 1 : 0)) : f->cols;
+    int64_t area64 = (int64_t)row_cols * cell_w;
+    int area = area64 > f->width ? f->width : (int)area64;
     struct row_ctx c = {
         .w = w,
         .font = f->font,
@@ -2250,7 +2278,7 @@ static inline WUI_TK_ALWAYS_INLINE int row_body(
         .line_size = line,
         .x0 = wui_tk_max_i32(job->x0, 0),
         .x1 = wui_tk_min_i32(job->x1, f->width),
-        .area = row_cols * cell_w,
+        .area = area,
         .width = f->width,
         .run_x0 = -1,
         .run_x1 = -1,
@@ -2261,9 +2289,6 @@ static inline WUI_TK_ALWAYS_INLINE int row_body(
         .double_w = double_w,
         .preserve_background = f->preserve_background,
     };
-    if (c.area > c.width) {
-        c.area = c.width;
-    }
     if (c.x0 >= c.x1) {
         return 0;
     }
@@ -2279,9 +2304,12 @@ static inline WUI_TK_ALWAYS_INLINE int row_body(
         c1 = (int)((hi + cell_w - 1) / cell_w < row_cols
                    ? (hi + cell_w - 1) / cell_w
                    : row_cols);
-        (void)scratch_room(w, (size_t)cell_w * (size_t)f->ch);
-    } else if (double_w) {
-        (void)scratch_room(w, (size_t)cell_w * (size_t)f->ch);
+    }
+    if (!full || double_w) {
+        if ((size_t)cell_w > SIZE_MAX / (size_t)f->ch ||
+            !scratch_room(w, (size_t)cell_w * (size_t)f->ch)) {
+            return -1;
+        }
     }
     if (c0 < c1) {
         wui_tk_grid_walk_sink k = *sink;

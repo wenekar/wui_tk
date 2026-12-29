@@ -6,6 +6,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
+#include <math.h>
+
 #include <yasl/yasl.h>
 
 #include "host/yasl/gpu_surface_internal.h"
@@ -118,7 +120,10 @@ static inline double darwin_host_time_offset_ns(uint64_t now_ns)
 static inline uint64_t darwin_host_time_ns(double seconds, double offset_ns)
 {
     double ns = seconds * 1e9 + offset_ns;
-    return seconds > 0.0 && ns > 0.0 ? (uint64_t)(ns + 0.5) : 0u;
+    if (!(seconds > 0.0) || !isfinite(ns) || ns <= 0.0 || ns >= 18446744073709551616.0) {
+        return 0u;
+    }
+    return (uint64_t)(ns + 0.5);
 }
 
 /*
@@ -185,9 +190,10 @@ static void watch_presented(struct acquire_state *state)
         return;
     }
     wui_tk_yasl_observer_box *held = [ref observerBox];
+    uint64_t interval_ns = yasl_surface_frame_interval_ns(state->surface);
     struct present_report report = {
         .token = held ? wui_tk_yasl_observer_box_begin_present(held) : 0u,
-        .refresh_ns = (uint32_t)yasl_surface_frame_interval_ns(state->surface),
+        .refresh_ns = interval_ns > UINT32_MAX ? UINT32_MAX : (uint32_t)interval_ns,
         .flags = state->paced ? WUI_TK_HOST_PRESENT_VSYNC : 0u,
     };
     id<MTLDrawable> drawable = state->drawable;
@@ -231,10 +237,12 @@ bool wui_tk_yasl_gpu_draw(
         return false;
     }
     CGSize size = metal.drawableSize;
-    wui_tk_vec2i canvas = { .x = (int32_t)size.width, .y = (int32_t)size.height };
-    if (canvas.x <= 0 || canvas.y <= 0) {
+    if (!isfinite(size.width) || !isfinite(size.height) ||
+        size.width < 1.0 || size.height < 1.0 ||
+        size.width > (double)INT32_MAX || size.height > (double)INT32_MAX) {
         return false;
     }
+    wui_tk_vec2i canvas = { .x = (int32_t)size.width, .y = (int32_t)size.height };
     transaction = transaction || in_live_resize(s);
     wui_tk_yasl_window *w = s ? (wui_tk_yasl_window *)yasl_surface_get_userdata(s) : NULL;
     bool has_window = w && w->surface == s;

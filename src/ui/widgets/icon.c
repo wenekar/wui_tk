@@ -319,9 +319,31 @@ static bool icon_accessibility(
     const char *label = wui_tk_icon_label(icon);
     out->name = label[0] ? label : NULL;
     out->states |= WUI_TK_ACCESSIBILITY_STATE_READ_ONLY;
-    if (icon->state.action_id != 0) {
+    if (wui_tk_widget_is_disabled(widget)) {
+        out->states |= WUI_TK_ACCESSIBILITY_STATE_DISABLED;
+    } else if (icon->state.action_id != 0) {
         out->actions |= WUI_TK_ACCESSIBILITY_ACTION_INVOKE;
     }
+    return true;
+}
+
+static bool icon_accessibility_action(
+    wui_tk_widget *widget,
+    uint64_t node_id,
+    const wui_tk_accessibility_action_request *request) {
+    wui_tk_icon *icon = icon_of(widget);
+    if (node_id != wui_tk_widget_accessibility_id(widget) ||
+        !icon->state.action_id ||
+        wui_tk_widget_is_disabled(widget) ||
+        !request ||
+        request->action != WUI_TK_ACCESSIBILITY_ACTION_INVOKE) {
+        return false;
+    }
+    wui_tk_action act = {0};
+    act.kind = WUI_TK_ACTION_ACTIVATE;
+    act.id = icon->state.action_id;
+    act.index = -1;
+    wui_tk_widget_notify(widget, act);
     return true;
 }
 
@@ -338,7 +360,8 @@ static const wui_tk_widget_ops ICON_OPS = {
     .hit_test_px = icon_hit_test,
     .paint_px = icon_paint,
     .destroy = icon_destroy,
-    .accessibility = icon_accessibility
+    .accessibility = icon_accessibility,
+    .accessibility_action = icon_accessibility_action
 };
 
 void wui_tk_icon_init(wui_tk_icon *icon) {

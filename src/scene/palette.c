@@ -248,14 +248,17 @@ wui_tk_metrics wui_tk_metrics_default(float scale) {
     m.frame_padding_x = 10.0f;
     m.frame_padding_y = 5.0f;
     m.frame_rounding = 5.0f;
-    m.scale = (scale > 0.0f) ? scale : 1.0f;
+    m.scale = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
     return m;
 }
 
 float wui_tk_metrics_frame_height(const wui_tk_metrics *metrics) {
     wui_tk_metrics m = metrics ? *metrics : wui_tk_metrics_default(1.0f);
-    float scale = (m.scale > 0.0f) ? m.scale : 1.0f;
-    return roundf(m.body_size * scale) + 2.0f * roundf(m.frame_padding_y * scale);
+    float scale = (isfinite(m.scale) && m.scale > 0.0f) ? m.scale : 1.0f;
+    float body = isfinite(m.body_size) ? m.body_size : 13.0f;
+    float pad_y = isfinite(m.frame_padding_y) ? m.frame_padding_y : 5.0f;
+    float h = roundf(body * scale) + 2.0f * roundf(pad_y * scale);
+    return isfinite(h) ? h : 23.0f;
 }
 
 static void palette_builder_ensure_init(wui_tk_palette_builder *b) {

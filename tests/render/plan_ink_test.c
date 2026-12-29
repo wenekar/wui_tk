@@ -2,6 +2,8 @@
 #include "wui_tk/scene.h"
 
 #include <assert.h>
+#include <limits.h>
+#include <math.h>
 #include <stdint.h>
 
 static void image_op_makes_ink_test(void) {
@@ -68,9 +70,83 @@ static void text_run_ink_test(void) {
     wui_tk_scene_destroy(&scene);
 }
 
+static void nonfinite_and_shift_vote_guards_test(void) {
+    /* Non-finite float rects are ignored without UB, and fractional x+w covers ceil(x+w). */
+    wui_tk_scene scene = {0};
+    wui_tk_scene_style st = {
+        .color = wui_tk_rgba(255, 255, 255, 255),
+        .blend = WUI_TK_BLEND_ALPHA,
+        .xform = wui_tk_xform_identity(),
+    };
+    assert(wui_tk_scene_add_rect_f_px(
+               &scene, wui_tk_rect2f_make(NAN, 0.0f, 10.0f, 10.0f), &st) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_f_px(
+               &scene, wui_tk_rect2f_make(INFINITY, 0.0f, 10.0f, 10.0f), &st) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_f_px(
+               &scene, wui_tk_rect2f_make(-1e30f, -1e30f, 1e30f, 1e30f), &st) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_f_px(
+               &scene, wui_tk_rect2f_make(1.6f, 10.0f, 1.6f, 4.0f), &st) == WUI_TK_OK);
+    /* Clear PIXEL_COORDS on these ops so op_ink_rect() exercises float-bounds clamping directly. */
+    for (uint32_t i = 0u; i < scene.op_count; i++) {
+        scene.ops[i].flags &= (uint16_t)~WUI_TK_OP_FLAG_PIXEL_COORDS;
+    }
+
+    wui_tk_plan_span ink[4] = {0};
+    wui_tk_grid_plan_ui_ink(&scene, wui_tk_rect2i_make(0, 0, 40, 40), 10, 3, ink);
+    /* x=1.6, w=1.6 -> [floor(1.6)=1, ceil(3.2)=4) on row 1. */
+    assert(ink[1].x0 <= 1 && ink[1].x1 >= 4);
+
+    /* Large negative grid coordinates must not overflow int32_t row calculations. */
+    wui_tk_grid_plan_ui_ink(
+        &scene, wui_tk_rect2i_make(INT32_MIN / 2, INT32_MIN / 2, 40, 40), 10, 3, ink);
+    wui_tk_scene_destroy(&scene);
+
+    /* Many repeated blank-like row keys must not drown out a real -1 scroll shift. */
+    enum { NROWS = 48 };
+    uint64_t old_keys[NROWS];
+    uint64_t new_keys[NROWS];
+    for (int i = 0; i < NROWS; i++) {
+        old_keys[i] = 777u;
+        new_keys[i] = 777u;
+    }
+    for (int i = 0; i < 8; i++) {
+        old_keys[10 + i] = (uint64_t)(1000 + i);
+        new_keys[9 + i] = (uint64_t)(1000 + i);
+    }
+    wui_tk_plan_span old_ui[NROWS + 1] = {0};
+    wui_tk_plan_row row_ops[NROWS];
+    wui_tk_plan_move moves[NROWS];
+    wui_tk_plan_window windows[WUI_TK_GRID_PLAN_WINDOWS_MAX(NROWS)];
+    wui_tk_damage no_ui = {0};
+    wui_tk_plan_input in = {
+        .canvas = { 80, NROWS * 10 },
+        .grid = wui_tk_rect2i_make(0, 0, 80, NROWS * 10),
+        .old_keys = old_keys,
+        .new_keys = new_keys,
+        .old_ui = old_ui,
+        .ui_damage = &no_ui,
+        .rows = NROWS,
+        .ch = 10,
+    };
+    wui_tk_plan_output out = { .rows = row_ops, .moves = moves, .windows = windows };
+    wui_tk_grid_plan_frame(&in, &out);
+    assert(out.shift == -1);
+
+    /* Committing 0 rows with NULL key/reach arrays must not invoke NULL memmove UB. */
+    wui_tk_grid_surface surf;
+    wui_tk_grid_surface_init(&surf);
+    wui_tk_grid_surface_key skey = {0};
+    wui_tk_plan_span margin = {0};
+    assert(wui_tk_grid_surface_reserve(&surf, 0));
+    wui_tk_grid_surface_commit(&surf, &skey, 0, NULL, &margin, NULL);
+    assert(surf.valid && surf.rows == 0);
+    wui_tk_grid_surface_release(&surf);
+}
+
 int main(void) {
     image_op_makes_ink_test();
     blend_rect_and_clip_ink_test();
     text_run_ink_test();
+    nonfinite_and_shift_vote_guards_test();
     return 0;
 }

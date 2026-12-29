@@ -1725,6 +1725,9 @@ int32_t wui_tk_utf8_run_cells(wui_tk_str s) {
         wui_tk_str rem = wui_tk_str_from(s.data + off, s.len - off);
         size_t span = wui_tk_utf8_printable_span(rem, 0x7Fu);
         if (span > 0u) {
+            if (span > (size_t)(INT32_MAX - cells)) {
+                return INT32_MAX;
+            }
             cells += (int32_t)span;
             off += span;
             if (off >= s.len) {
@@ -1739,6 +1742,9 @@ int32_t wui_tk_utf8_run_cells(wui_tk_str s) {
             break;
         }
         off += (size_t)n;
+        if (w > 0 && w > INT32_MAX - cells) {
+            return INT32_MAX;
+        }
         cells += w;
     }
     return cells;
@@ -1806,7 +1812,7 @@ size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells)
     while (off < s.len) {
         int cells = 0;
         size_t next = wui_tk_utf8_cluster_next(s, off, &cells);
-        if (used + cells > cap_cells) {
+        if (cells > cap_cells - used) {
             break;
         }
         used += cells;

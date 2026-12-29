@@ -31,12 +31,12 @@ static VkDeviceSize bump_staging(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *
 }
 
 static bool flush_atlas_slot(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
-                             VkCommandBuffer cmd, uint64_t serial,
+                             VkCommandBuffer cmd,
                              wui_tk_vk_atlas_plane *plane) {
     if (plane->retire_pending) {
         if (plane->img.image) {
             if (!wui_tk_vk_retire_image_resources(
-                    ctx, serial,
+                    ctx, ctx->submitted_serial,
                     plane->img.image, plane->img.memory, plane->img.view, false)) {
                 return false;
             }
@@ -63,7 +63,7 @@ static bool flush_atlas_slot(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot
     if (need_create) {
         if (plane->img.image) {
             if (!wui_tk_vk_retire_image_resources(
-                    ctx, serial,
+                    ctx, ctx->submitted_serial,
                     plane->img.image, plane->img.memory, plane->img.view, false)) {
                 return false;
             }
@@ -150,19 +150,18 @@ static void commit_atlas_plane(wui_tk_vk_atlas_plane *plane) {
 }
 
 /* The pending pixels stay staged, so the next frame records the same upload again. An image
- * created for the abandoned command buffer never received its upload, so it is retired and the
- * next frame creates it again instead of sampling undefined contents. */
-static void abort_atlas_plane(wui_tk_gpu_context *ctx, uint64_t serial,
-                              wui_tk_vk_atlas_plane *plane) {
+ * created for the abandoned command buffer was never submitted to any queue, so destroy it
+ * directly instead of pinning a retirement entry on an unsubmitted serial. */
+static void abort_atlas_plane(wui_tk_gpu_context *ctx, wui_tk_vk_atlas_plane *plane) {
     if (!plane->upload_recorded && !plane->created_recorded) {
         return;
     }
     if (plane->created_recorded && plane->img.image) {
-        if (!wui_tk_vk_retire_image_resources(
-                ctx, serial, plane->img.image, plane->img.memory, plane->img.view, false)) {
-            /* No submitted work references an image created for an abandoned command buffer. */
+        if (plane->img.view) {
             ctx->vk.DestroyImageView(ctx->device, plane->img.view, NULL);
-            ctx->vk.DestroyImage(ctx->device, plane->img.image, NULL);
+        }
+        ctx->vk.DestroyImage(ctx->device, plane->img.image, NULL);
+        if (plane->img.memory) {
             ctx->vk.FreeMemory(ctx->device, plane->img.memory, NULL);
         }
         memset(&plane->img, 0, sizeof(plane->img));
@@ -206,9 +205,9 @@ static void commit_pending_uploads(wui_tk_gpu_context *ctx) {
     wui_tk_vk_commit_image_uploads(ctx);
 }
 
-static void abort_pending_uploads(wui_tk_gpu_context *ctx, uint64_t serial) {
-    abort_atlas_plane(ctx, serial, &ctx->glyph_atlas);
-    abort_atlas_plane(ctx, serial, &ctx->glyph_atlas_rgba);
+static void abort_pending_uploads(wui_tk_gpu_context *ctx) {
+    abort_atlas_plane(ctx, &ctx->glyph_atlas);
+    abort_atlas_plane(ctx, &ctx->glyph_atlas_rgba);
     wui_tk_vk_abort_image_uploads(ctx);
 }
 
@@ -323,23 +322,62 @@ static bool prepare_pending_staging(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slo
 }
 
 static bool record_pending_atlas_uploads(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
-                                         VkCommandBuffer cmd, uint64_t serial) {
-    if (!flush_atlas_slot(ctx, slot, cmd, serial, &ctx->glyph_atlas)) {
+                                         VkCommandBuffer cmd) {
+    if (!flush_atlas_slot(ctx, slot, cmd, &ctx->glyph_atlas)) {
         return false;
     }
-    return flush_atlas_slot(ctx, slot, cmd, serial, &ctx->glyph_atlas_rgba);
+    return flush_atlas_slot(ctx, slot, cmd, &ctx->glyph_atlas_rgba);
+}
+
+void wui_tk_vk_wait_list_init(wui_tk_vk_wait_list *list) {
+    list->items = list->inline_items;
+    list->count = 0u;
+    list->cap = (uint32_t)(sizeof(list->inline_items) / sizeof(list->inline_items[0]));
+}
+
+void wui_tk_vk_wait_list_release(wui_tk_vk_wait_list *list) {
+    if (list->items && list->items != list->inline_items) {
+        free(list->items);
+    }
+    list->items = list->inline_items;
+    list->count = 0u;
+    list->cap = (uint32_t)(sizeof(list->inline_items) / sizeof(list->inline_items[0]));
+}
+
+bool wui_tk_vk_wait_list_push(wui_tk_vk_wait_list *list, const VkSemaphoreSubmitInfo *info) {
+    if (list->count == list->cap) {
+        if (list->cap > UINT32_MAX / 2u) {
+            return false;
+        }
+        uint32_t next_cap = list->cap * 2u;
+        size_t next_cap_sz = next_cap;
+        if (next_cap_sz > SIZE_MAX / sizeof(*list->items)) {
+            return false;
+        }
+        VkSemaphoreSubmitInfo *next = (list->items == list->inline_items)
+            ? (VkSemaphoreSubmitInfo *)malloc(next_cap_sz * sizeof(*next))
+            : (VkSemaphoreSubmitInfo *)realloc(list->items, next_cap_sz * sizeof(*next));
+        if (!next) {
+            return false;
+        }
+        if (list->items == list->inline_items) {
+            memcpy(next, list->inline_items, (size_t)list->count * sizeof(*next));
+        }
+        list->items = next;
+        list->cap = next_cap;
+    }
+    list->items[list->count++] = *info;
+    return true;
 }
 
 /* Adds image idx's one-shot timeline wait to this submit when one is pending. */
-void wui_tk_vk_queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
-                                VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count,
-                                uint32_t max_extra_waits) {
+bool wui_tk_vk_queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
+                                wui_tk_vk_wait_list *waits) {
     wui_tk_vk_image_slot *img = &ctx->image_slots[idx];
-    if (!img->wait_pending || img->wait_recorded || img->wait_semaphore == VK_NULL_HANDLE ||
-        *extra_wait_count >= max_extra_waits) {
-        return;
+    if (!img->wait_pending || img->wait_recorded || img->wait_semaphore == VK_NULL_HANDLE) {
+        return true;
     }
-    extra_waits[(*extra_wait_count)++] = (VkSemaphoreSubmitInfo){
+    VkSemaphoreSubmitInfo wait_info = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = img->wait_semaphore,
         .value = img->wait_semaphore_value,
@@ -347,15 +385,18 @@ void wui_tk_vk_queue_image_wait(wui_tk_gpu_context *ctx, uint32_t idx,
             ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
             : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
     };
+    if (!wui_tk_vk_wait_list_push(waits, &wait_info)) {
+        return false;
+    }
     img->wait_recorded = true;
+    return true;
 }
 
 /* Populates frame slot instance, transform, and clip storage buffers and binds texture slots. */
 static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot,
                                   const wui_tk_scene *scene,
                                   uint32_t *out_instance_count,
-                                  VkSemaphoreSubmitInfo *extra_waits, uint32_t *extra_wait_count,
-                                  uint32_t max_extra_waits) {
+                                  wui_tk_vk_wait_list *extra_waits) {
     *out_instance_count = 0u;
 
     uint32_t inst_count = scene ? scene->instance_count : 0u;
@@ -431,7 +472,9 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
                     slot_locked[resolved_slot] = true;
                     slot_views[resolved_slot] = view;
                     slot_gens[resolved_slot] = ctx->image_slots[idx].handle_gen;
-                    wui_tk_vk_queue_image_wait(ctx, idx, extra_waits, extra_wait_count, max_extra_waits);
+                    if (!wui_tk_vk_queue_image_wait(ctx, idx, extra_waits)) {
+                        return false;
+                    }
                 }
             }
             patch_insts[i].easing_and_texture = wui_tk_pack_easing_and_texture(
@@ -439,8 +482,10 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
         }
     }
 
-    /* Write transform SSBO directly into mapped GPU memory without a host scratch array. */
-    size_t tf_bytes = (size_t)xform_count * sizeof(wui_tk_vk_transform_gpu);
+    /* Populate at least all 256 possible 8-bit transform/clip indices so out-of-range
+     * instance slots match CPU identity/full-clip defaults without OOB SSBO reads. */
+    uint32_t tf_slots = xform_count > 256u ? xform_count : 256u;
+    size_t tf_bytes = (size_t)tf_slots * sizeof(wui_tk_vk_transform_gpu);
     if (!wui_tk_vk_buffer_ensure(ctx, &slot->transforms, tf_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         return false;
     }
@@ -465,18 +510,30 @@ static bool prepare_scene_buffers(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot 
             .extra = { xf.dx, xf.dy, wui_tk_xform_opacity(xf), min_scale },
         };
     }
+    const wui_tk_vk_transform_gpu id_gpu = {
+        .mat = { 0.0f, 0.0f, 0.0f, 0.0f },
+        .extra = { 0.0f, 0.0f, 1.0f, 1.0f },
+    };
+    for (uint32_t i = xform_count; i < tf_slots; i++) {
+        dst_tf[i] = id_gpu;
+    }
 
     /* Upload clip rects SSBO. */
     uint32_t clip_count = (scene && scene->clip_count > 0u) ? scene->clip_count : 1u;
-    size_t clip_bytes = (size_t)clip_count * sizeof(wui_tk_clip_rect);
+    uint32_t clip_slots = clip_count > 256u ? clip_count : 256u;
+    size_t clip_bytes = (size_t)clip_slots * sizeof(wui_tk_clip_rect);
     if (!wui_tk_vk_buffer_ensure(ctx, &slot->clips, clip_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         return false;
     }
+    wui_tk_clip_rect *dst_clips = (wui_tk_clip_rect *)slot->clips.mapped;
+    const wui_tk_clip_rect full = { 0.0f, 0.0f, 32768.0f, 32768.0f };
     if (scene && scene->clip_count > 0u) {
-        memcpy(slot->clips.mapped, scene->clips, clip_bytes);
+        memcpy(dst_clips, scene->clips, (size_t)clip_count * sizeof(wui_tk_clip_rect));
     } else {
-        wui_tk_clip_rect full = { 0.0f, 0.0f, 32768.0f, 32768.0f };
-        memcpy(slot->clips.mapped, &full, sizeof(full));
+        dst_clips[0] = full;
+    }
+    for (uint32_t i = clip_count; i < clip_slots; i++) {
+        dst_clips[i] = full;
     }
 
     /* Update only bindings whose handle or generation changed since this slot's last frame. */
@@ -779,22 +836,24 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
         return WUI_TK_ERR_IO;
     }
 
-    VkSemaphoreSubmitInfo extra_waits[16];
-    uint32_t extra_wait_count = 0u;
+    wui_tk_vk_wait_list extra_waits;
+    wui_tk_vk_wait_list_init(&extra_waits);
     uint32_t px_insts = 0u;
     bool px_uploads_recorded = false;
     if (has_px) {
         wui_tk_status px_st = wui_tk_vk_grid_begin_scene(
             ctx, scene, width, height, dpr, VK_FORMAT_R8G8B8A8_UNORM, slot_idx,
-            &px_insts, extra_waits, &extra_wait_count, 16u);
+            &px_insts, &extra_waits);
         if (px_st != WUI_TK_OK) {
-            abort_pending_uploads(ctx, serial);
+            wui_tk_vk_wait_list_release(&extra_waits);
+            abort_pending_uploads(ctx);
             return px_st;
         }
     }
 
     if (ctx->vk.ResetCommandPool(ctx->device, slot->cmd_pool, 0u) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         return WUI_TK_ERR_IO;
     }
@@ -805,31 +864,34 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (ctx->vk.BeginCommandBuffer(cmd, &binfo) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         return WUI_TK_ERR_IO;
     }
 
     if (!prepare_pending_staging(ctx, slot) ||
-        !record_pending_atlas_uploads(ctx, slot, cmd, serial)) {
+        !record_pending_atlas_uploads(ctx, slot, cmd)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     uint32_t instance_count = 0u;
-    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count,
-                                            extra_waits, &extra_wait_count, 16u)) {
+    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count, &extra_waits)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     if (!record_image_slot_uploads(ctx, slot, cmd)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -837,7 +899,8 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
     if (has_px) {
         if (!wui_tk_vk_grid_record_uploads(ctx, cmd, slot_idx)) {
             (void)ctx->vk.EndCommandBuffer(cmd);
-            abort_pending_uploads(ctx, serial);
+            wui_tk_vk_wait_list_release(&extra_waits);
+            abort_pending_uploads(ctx);
             wui_tk_vk_grid_abort_scene(ctx, true);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
@@ -870,7 +933,8 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
     record_readback_host_barrier(ctx, cmd);
 
     if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&extra_waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
         return WUI_TK_ERR_IO;
     }
@@ -887,15 +951,17 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
     };
     VkSubmitInfo2 sinfo = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = extra_wait_count,
-        .pWaitSemaphoreInfos = extra_wait_count > 0u ? extra_waits : NULL,
+        .waitSemaphoreInfoCount = extra_waits.count,
+        .pWaitSemaphoreInfos = extra_waits.count > 0u ? extra_waits.items : NULL,
         .commandBufferInfoCount = 1u,
         .pCommandBufferInfos = &cinfo,
         .signalSemaphoreInfoCount = 1u,
         .pSignalSemaphoreInfos = &sig,
     };
-    if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    wui_tk_vk_wait_list_release(&extra_waits);
+    if (submit_res != VK_SUCCESS) {
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
         return WUI_TK_ERR_IO;
     }
@@ -921,6 +987,17 @@ wui_tk_status wui_tk_gpu_render_offscreen(
     uint8_t *out_rgba8, size_t out_bytes) {
     return wui_tk_gpu_render_offscreen_at(
         ctx, scene, width, height, dpr, clear, 0u, out_rgba8, out_bytes);
+}
+
+static uint32_t vk_viewport_dim_u32(float v) {
+    if (!isfinite(v) || v <= 0.0f) {
+        return 0u;
+    }
+    double d = (double)v;
+    if (d >= (double)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)d;
 }
 
 static bool vk_format_is_bgra(VkFormat fmt) {
@@ -965,8 +1042,8 @@ static wui_tk_status vk_target_render_internal(
     wui_tk_vk_timing_frame_start(target);
     wui_tk_vk_target_retire_pass(target);
 
-    uint32_t req_w = target->req_width > 0u ? target->req_width : (uint32_t)scene->viewport.width;
-    uint32_t req_h = target->req_height > 0u ? target->req_height : (uint32_t)scene->viewport.height;
+    uint32_t req_w = target->req_width > 0u ? target->req_width : vk_viewport_dim_u32(scene->viewport.width);
+    uint32_t req_h = target->req_height > 0u ? target->req_height : vk_viewport_dim_u32(scene->viewport.height);
     if (!wui_tk_vk_target_ensure_swapchain(target, req_w, req_h, target->allow_tearing, false)) {
         return WUI_TK_ERR_IO;
     }
@@ -1009,17 +1086,23 @@ static wui_tk_status vk_target_render_internal(
         return WUI_TK_ERR_IO;
     }
 
-    VkSemaphoreSubmitInfo waits[17];
-    uint32_t extra_wait_count = 0u;
+    wui_tk_vk_wait_list waits;
+    wui_tk_vk_wait_list_init(&waits);
+    VkSemaphoreSubmitInfo acq_placeholder = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    };
+    (void)wui_tk_vk_wait_list_push(&waits, &acq_placeholder);
     uint32_t px_insts = 0u;
     bool px_uploads_recorded = false;
     if (has_px) {
         wui_tk_status px_st = wui_tk_vk_grid_begin_scene(
             ctx, scene, target->sc.extent.width, target->sc.extent.height,
             dpr, target->sc.surface_format.format, slot_idx,
-            &px_insts, waits + 1, &extra_wait_count, 16u);
+            &px_insts, &waits);
         if (px_st != WUI_TK_OK) {
-            abort_pending_uploads(ctx, serial);
+            wui_tk_vk_wait_list_release(&waits);
+            abort_pending_uploads(ctx);
             return px_st;
         }
     }
@@ -1029,14 +1112,16 @@ static wui_tk_status vk_target_render_internal(
     VkResult acq_res = VK_SUCCESS;
     if (!wui_tk_vk_acquire_image(
             target, UINT64_MAX, &completed, &image_index, &acq_idx, &acq_res)) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         return WUI_TK_ERR_IO;
     }
     VkSemaphore acq_sem = target->sc.acquire_sems[acq_idx];
 
     if (ctx->vk.ResetCommandPool(ctx->device, slot->cmd_pool, 0u) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_IO;
@@ -1048,31 +1133,29 @@ static wui_tk_status vk_target_render_internal(
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (ctx->vk.BeginCommandBuffer(cmd, &binfo) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_IO;
     }
 
     if (!prepare_pending_staging(ctx, slot) ||
-        !record_pending_atlas_uploads(ctx, slot, cmd, serial)) {
+        !record_pending_atlas_uploads(ctx, slot, cmd)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
 
     uint32_t instance_count = 0u;
-    waits[0] = (VkSemaphoreSubmitInfo){
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-        .semaphore = acq_sem,
-        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-    };
-    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count,
-                                            waits + 1, &extra_wait_count, 16u)) {
+    waits.items[0].semaphore = acq_sem;
+    if (has_insts && !prepare_scene_buffers(ctx, slot, scene, &instance_count, &waits)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -1080,7 +1163,8 @@ static wui_tk_status vk_target_render_internal(
 
     if (!record_image_slot_uploads(ctx, slot, cmd)) {
         (void)ctx->vk.EndCommandBuffer(cmd);
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, false);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -1089,7 +1173,8 @@ static wui_tk_status vk_target_render_internal(
     if (has_px) {
         if (!wui_tk_vk_grid_record_uploads(ctx, cmd, slot_idx)) {
             (void)ctx->vk.EndCommandBuffer(cmd);
-            abort_pending_uploads(ctx, serial);
+            wui_tk_vk_wait_list_release(&waits);
+            abort_pending_uploads(ctx);
             wui_tk_vk_grid_abort_scene(ctx, true);
             wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
             return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -1139,7 +1224,8 @@ static wui_tk_status vk_target_render_internal(
     }
 
     if (ctx->vk.EndCommandBuffer(cmd) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_IO;
@@ -1147,7 +1233,8 @@ static wui_tk_status vk_target_render_internal(
 
     uint32_t pslot_idx = 0u;
     if (!wui_tk_vk_acquire_present_slot(target, image_index, &completed, &pslot_idx)) {
-        abort_pending_uploads(ctx, serial);
+        wui_tk_vk_wait_list_release(&waits);
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_IO;
@@ -1173,15 +1260,17 @@ static wui_tk_status vk_target_render_internal(
     };
     VkSubmitInfo2 sinfo = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = 1u + extra_wait_count,
-        .pWaitSemaphoreInfos = waits,
+        .waitSemaphoreInfoCount = waits.count,
+        .pWaitSemaphoreInfos = waits.items,
         .commandBufferInfoCount = 1u,
         .pCommandBufferInfos = &cinfo,
         .signalSemaphoreInfoCount = 2u,
         .pSignalSemaphoreInfos = sigs,
     };
-    if (ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) != VK_SUCCESS) {
-        abort_pending_uploads(ctx, serial);
+    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    wui_tk_vk_wait_list_release(&waits);
+    if (submit_res != VK_SUCCESS) {
+        abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
         return WUI_TK_ERR_IO;

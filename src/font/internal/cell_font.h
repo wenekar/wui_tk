@@ -27,7 +27,7 @@ bool wui_tk_font_prefers_emoji(uint32_t cp, uint16_t style);
 #else
 #  define WUI_TK_FONT_DEFAULT_FAMILY "JetBrainsMono Nerd Font,JetBrainsMono,JetBrains Mono,FiraCode Nerd Font Mono"
 #endif
-#define WUI_TK_FONT_PT_TO_PX(pt) ((pt) * 96 / 72)
+#define WUI_TK_FONT_PT_TO_PX(pt) ((int)(((int64_t)(pt) * 96) / 72))
 #define WUI_TK_FONT_DEFAULT_PIXEL_SIZE WUI_TK_FONT_PT_TO_PX(WUI_TK_FONT_DEFAULT_SIZE_PT)
 #define WUI_TK_FONT_RUN_MAX 32
 
@@ -61,7 +61,14 @@ static inline wui_tk_font_size wui_tk_font_size_resolve(
     const wui_tk_font_session *session,
     wui_tk_font_size size) {
     wui_tk_font_size out;
-    out.pt = size.pt > 0 ? size.pt : wui_tk_font_configured_size(session);
+    int pt = size.pt > 0 ? size.pt : wui_tk_font_configured_size(session);
+    if (pt < WUI_TK_FONT_MIN_SIZE_PT) {
+        pt = WUI_TK_FONT_MIN_SIZE_PT;
+    }
+    if (pt > WUI_TK_FONT_MAX_SIZE_PT) {
+        pt = WUI_TK_FONT_MAX_SIZE_PT;
+    }
+    out.pt = pt;
     out.scale_120 = size.scale_120 ? size.scale_120 : 120u;
     return out;
 }

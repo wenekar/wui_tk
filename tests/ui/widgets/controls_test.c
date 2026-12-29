@@ -1,10 +1,12 @@
 #include "../../../src/ui/widgets_internal.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "wui_tk/accessibility.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/view.h"
@@ -1343,6 +1345,101 @@ static void switch_on_toggle_test(void) {
     teardown(&f);
 }
 
+static void controls_ub_and_edge_guards_test(void) {
+    /* Progress rejects non-finite values and advances huge timestamps in O(1). */
+    {
+        struct fixture f;
+        wui_tk_progress p = {0};
+        wui_tk_progress_init(&p);
+        show(&f, &p.widget);
+        wui_tk_progress_set_value(&p, 0.5f);
+        assert(fabsf(wui_tk_progress_value(&p) - 0.5f) < 1e-6f);
+        wui_tk_progress_set_value(&p, NAN);
+        assert(isfinite(wui_tk_progress_value(&p)));
+        assert(wui_tk_progress_value(&p) >= 0.0f && wui_tk_progress_value(&p) <= 1.0f);
+        wui_tk_progress_set_value(&p, INFINITY);
+        assert(isfinite(wui_tk_progress_value(&p)));
+        wui_tk_progress_set_value(&p, -INFINITY);
+        assert(isfinite(wui_tk_progress_value(&p)));
+        wui_tk_progress_set_indeterminate(&p, true);
+        (void)wui_tk_surface_tick(&f.surface, 100u);
+        (void)wui_tk_surface_tick(&f.surface, 1000000000000ull);
+        (void)wui_tk_surface_tick(&f.surface, UINT64_MAX);
+        teardown(&f);
+    }
+
+    /* Slider rejects non-finite range, step, and value inputs without UB. */
+    {
+        wui_tk_slider s = {0};
+        wui_tk_slider_init(&s);
+        wui_tk_slider_set_range(&s, 0.0f, 10.0f);
+        wui_tk_slider_set_value(&s, 4.0f);
+        wui_tk_slider_set_range(&s, NAN, 10.0f);
+        wui_tk_slider_set_range(&s, 0.0f, INFINITY);
+        wui_tk_slider_set_step(&s, NAN);
+        wui_tk_slider_set_step(&s, INFINITY);
+        wui_tk_slider_set_value(&s, NAN);
+        wui_tk_slider_set_value(&s, INFINITY);
+        wui_tk_slider_set_value(&s, -INFINITY);
+        assert(isfinite(wui_tk_slider_min(&s)) && isfinite(wui_tk_slider_max(&s)));
+        assert(isfinite(wui_tk_slider_value(&s)));
+        assert(wui_tk_slider_value(&s) >= wui_tk_slider_min(&s) &&
+               wui_tk_slider_value(&s) <= wui_tk_slider_max(&s));
+        wui_tk_widget_destroy(&s.widget);
+    }
+
+    /* Spinner advances huge timestamps in O(1) without looping or UB. */
+    {
+        struct fixture f;
+        wui_tk_spinner sp = {0};
+        wui_tk_spinner_init(&sp);
+        wui_tk_spinner_set_running(&sp, true);
+        show(&f, &sp.widget);
+        (void)wui_tk_surface_tick(&f.surface, 100u);
+        (void)wui_tk_surface_tick(&f.surface, 1000000000000ull);
+        (void)wui_tk_surface_tick(&f.surface, UINT64_MAX);
+        teardown(&f);
+    }
+
+    /* Icon accessibility invoke runs when enabled and is rejected when disabled. */
+    {
+        struct fixture f;
+        wui_tk_icon icon = {0};
+        wui_tk_icon_init(&icon);
+        assert(wui_tk_icon_set_label(&icon, "Run") == WUI_TK_OK);
+        wui_tk_icon_set_action_id(&icon, 77);
+        struct mod_action_probe probe = {0};
+        show_mod_widget(&f, &icon.widget, &probe);
+        wui_tk_accessibility_action_request req = {
+            .node_id = wui_tk_widget_accessibility_id(&icon.widget),
+            .action = WUI_TK_ACCESSIBILITY_ACTION_INVOKE,
+        };
+        assert(wui_tk_accessibility_dispatch_action(&icon.widget, &req));
+        assert(probe.count == 1 && probe.last_kind == WUI_TK_ACTION_ACTIVATE && probe.last_id == 77);
+        wui_tk_widget_set_disabled(&icon.widget, true);
+        assert(!wui_tk_accessibility_dispatch_action(&icon.widget, &req));
+        assert(probe.count == 1);
+        teardown(&f);
+    }
+
+    /* Tabbar tolerates tiny viewport width and huge CSS height without signed overflow. */
+    {
+        struct fixture f;
+        wui_tk_tabbar tabbar = {0};
+        init_tabbar(&f, &tabbar);
+        wui_tk_css_sheet sheet = {0};
+        assert(wui_tk_css_parse(&sheet, WUI_TK_LIT(".tabbar { height: 100000000px; }")) == WUI_TK_OK);
+        wui_tk_surface_set_overlay_sheet(&f.surface, &sheet);
+        wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(1, 1));
+        wui_tk_surface_prepare(&f.surface);
+        wui_tk_scene scene = {0};
+        assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+        wui_tk_scene_destroy(&scene);
+        teardown(&f);
+        wui_tk_css_sheet_clear(&sheet);
+    }
+}
+
 int main(void) {
     modal_button_style_test();
     buttons_and_checkboxes_pointer_states_test();
@@ -1368,6 +1465,7 @@ int main(void) {
     icon_click_test();
     icon_press_keeps_focus_test();
     switch_on_toggle_test();
+    controls_ub_and_edge_guards_test();
     wui_tk_ui_shutdown();
     printf("control widget tests passed\n");
     return 0;

@@ -29,9 +29,10 @@ static wui_tk_color match_transparent_rgb(wui_tk_color candidate, wui_tk_color r
 
 static wui_tk_spring_desc normalize_spring_desc(const wui_tk_spring_desc *desc) {
     wui_tk_spring_desc d;
-    d.omega = (desc && desc->omega > 0.0f) ? desc->omega : 26.0f;
-    d.zeta = (desc && desc->zeta > 0.0f) ? desc->zeta : 1.0f;
-    d.settle_epsilon = (desc && desc->settle_epsilon > 0.0f) ? desc->settle_epsilon : 0.25f;
+    d.omega = (desc && isfinite(desc->omega) && desc->omega > 0.0f) ? desc->omega : 26.0f;
+    d.zeta = (desc && isfinite(desc->zeta) && desc->zeta > 0.0f) ? desc->zeta : 1.0f;
+    d.settle_epsilon = (desc && isfinite(desc->settle_epsilon) && desc->settle_epsilon > 0.0f)
+        ? desc->settle_epsilon : 0.25f;
     return d;
 }
 
@@ -185,7 +186,7 @@ bool wui_tk_spring_is_settled(const wui_tk_spring_state *state, float settle_eps
     if (!state || !state->initialized) {
         return true;
     }
-    float eps = settle_epsilon > 0.0f ? settle_epsilon : 0.25f;
+    float eps = (isfinite(settle_epsilon) && settle_epsilon > 0.0f) ? settle_epsilon : 0.25f;
     return fabsf(state->position - state->target) <= eps &&
            fabsf(state->velocity) <= eps * 4.0f;
 }
@@ -244,6 +245,12 @@ bool wui_tk_spring_step(wui_tk_spring_state *state,
         float e2 = expf(r2 * dt);
         next_x = c1 * e1 + c2 * e2;
         next_v = c1 * r1 * e1 + c2 * r2 * e2;
+    }
+
+    if (!isfinite(next_x) || !isfinite(next_v)) {
+        state->position = state->target;
+        state->velocity = 0.0f;
+        return false;
     }
 
     state->position = state->target + next_x;
@@ -408,6 +415,9 @@ enum {
 };
 
 static int8_t anim_quantize_angle_deg2(float angle_deg) {
+    if (isnan(angle_deg)) {
+        return 0;
+    }
     float steps = roundf(angle_deg * 0.5f);
     if (steps < -128.0f) {
         steps = -128.0f;
@@ -877,14 +887,23 @@ void wui_tk_ripple_start(wui_tk_ripple *r,
     r->active = true;
 
     wui_tk_vec2i end = wui_tk_rect2i_end(bounds);
-    int64_t dx1 = (int64_t)click_pos.x - bounds.x;
-    int64_t dx2 = (int64_t)end.x - click_pos.x;
-    int64_t dy1 = (int64_t)click_pos.y - bounds.y;
-    int64_t dy2 = (int64_t)end.y - click_pos.y;
-    double dx = (double)(dx1 > dx2 ? dx1 : dx2);
-    double dy = (double)(dy1 > dy2 ? dy1 : dy2);
+    int64_t dx1 = (int64_t)click_pos.x - (int64_t)bounds.x;
+    int64_t dx2 = (int64_t)end.x - (int64_t)click_pos.x;
+    int64_t dy1 = (int64_t)click_pos.y - (int64_t)bounds.y;
+    int64_t dy2 = (int64_t)end.y - (int64_t)click_pos.y;
+    int64_t adx1 = dx1 < 0 ? -dx1 : dx1;
+    int64_t adx2 = dx2 < 0 ? -dx2 : dx2;
+    int64_t ady1 = dy1 < 0 ? -dy1 : dy1;
+    int64_t ady2 = dy2 < 0 ? -dy2 : dy2;
+    double dx = (double)(adx1 > adx2 ? adx1 : adx2);
+    double dy = (double)(ady1 > ady2 ? ady1 : ady2);
     double d2 = dx * dx + dy * dy;
-    r->max_radius = d2 > 0.0 ? (int32_t)ceil(sqrt(d2)) + 4 : 4;
+    double r_ceil = d2 > 0.0 ? ceil(sqrt(d2)) : 0.0;
+    if (!isfinite(r_ceil) || r_ceil >= (double)(INT32_MAX - 4)) {
+        r->max_radius = INT32_MAX;
+    } else {
+        r->max_radius = (int32_t)r_ceil + 4;
+    }
 }
 
 bool wui_tk_ripple_eval(const wui_tk_ripple *r,
@@ -914,9 +933,16 @@ bool wui_tk_ripple_eval(const wui_tk_ripple *r,
     const float fade_from = 0.55f;
     float alpha_p = p <= fade_from
         ? 1.0f
-        : 1.0f - (p - fade_from) / (1.0f - fade_from);
+        : clamp_f(1.0f - (p - fade_from) / (1.0f - fade_from), 0.0f, 1.0f);
     if (out_radius) {
-        *out_radius = (int32_t)((float)r->max_radius * rad_p);
+        double scaled = (double)r->max_radius * (double)rad_p;
+        if (!(scaled > 0.0)) {
+            *out_radius = 0;
+        } else if (scaled >= (double)INT32_MAX) {
+            *out_radius = INT32_MAX;
+        } else {
+            *out_radius = (int32_t)scaled;
+        }
     }
     if (out_alpha) {
         *out_alpha = (uint8_t)((float)r->color.a * alpha_p + 0.5f);

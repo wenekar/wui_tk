@@ -733,22 +733,36 @@ static inline float4 grid_image_sample(
     return image.sample(bilinear, clamp(uv, float2(lo) + 0.5f, float2(hi) + 0.5f));
 }
 
+static inline float4 grid_apply_rclip(float4 src, uint blend, float rclip_cov, bool has_rclip) {
+    if (!has_rclip) {
+        return src;
+    }
+    if (blend == GRID_BLEND_MULTIPLY) {
+        return mix(float4(1.0f, 1.0f, 1.0f, 0.0f), src, rclip_cov);
+    }
+    if (blend == GRID_BLEND_NONE) {
+        return float4(src.rgb, rclip_cov);
+    }
+    return src * rclip_cov;
+}
+
 static inline float4 grid_glyph_eval(
     GridGlyphVertexOut in,
     texture2d<float, access::read> atlas,
     texture2d<float> image,
-    float rclip_cov) {
+    float rclip_cov,
+    bool has_rclip) {
     float4 c = in.color;
     if (in.mode == GRID_MODE_ALPHA) {
-        float a = c.a * atlas.read(uint2(in.uv)).a * rclip_cov;
-        return float4(c.rgb * a, a);
+        float a = c.a * atlas.read(uint2(in.uv)).a;
+        return grid_apply_rclip(float4(c.rgb * a, a), in.blend, rclip_cov, has_rclip);
     }
     float dim = (in.blend == GRID_BLEND_NONE) ? 1.0f : c.a;
     if (in.mode == GRID_MODE_SOLID || in.mode == GRID_MODE_TRIANGLE) {
-        return float4(c.rgb * dim, c.a) * rclip_cov;
+        return grid_apply_rclip(float4(c.rgb * dim, c.a), in.blend, rclip_cov, has_rclip);
     }
     if (in.mode == GRID_MODE_COLOR) {
-        return atlas.read(uint2(in.uv)) * (dim * rclip_cov);
+        return grid_apply_rclip(atlas.read(uint2(in.uv)) * dim, in.blend, rclip_cov, has_rclip);
     }
     if (in.mode == GRID_MODE_IMAGE || in.mode == GRID_MODE_IMAGE_LINEAR) {
         float cov = grid_image_corner_cov(in.local_px, in.box_size, as_type<float>(in.extra0));
@@ -756,8 +770,8 @@ static inline float4 grid_glyph_eval(
             discard_fragment();
         }
         float4 t = grid_image_sample(image, in.uv, in.mode == GRID_MODE_IMAGE_LINEAR, in.uv_rect);
-        float a = t.a * c.a * cov * rclip_cov;
-        return float4(t.rgb * c.rgb * (dim * cov * rclip_cov), a);
+        float a = t.a * c.a * cov;
+        return grid_apply_rclip(float4(t.rgb * c.rgb * (dim * cov), a), in.blend, rclip_cov, has_rclip);
     }
     if (in.mode == GRID_MODE_GPU_IMAGE || in.mode == GRID_MODE_GPU_IMAGE_LINEAR) {
         float cov = grid_image_corner_cov(in.local_px, in.box_size, as_type<float>(in.extra0));
@@ -780,7 +794,7 @@ static inline float4 grid_glyph_eval(
             discard_fragment();
         }
         float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
-        return float4(t.rgb * c.rgb * dim_a, a) * rclip_cov;
+        return grid_apply_rclip(float4(t.rgb * c.rgb * dim_a, a), in.blend, rclip_cov, has_rclip);
     }
     if (in.mode == GRID_MODE_LINE) {
         float half_w = as_type<float>(in.extra0);
@@ -794,7 +808,7 @@ static inline float4 grid_glyph_eval(
             discard_fragment();
         }
         float dim_a = (in.blend == GRID_BLEND_NONE) ? 1.0f : a;
-        return float4(c.rgb * dim_a, a) * rclip_cov;
+        return grid_apply_rclip(float4(c.rgb * dim_a, a), in.blend, rclip_cov, has_rclip);
     }
     float t;
     if (in.mode == GRID_MODE_RADIAL_GRAD) {
@@ -812,14 +826,14 @@ static inline float4 grid_glyph_eval(
         discard_fragment();
     }
     float dim_g = (in.blend == GRID_BLEND_NONE) ? 1.0f : g.a;
-    return float4(g.rgb * dim_g, g.a) * rclip_cov;
+    return grid_apply_rclip(float4(g.rgb * dim_g, g.a), in.blend, rclip_cov, has_rclip);
 }
 
 fragment float4 grid_glyph_fragment(
     GridGlyphVertexOut in [[stage_in]],
     texture2d<float, access::read> atlas [[texture(0)]],
     texture2d<float> image [[texture(1)]]) {
-    return grid_glyph_eval(in, atlas, image, 1.0f);
+    return grid_glyph_eval(in, atlas, image, 1.0f, false);
 }
 
 fragment float4 grid_glyph_rclip_fragment(
@@ -831,7 +845,7 @@ fragment float4 grid_glyph_rclip_fragment(
     if (rclip_cov <= 0.0f) {
         discard_fragment();
     }
-    return grid_glyph_eval(in, atlas, image, rclip_cov);
+    return grid_glyph_eval(in, atlas, image, rclip_cov, true);
 }
 
 struct GridShapeInstance {

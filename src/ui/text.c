@@ -108,11 +108,14 @@ void wui_tk_ui_font_resolve(
         line_h = 1;
     }
     float em = metrics.line_height_px;
-    if (normal && fabsf(em - roundf(em)) < 1e-3f && (line_h - (int32_t)roundf(em)) % 2 != 0) {
-        /* Text runs put half of the leading above the em box and round that to a whole device
-         * pixel, so an odd leading would move the capitals by half a pixel depending on where
-         * the line starts. */
-        line_h++;
+    if (normal && isfinite(em) && fabsf(em - roundf(em)) < 1e-3f) {
+        int32_t em_px = wui_tk_css_float_to_int(roundf(em), true);
+        if (((int64_t)line_h - em_px) % 2 != 0 && line_h < INT32_MAX) {
+            /* Text runs put half of the leading above the em box and round that to a whole device
+             * pixel, so an odd leading would move the capitals by half a pixel depending on where
+             * the line starts. */
+            line_h++;
+        }
     }
     uint64_t epoch = wui_tk_ui_font_epoch(session);
 
@@ -167,6 +170,9 @@ void wui_tk_widget_font(
  * feed without a carriage return before it, as the session text helpers measure caret
  * positions; for cell metrics, the whole text, as cell-grid text draws it on one row. */
 static wui_tk_str first_line(const wui_tk_ui_font *font, wui_tk_str text) {
+    if (!text.data) {
+        return wui_tk_str_from(NULL, 0u);
+    }
     if (!font->session) {
         return text;
     }
@@ -221,7 +227,11 @@ float wui_tk_ui_text_advance(const wui_tk_ui_font *font, wui_tk_str text) {
 
 int32_t wui_tk_ui_text_width(const wui_tk_ui_font *font, wui_tk_str text) {
     if (!font->session) {
-        return (int32_t)wui_tk_ui_text_advance(font, text);
+        text = first_line(font, text);
+        if (text.len == 0u) {
+            return 0;
+        }
+        return wui_tk_sat_i32((int64_t)wui_tk_utf8_run_cells(text) * font->grid.advance);
     }
     return px_up(wui_tk_ui_text_advance(font, text));
 }
@@ -314,15 +324,25 @@ size_t wui_tk_ui_text_offset_at(const wui_tk_ui_font *font, wui_tk_str text, int
 int32_t wui_tk_ui_text_center_y_offset(
     const wui_tk_ui_font *font, int32_t y, int32_t h, bool half_up, float *acenter_y_offset) {
     if (font->session) {
-        float ideal_rel = (float)h * 0.5f - font->cap_y;
-        int64_t rel = (int64_t)lroundf(ideal_rel);
+        double ideal_rel = (double)h * 0.5 - (double)font->cap_y;
+        int64_t rel = 0;
+        if (isfinite(ideal_rel)) {
+            const double limit = (double)INT32_MAX * 2.0;
+            if (ideal_rel >= limit) {
+                rel = (int64_t)INT32_MAX * 2;
+            } else if (ideal_rel <= -limit) {
+                rel = -(int64_t)INT32_MAX * 2;
+            } else {
+                rel = (int64_t)llround(ideal_rel);
+            }
+        }
         /* Rounding the cap center must not move a line that fits the span out of it. */
         if (h >= font->line_h) {
             int64_t last = (int64_t)h - font->line_h;
             rel = rel < 0 ? 0 : (rel > last ? last : rel);
         }
         if (acenter_y_offset) {
-            float offset = ideal_rel - (float)rel;
+            float offset = (float)(ideal_rel - (double)rel);
             *acenter_y_offset = isfinite(offset) ? offset : 0.0f;
         }
         return wui_tk_sat_i32((int64_t)y + rel);

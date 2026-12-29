@@ -897,13 +897,14 @@ static void write_op(
             wui_tk_json_key(j, "alpha");
             wui_tk_json_int(j, op->opacity);
         }
-        if ((int32_t)op->corner_radii[0]) {
+        int32_t radius = wui_tk_css_float_to_int(op->corner_radii[0], false);
+        if (radius) {
             wui_tk_json_key(j, "radius");
-            wui_tk_json_int(j, (int32_t)op->corner_radii[0]);
+            wui_tk_json_int(j, radius);
         }
         if (op->kind == WUI_TK_OP_SHADOW) {
             wui_tk_json_key(j, "blur");
-            wui_tk_json_int(j, (int32_t)op->stroke_width);
+            wui_tk_json_int(j, wui_tk_css_float_to_int(op->stroke_width, false));
         }
         break;
     }
@@ -1090,7 +1091,7 @@ static bool text_surface(
     wui_tk_rect2i box,
     wui_tk_rect2i *out) {
     const wui_tk_scene *s = view->scene;
-    int32_t row_max = box.height * 3;
+    int64_t row_max = (int64_t)box.height * 3;
     bool found = false;
     for (int pass = 0; pass < 2 && !found; pass++) {
         for (int32_t i = 0; parts && i < parts->n; i++) {
@@ -1181,9 +1182,10 @@ int32_t wui_tk_debug_lint_scene(
 
         wui_tk_rect2i surface = {0};
         if (text_surface(view, i, owner, &parts, box, &surface)) {
-            int32_t top = box.y - surface.y;
-            int32_t bottom = wui_tk_rect2i_end(surface).y - wui_tk_rect2i_end(box).y;
-            if (abs(top - bottom) > v_center_limit) {
+            int64_t top = (int64_t)box.y - surface.y;
+            int64_t bottom = (int64_t)wui_tk_rect2i_end(surface).y - wui_tk_rect2i_end(box).y;
+            int64_t diff = top - bottom;
+            if (llabs((long long)diff) > v_center_limit) {
                 n = push_lint(out, cap, n, (wui_tk_debug_lint){
                     .kind = WUI_TK_DEBUG_LINT_V_CENTER,
                     .op = i,
@@ -1191,12 +1193,12 @@ int32_t wui_tk_debug_lint_scene(
                     .owner = owner,
                     .text_box = box,
                     .surface = surface,
-                    .offset = (top - bottom) / 2,
+                    .offset = wui_tk_sat_i32(diff / 2),
                 });
             }
-            int32_t over_r = wui_tk_rect2i_end(box).x - wui_tk_rect2i_end(surface).x;
-            int32_t over_l = surface.x - box.x;
-            int32_t over = over_r > over_l ? over_r : over_l;
+            int64_t over_r = (int64_t)wui_tk_rect2i_end(box).x - wui_tk_rect2i_end(surface).x;
+            int64_t over_l = (int64_t)surface.x - box.x;
+            int64_t over = over_r > over_l ? over_r : over_l;
             if (over > 0) {
                 n = push_lint(out, cap, n, (wui_tk_debug_lint){
                     .kind = WUI_TK_DEBUG_LINT_OVERFLOW,
@@ -1205,7 +1207,7 @@ int32_t wui_tk_debug_lint_scene(
                     .owner = owner,
                     .text_box = box,
                     .surface = surface,
-                    .offset = over,
+                    .offset = wui_tk_sat_i32(over),
                 });
             }
         }
@@ -1220,11 +1222,11 @@ int32_t wui_tk_debug_lint_scene(
             wui_tk_rect2i ov = wui_tk_rect2i_intersect(
                 pb, wui_tk_rect2i_make(INT_MIN / 2, box.y, INT_MAX, box.height));
             int32_t min_h = pb.height < box.height ? pb.height : box.height;
-            if (ov.height * 2 < min_h) {
+            if ((int64_t)ov.height * 2 < min_h) {
                 continue;
             }
-            int32_t d2 = (2 * box.y + box.height) - (2 * pb.y + pb.height);
-            if (abs(d2) > 2) {
+            int64_t d2 = (2 * (int64_t)box.y + box.height) - (2 * (int64_t)pb.y + pb.height);
+            if (llabs((long long)d2) > 2) {
                 n = push_lint(out, cap, n, (wui_tk_debug_lint){
                     .kind = WUI_TK_DEBUG_LINT_ROW,
                     .op = i,
@@ -1232,7 +1234,7 @@ int32_t wui_tk_debug_lint_scene(
                     .owner = owner,
                     .text_box = box,
                     .surface = pb,
-                    .offset = d2 / 2,
+                    .offset = wui_tk_sat_i32(d2 / 2),
                 });
             }
             break;
@@ -1394,10 +1396,10 @@ static void ov_box(
     wui_tk_insets2i m = wui_tk_css_resolve_insets(
         w->style.margin, basis, &w->style_scale, true);
     wui_tk_rect2i outer = wui_tk_rect2i_make(
-        w->bounds.x - m.left,
-        w->bounds.y - m.top,
-        w->bounds.width + m.left + m.right,
-        w->bounds.height + m.top + m.bottom);
+        wui_tk_sat_i32((int64_t)w->bounds.x - m.left),
+        wui_tk_sat_i32((int64_t)w->bounds.y - m.top),
+        wui_tk_sat_i32((int64_t)w->bounds.width + m.left + m.right),
+        wui_tk_sat_i32((int64_t)w->bounds.height + m.top + m.bottom));
     wui_tk_rect2i content = widget_content(w, parts);
     ov_band(o, outer, w->bounds, OV_MARGIN, OV_BAND_ALPHA);
     ov_band(o, w->bounds, content, OV_PADDING, OV_BAND_ALPHA);
@@ -1439,16 +1441,16 @@ static void ov_label(
     wui_tk_rect2i box = wui_tk_rect2i_make(
         anchor.x,
         wui_tk_rect2i_end(anchor).y,
-        len * style.advance,
+        wui_tk_sat_i32((int64_t)len * style.advance),
         style.cell_h);
-    if (box.y + box.height > view_size.y) {
-        box.y = anchor.y - box.height;
+    if ((int64_t)box.y + box.height > view_size.y) {
+        box.y = wui_tk_sat_i32((int64_t)anchor.y - box.height);
     }
     if (box.y < 0) {
         box.y = 0;
     }
-    if (box.x + box.width > view_size.x) {
-        box.x = view_size.x - box.width;
+    if ((int64_t)box.x + box.width > view_size.x) {
+        box.x = wui_tk_sat_i32((int64_t)view_size.x - box.width);
     }
     if (box.x < 0) {
         box.x = 0;
@@ -1516,7 +1518,7 @@ bool wui_tk_debug_overlay_append(
 
     for (int32_t i = 0; i < n_lint; i++) {
         ov_outline(&o, found[i].surface, OV_LINT, 110u, o.line);
-        ov_outline(&o, found[i].text_box, OV_LINT, 230u, 2 * o.line);
+        ov_outline(&o, found[i].text_box, OV_LINT, 230u, wui_tk_sat_i32((int64_t)2 * o.line));
     }
     free(found);
 
@@ -1551,7 +1553,7 @@ bool wui_tk_debug_overlay_append(
                 ov_outline(&o, p->rect, OV_PART, 120u, o.line);
             }
             if (hovered) {
-                ov_outline(&o, hovered->rect, OV_PART, 255u, 2 * o.line);
+                ov_outline(&o, hovered->rect, OV_PART, 255u, wui_tk_sat_i32((int64_t)2 * o.line));
             }
         }
         ov_outline(&o, focus->bounds, 0xFFFFFFu, 230u, o.line);

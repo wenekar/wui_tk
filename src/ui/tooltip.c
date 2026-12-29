@@ -104,11 +104,14 @@ static wui_tk_widget *tooltip_find_owner(wui_tk_surface *surface, const char **a
 
 static bool tooltip_text_equals(const struct wui_tk_surface_tooltip *tip, const char *text) {
     size_t len = strlen(text);
-    return len == tip->len && memcmp(tip->text, text, len) == 0;
+    return len == tip->len && (len == 0u || (tip->text != NULL && memcmp(tip->text, text, len) == 0));
 }
 
 static bool tooltip_store_text(struct wui_tk_surface_tooltip *tip, const char *text) {
     size_t len = strlen(text);
+    if (len == SIZE_MAX) {
+        return false;
+    }
     if (len >= tip->cap) {
         size_t cap = tip->cap ? tip->cap : 64u;
         while (cap <= len) {

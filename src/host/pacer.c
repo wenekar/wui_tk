@@ -63,6 +63,10 @@ static uint64_t max_u64(uint64_t a, uint64_t b) {
     return a > b ? a : b;
 }
 
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
 static int64_t miss_margin(int64_t refresh_ns) {
     return max_i64(refresh_ns / 16, MISS_MARGIN_MIN_NS);
 }
@@ -149,8 +153,11 @@ static uint64_t work_estimate(const wui_tk_pacer_state *st) {
 
 /* Two 1 s buckets retain the smallest presented - end latency of the last 1 to 2 s. */
 static uint64_t note_latch(wui_tk_pacer_state *st, uint64_t at_ns, uint64_t latency_ns) {
-    if (st->latch_start_ns == 0u || at_ns >= st->latch_start_ns + LATCH_BUCKET_NS) {
-        bool adjacent = st->latch_start_ns != 0u && at_ns < st->latch_start_ns + 2u * LATCH_BUCKET_NS;
+    if (st->latch_start_ns == 0u ||
+        (at_ns >= st->latch_start_ns && at_ns - st->latch_start_ns >= LATCH_BUCKET_NS)) {
+        bool adjacent = st->latch_start_ns != 0u &&
+                        at_ns >= st->latch_start_ns &&
+                        at_ns - st->latch_start_ns < 2u * LATCH_BUCKET_NS;
         st->latch_prev_min_ns = adjacent ? st->latch_min_ns : UINT64_MAX;
         st->latch_start_ns = at_ns;
         st->latch_min_ns = latency_ns;
@@ -173,7 +180,8 @@ static void note_allowance(wui_tk_pacer_state *st, const wui_tk_host_pacer_sampl
     if (s->target_ns != 0u) {
         int64_t late_ns = variable ? max_i64(VARIABLE_LATE_MIN_NS, refresh_ns / 8)
                                    : refresh_ns / 2;
-        if ((int64_t)s->presented_ns - (int64_t)s->target_ns > late_ns) {
+        if (s->presented_ns > s->target_ns &&
+            s->presented_ns - s->target_ns > (uint64_t)late_ns) {
             /* A frame already planned before an earlier miss was handled can miss simply because
              * that earlier frame occupied its FIFO slot. Let the in-flight queue drain without
              * ratcheting the allowance again or double-skipping refresh slots. */
@@ -190,10 +198,20 @@ static void note_allowance(wui_tk_pacer_state *st, const wui_tk_host_pacer_sampl
                 /* Under a fixed rate the frame missed the refresh at its target, so the allowance
                  * exceeds target - end; under a variable rate the display refreshed when the frame
                  * was ready, so it exceeds presented - end. */
-                int64_t exceeded = variable ? (int64_t)s->presented_ns - (int64_t)end_ns
-                                            : (int64_t)s->target_ns - (int64_t)end_ns;
-                st->allow_ns = min_i64(max_i64(st->allow_ns, exceeded + miss_margin(refresh_ns)),
-                                       ALLOW_MAX_REFRESHES * refresh_ns);
+                uint64_t ref_ns = variable ? s->presented_ns : s->target_ns;
+                uint64_t max_allow = (uint64_t)(ALLOW_MAX_REFRESHES * refresh_ns);
+                uint64_t margin = (uint64_t)miss_margin(refresh_ns);
+                int64_t cand = st->allow_ns;
+                if (ref_ns >= end_ns) {
+                    uint64_t exceeded = ref_ns - end_ns;
+                    uint64_t raised = exceeded >= max_allow || exceeded > max_allow - margin
+                        ? max_allow
+                        : exceeded + margin;
+                    cand = (int64_t)raised;
+                } else if (end_ns - ref_ns < margin) {
+                    cand = (int64_t)(margin - (end_ns - ref_ns));
+                }
+                st->allow_ns = min_i64(max_i64(st->allow_ns, cand), (int64_t)max_allow);
             }
             if (st->fast_probe_steps > 0u && st->allow_ns > prev_allow &&
                 st->allow_ns > refresh_ns) {
@@ -212,7 +230,7 @@ static void note_allowance(wui_tk_pacer_state *st, const wui_tk_host_pacer_sampl
                     if (queued_ns > cap_ns) {
                         queued_ns = cap_ns;
                     }
-                    uint64_t drain_end = s->presented_ns + queued_ns;
+                    uint64_t drain_end = sat_add_u64(s->presented_ns, queued_ns);
                     if (drain_end > st->last_target_ns) {
                         st->last_target_ns = drain_end;
                     }
@@ -255,7 +273,9 @@ static void note_allowance(wui_tk_pacer_state *st, const wui_tk_host_pacer_sampl
     bool due = fast ? st->hits >= PROBE_FAST_HITS && st->hits % PROBE_FAST_EVERY == 0u
                     : st->hits >= PROBE_HITS;
     uint64_t quiet_ns = fast ? (PROBE_FAST_QUIET_NS << st->fast_probe_backoff) : PROBE_QUIET_NS;
-    if (due && (st->last_miss_ns == 0u || s->presented_ns >= st->last_miss_ns + quiet_ns)) {
+    if (due && (st->last_miss_ns == 0u ||
+                (s->presented_ns >= st->last_miss_ns &&
+                 s->presented_ns - st->last_miss_ns >= quiet_ns))) {
         if (fast) {
             st->allow_ns = max_i64(st->allow_ns - miss_margin(refresh_ns), ALLOW_FLOOR_NS);
             if (st->fast_probe_steps < UINT8_MAX) {
@@ -332,12 +352,17 @@ static uint64_t grid_at_or_after(uint64_t phase_ns, uint64_t refresh_ns, uint64_
     if (at_ns <= phase_ns) {
         return phase_ns - ((phase_ns - at_ns) / refresh_ns) * refresh_ns;
     }
-    return phase_ns + ((at_ns - phase_ns + refresh_ns - 1u) / refresh_ns) * refresh_ns;
+    uint64_t delta = at_ns - phase_ns;
+    uint64_t steps = delta / refresh_ns + ((delta % refresh_ns) != 0u ? 1u : 0u);
+    if (steps > (UINT64_MAX - phase_ns) / refresh_ns) {
+        return UINT64_MAX;
+    }
+    return phase_ns + steps * refresh_ns;
 }
 
 /* The host loops wait in whole milliseconds, so a shorter wait starts the frame at once. */
 static uint64_t start_or_now(uint64_t start_ns, uint64_t now_ns) {
-    return start_ns < now_ns + START_NOW_NS ? now_ns : start_ns;
+    return start_ns >= now_ns && start_ns - now_ns >= START_NOW_NS ? start_ns : now_ns;
 }
 
 void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns, uint32_t kind,
@@ -363,14 +388,15 @@ void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns, uint32_t 
         return;
     }
 
-    if (st->phase_ns == 0u || now_ns > st->phase_ns + PHASE_MAX_AGE_NS) {
+    if (st->phase_ns == 0u ||
+        (now_ns > st->phase_ns && now_ns - st->phase_ns > PHASE_MAX_AGE_NS)) {
         uint64_t refresh_ns = st->hint_ns;
         if (refresh_ns == 0u) {
             refresh_ns = st->refresh_ns != 0u ? st->refresh_ns : DEFAULT_REFRESH_NS;
         }
         uint64_t start_ns = now_ns;
         if (st->last_start_ns != 0u) {
-            start_ns = max_u64(start_ns, st->last_start_ns + refresh_ns);
+            start_ns = max_u64(start_ns, sat_add_u64(st->last_start_ns, refresh_ns));
         }
         start_ns = start_or_now(start_ns, now_ns);
         st->prev_start_ns = st->last_start_ns;
@@ -384,24 +410,24 @@ void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns, uint32_t 
      * shorter refresh interval than the one that raised the allowance lowers the bound. */
     int64_t allow_ns = min_i64(st->allow_ns, ALLOW_MAX_REFRESHES * (int64_t)refresh_ns);
     uint64_t lead_ns = work_estimate(st) + (allow_ns > 0 ? (uint64_t)allow_ns : 0u);
-    uint64_t target_ns = now_ns + lead_ns;
+    uint64_t target_ns = sat_add_u64(now_ns, lead_ns);
     if (!st->variable) {
         /* Half a refresh after the previous target selects the next grid point even when a
          * newer phase sample moved the grid slightly. */
         if (st->last_target_ns != 0u) {
-            target_ns = max_u64(target_ns, st->last_target_ns + refresh_ns / 2u);
+            target_ns = max_u64(target_ns, sat_add_u64(st->last_target_ns, refresh_ns / 2u));
         }
         target_ns = grid_at_or_after(st->phase_ns, refresh_ns, target_ns);
         if (caps & WUI_TK_GPU_PRESENT_CAP_TARGET) {
             aplan->flags = WUI_TK_GPU_PRESENT_NEAREST;
         }
     } else {
-        target_ns = max_u64(target_ns, st->phase_ns + refresh_ns);
+        target_ns = max_u64(target_ns, sat_add_u64(st->phase_ns, refresh_ns));
         if (st->last_target_ns != 0u) {
-            target_ns = max_u64(target_ns, st->last_target_ns + refresh_ns);
+            target_ns = max_u64(target_ns, sat_add_u64(st->last_target_ns, refresh_ns));
         }
     }
-    uint64_t start_ns = start_or_now(target_ns - lead_ns, now_ns);
+    uint64_t start_ns = start_or_now(target_ns >= lead_ns ? target_ns - lead_ns : 0u, now_ns);
     st->prev_target_ns = st->last_target_ns;
     st->prev_start_ns = st->last_start_ns;
     st->last_target_ns = target_ns;

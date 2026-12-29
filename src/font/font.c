@@ -202,11 +202,18 @@ float wui_tk_font_unit_scale(const wui_tk_font_system *sys, uint32_t role,
     return src->units_per_em > 0 ? (size / (float)src->units_per_em) : 0.0f;
 }
 
+static inline float clamp_size_px(float size_px) {
+    if (!isfinite(size_px) || !(size_px > 0.0f)) {
+        return WUI_TK_FONT_DEFAULT_SIZE_PX;
+    }
+    return size_px > 4096.0f ? 4096.0f : size_px;
+}
+
 void wui_tk_font5x7_metrics(float size_px, float dpr, wui_tk_font_metrics *out_metrics) {
     if (!out_metrics) {
         return;
     }
-    float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    float eff_size = clamp_size_px(size_px);
     float eff_dpr = clamp_dpr(dpr);
 
     int32_t cap_dev = (int32_t)lroundf(eff_size * eff_dpr * 0.72f);
@@ -286,13 +293,13 @@ bool wui_tk_font5x7_rasterize(uint32_t cp, float size_px, float dpr, uint8_t pha
 
     bool is_ascii = cp >= 0x20u && cp <= 0x7Eu;
     for (int32_t y = 0; y < cap_dev; y++) {
-        uint32_t sy = (uint32_t)((y * 7) / cap_dev);
+        uint32_t sy = (uint32_t)(((int64_t)y * 7) / cap_dev);
         if (sy > 6u) {
             sy = 6u;
         }
         uint8_t *row = out_bm->alpha + (size_t)y * (size_t)bmp_w;
         for (int32_t x = 0; x < w_dev; x++) {
-            uint32_t sx = (uint32_t)((x * 5) / w_dev);
+            uint32_t sx = (uint32_t)(((int64_t)x * 5) / w_dev);
             if (sx > 4u) {
                 sx = 4u;
             }
@@ -647,7 +654,7 @@ wui_tk_size_bucket *wui_tk_font_ensure_bucket_locked(wui_tk_font_system *sys, ui
     if (!chain) {
         return NULL;
     }
-    float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    float eff_size = clamp_size_px(size_px);
     int32_t size_key = (int32_t)lroundf(eff_size * 16.0f);
     if (size_key < 16) {
         size_key = 16;
@@ -1729,6 +1736,10 @@ wui_tk_font_generic wui_tk_font_css_generic(const char *family) {
 static size_t font_family_list_next(wui_tk_str list, size_t *pos, char *name, size_t name_cap) {
     const char *d = list.data;
     size_t n = list.len;
+    if (!d || n == 0u) {
+        *pos = n;
+        return 0u;
+    }
     size_t p = *pos;
     while (p < n) {
         while (p < n && (d[p] == ',' || font_is_space(d[p]))) {
@@ -1980,7 +1991,7 @@ typedef struct wui_tk_measure_cache {
 } wui_tk_measure_cache;
 
 static inline int32_t font_size_key_of(float size_px) {
-    float eff_size = size_px > 0.0f ? size_px : WUI_TK_FONT_DEFAULT_SIZE_PX;
+    float eff_size = clamp_size_px(size_px);
     int32_t size_key = (int32_t)lroundf(eff_size * 16.0f);
     return size_key < 16 ? 16 : size_key;
 }
@@ -2405,15 +2416,18 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
     bool italic = (desc->flags & WUI_TK_FONT_DESC_ITALIC) != 0u;
     uint32_t role = font_role_for_desc(desc, weight);
 
-    if (wui_tk_str_is_empty(desc->family_list) && !italic) {
+    wui_tk_str family_list = wui_tk_str_is_empty(desc->family_list)
+        ? wui_tk_str_from(NULL, 0u)
+        : desc->family_list;
+    if (family_list.len == 0u && !italic) {
         return role;
     }
-    if (sys->dyn_chains && desc->family_list.len < WUI_TK_FONT_FAMILY_KEY_MAX) {
+    if (sys->dyn_chains && family_list.len < WUI_TK_FONT_FAMILY_KEY_MAX) {
         uint32_t mru = sys->family_fast_mru & (WUI_TK_FONT_FAMILY_FAST_SLOTS - 1u);
         const wui_tk_font_family_fast *first = &sys->family_fast[mru];
         if (first->valid && first->weight == weight && first->italic == italic &&
-            first->fallback_role == role && first->raw_len == (uint16_t)desc->family_list.len &&
-            (first->raw_len == 0u || memcmp(first->raw, desc->family_list.data, first->raw_len) == 0)) {
+            first->fallback_role == role && first->raw_len == (uint16_t)family_list.len &&
+            (first->raw_len == 0u || memcmp(first->raw, family_list.data, first->raw_len) == 0)) {
             wui_tk_font_dyn_chain *d = &sys->dyn_chains[first->chain - WUI_TK_FONT_ROLE_COUNT];
             if (d->live) {
                 d->last_use = ++sys->dyn_clock;
@@ -2426,8 +2440,8 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
             }
             const wui_tk_font_family_fast *e = &sys->family_fast[i];
             if (e->valid && e->weight == weight && e->italic == italic &&
-                e->fallback_role == role && e->raw_len == (uint16_t)desc->family_list.len &&
-                (e->raw_len == 0u || memcmp(e->raw, desc->family_list.data, e->raw_len) == 0)) {
+                e->fallback_role == role && e->raw_len == (uint16_t)family_list.len &&
+                (e->raw_len == 0u || memcmp(e->raw, family_list.data, e->raw_len) == 0)) {
                 wui_tk_font_dyn_chain *d = &sys->dyn_chains[e->chain - WUI_TK_FONT_ROLE_COUNT];
                 if (d->live) {
                     d->last_use = ++sys->dyn_clock;
@@ -2440,7 +2454,7 @@ static uint32_t font_chain_for_desc_locked(wui_tk_font_system *sys, const wui_tk
 
     char key[WUI_TK_FONT_FAMILY_KEY_MAX];
     uint32_t entries = 0u;
-    size_t key_len = font_family_key(desc->family_list, key, sizeof(key), &entries);
+    size_t key_len = font_family_key(family_list, key, sizeof(key), &entries);
     if (key_len == 0u && !italic) {
         return role;
     }
@@ -3730,6 +3744,13 @@ static wui_tk_status font_layout_lh_locked(
             }
             double dev_x = (double)pen_x * (double)bucket_dpr;
             double q_scaled = dev_x * 4.0;
+            if (!isfinite(q_scaled)) {
+                q_scaled = 0.0;
+            } else if (q_scaled > 1e15) {
+                q_scaled = 1e15;
+            } else if (q_scaled < -1e15) {
+                q_scaled = -1e15;
+            }
             int64_t q_step = q_scaled >= 0.0
                 ? (int64_t)(q_scaled + 0.5)
                 : -(int64_t)(-q_scaled + 0.5);
@@ -4173,6 +4194,7 @@ static int32_t font_physical_px(float logical, float dpr) {
 
 static bool font_text_run_desc_valid(const wui_tk_font_text_run_desc *desc) {
     return desc->role < (uint32_t)WUI_TK_FONT_ROLE_COUNT && desc->weight <= 1000u &&
+           (desc->family.len == 0u || desc->family.data != NULL) &&
            isfinite(desc->size_px) && desc->size_px > 0.0f &&
            desc->size_px <= WUI_TK_FONT_TEXT_RUN_MAX_SIZE_PX &&
            isfinite(desc->line_height_px) && desc->line_height_px >= 0.0f &&
@@ -4979,14 +5001,25 @@ wui_tk_status wui_tk_font_fit_text_desc(
     return WUI_TK_OK;
 }
 
+static int32_t font_clamp_double_to_i32(double d) {
+    if (!isfinite(d)) {
+        return 0;
+    }
+    if (d <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
+}
+
 static int32_t font_floor_i32(float v) {
-    int32_t i = (int32_t)v;
-    return v < (float)i ? (i - 1) : i;
+    return font_clamp_double_to_i32(floor((double)v));
 }
 
 static int32_t font_ceil_i32(float v) {
-    int32_t i = (int32_t)v;
-    return v > (float)i ? (i + 1) : i;
+    return font_clamp_double_to_i32(ceil((double)v));
 }
 
 static void font_record_glyph_damage(
@@ -5037,7 +5070,8 @@ static void font_record_glyph_damage(
     int32_t y0 = font_floor_i32(world.y);
     int32_t x1 = font_ceil_i32(world.x + world.width);
     int32_t y1 = font_ceil_i32(world.y + world.height);
-    wui_tk_damage_add(damage, wui_tk_rect2i_make(x0, y0, x1 - x0, y1 - y0));
+    wui_tk_damage_add(damage, wui_tk_rect2i_make(
+        x0, y0, wui_tk_sat_i32((int64_t)x1 - x0), wui_tk_sat_i32((int64_t)y1 - y0)));
 }
 
 static wui_tk_status font_emit_shaped_glyphs_direct(

@@ -102,6 +102,15 @@ static bool merge_scroll(wui_tk_input_event *prev, const wui_tk_input_event *nex
     return true;
 }
 
+static inline bool queue_has_text_budget(const wui_tk_input_queue *q, size_t len) {
+    return q->text_bytes <= WUI_TK_TEXT_LIMIT_INPUT &&
+           len <= WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes;
+}
+
+static inline void queue_release_text_bytes(wui_tk_input_queue *q, size_t len) {
+    q->text_bytes = q->text_bytes >= len ? q->text_bytes - len : 0u;
+}
+
 static WUI_TK_INPUT_COLD wui_tk_input_push_result queue_add_slow(
     wui_tk_input_queue *q,
     const wui_tk_input_event *ev) {
@@ -112,19 +121,31 @@ static WUI_TK_INPUT_COLD wui_tk_input_push_result queue_add_slow(
     size_t add_len = 0u;
     if (kind == WUI_TK_INPUT_KIND_KEY) {
         if (ev->key.text_len) {
-            if (!ev->key.text_utf8 ||
-                ev->key.text_len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
+            if (!ev->key.text_utf8 || !queue_has_text_budget(q, ev->key.text_len)) {
                 return WUI_TK_INPUT_PUSH_DROPPED;
             }
             add_len = ev->key.text_len;
         }
     } else if (kind == WUI_TK_INPUT_KIND_PASTE || kind == WUI_TK_INPUT_KIND_DROP_FILES) {
         if (ev->paste.len) {
-            if (!ev->paste.data ||
-                ev->paste.len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
+            if (!ev->paste.data || !queue_has_text_budget(q, ev->paste.len)) {
                 return WUI_TK_INPUT_PUSH_DROPPED;
             }
             add_len = ev->paste.len;
+        }
+    } else if (kind == WUI_TK_INPUT_KIND_DROP) {
+        if (ev->drop_type.len) {
+            if (!ev->drop_type.data || !queue_has_text_budget(q, ev->drop_type.len)) {
+                return WUI_TK_INPUT_PUSH_DROPPED;
+            }
+            add_len = ev->drop_type.len;
+        }
+    } else if (kind == WUI_TK_INPUT_KIND_IME) {
+        if (ev->ime.len) {
+            if (!ev->ime.data || !queue_has_text_budget(q, ev->ime.len)) {
+                return WUI_TK_INPUT_PUSH_DROPPED;
+            }
+            add_len = ev->ime.len;
         }
     }
 
@@ -177,6 +198,8 @@ wui_tk_input_push_result wui_tk_input_queue_add(
                               kind == WUI_TK_INPUT_KIND_NONE ||
                               kind == WUI_TK_INPUT_KIND_PASTE ||
                               kind == WUI_TK_INPUT_KIND_DROP_FILES ||
+                              kind == WUI_TK_INPUT_KIND_DROP ||
+                              kind == WUI_TK_INPUT_KIND_IME ||
                               (kind == WUI_TK_INPUT_KIND_KEY && ev->key.text_len != 0u) ||
                               (kind == WUI_TK_INPUT_KIND_MOUSE && head != tail))) {
         return queue_add_slow(q, ev);
@@ -193,7 +216,7 @@ static size_t push_data(
     size_t len,
     const wui_tk_vec2i *drop_pos,
     bool file_paths) {
-    if (!q || !data || !len || len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
+    if (!q || !data || !len || !queue_has_text_budget(q, len)) {
         return 0u;
     }
     wui_tk_input_event ev = { .kind = kind };
@@ -252,7 +275,7 @@ size_t wui_tk_input_queue_push_drop(
     size_t len,
     wui_tk_vec2i pos) {
     if (!q || !mime || !mime[0] || !data || !len ||
-        len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
+        !queue_has_text_budget(q, len)) {
         return 0u;
     }
     wui_tk_input_event ev = { .kind = WUI_TK_INPUT_KIND_DROP };
@@ -306,7 +329,7 @@ size_t wui_tk_input_queue_push_ime(
     int end,
     uint64_t revision,
     bool edit) {
-    if (!q || (!data && len) || len > WUI_TK_TEXT_LIMIT_INPUT - q->text_bytes) {
+    if (!q || (!data && len) || !queue_has_text_budget(q, len)) {
         return 0u;
     }
     wui_tk_input_event ev = {
@@ -336,11 +359,19 @@ static WUI_TK_INPUT_COLD bool queue_take_slow(
     unsigned tail) {
     if (kind == WUI_TK_INPUT_KIND_PASTE || kind == WUI_TK_INPUT_KIND_DROP_FILES) {
         if (out->paste.len) {
-            q->text_bytes -= out->paste.len;
+            queue_release_text_bytes(q, out->paste.len);
+        }
+    } else if (kind == WUI_TK_INPUT_KIND_DROP) {
+        if (out->drop_type.len) {
+            queue_release_text_bytes(q, out->drop_type.len);
+        }
+    } else if (kind == WUI_TK_INPUT_KIND_IME) {
+        if (out->ime.len) {
+            queue_release_text_bytes(q, out->ime.len);
         }
     } else if (kind == WUI_TK_INPUT_KIND_KEY) {
         if (out->key.text_len) {
-            q->text_bytes -= out->key.text_len;
+            queue_release_text_bytes(q, out->key.text_len);
         }
     } else if (kind == WUI_TK_INPUT_KIND_MOUSE && head != tail &&
                out->mouse.kind == WUI_TK_PTR_SCROLL) {
@@ -396,6 +427,8 @@ bool wui_tk_input_queue_take(wui_tk_input_queue *q, wui_tk_input_event *out) {
     q->head = head;
     if (WUI_TK_INPUT_UNLIKELY(kind == WUI_TK_INPUT_KIND_PASTE ||
                               kind == WUI_TK_INPUT_KIND_DROP_FILES ||
+                              kind == WUI_TK_INPUT_KIND_DROP ||
+                              kind == WUI_TK_INPUT_KIND_IME ||
                               key_tlen != 0u ||
                               (kind == WUI_TK_INPUT_KIND_MOUSE && head != tail))) {
         return queue_take_slow(q, out, kind, head, tail);
@@ -413,6 +446,7 @@ void wui_tk_input_queue_reset(wui_tk_input_queue *q) {
     }
     q->head = 0u;
     q->tail = 0u;
+    q->text_bytes = 0u;
 }
 
 void wui_tk_input_event_release(wui_tk_input_event *ev) {

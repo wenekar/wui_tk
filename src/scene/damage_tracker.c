@@ -76,7 +76,8 @@ static int32_t damage_find_record(wui_tk_damage_tracker *t, uint64_t key, int32_
 
 /* Copies the op keys of s, which every record then refers to. Returns false without memory. */
 static bool damage_remember_ops(wui_tk_damage_tracker *t, const wui_tk_scene *s) {
-    if (!WUI_TK_GROW_I32(t->op_keys, t->op_key_cap, (int32_t)s->op_key_count)) {
+    if (s->op_key_count > (uint32_t)INT32_MAX ||
+        !WUI_TK_GROW_I32(t->op_keys, t->op_key_cap, (int32_t)s->op_key_count)) {
         return false;
     }
     if (s->op_key_count > 0u) {
@@ -164,7 +165,7 @@ static WUI_TK_DT_COLD void damage_diff_ops(
     const wui_tk_scene *scene, const wui_tk_scene_scope *sc, struct wui_tk_damage *out) {
     int32_t m = rec->key_count;
     int32_t n = sc->key_count;
-    if (m > DAMAGE_DIFF_MAX_OPS || n > DAMAGE_DIFF_MAX_OPS ||
+    if (m < 0 || n < 0 || m > DAMAGE_DIFF_MAX_OPS || n > DAMAGE_DIFF_MAX_OPS ||
         !WUI_TK_GROW_I32(t->scratch, t->scratch_cap, 6 * m + 4 * n + 4)) {
         wui_tk_damage_add(out, rec->ink);
         wui_tk_damage_add(out, sc->ink);

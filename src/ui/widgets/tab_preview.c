@@ -133,16 +133,15 @@ typedef struct horiz_fit {
 
 static horiz_fit fit_horiz(const wui_tk_tab_preview *p, const ui_tab_preview_skin *s) {
     wui_tk_vec2i be = wui_tk_insets2i_extent(s->box.border_insets);
-    int32_t chrome_w = be.x + s->pad.left + s->pad.right;
-    int32_t want = s->width - chrome_w;
-    if (want < 1) {
-        want = 1;
-    }
+    int64_t chrome_w = (int64_t)be.x + s->pad.left + s->pad.right;
+    int64_t want64 = (int64_t)s->width - chrome_w;
+    int32_t want = want64 > 1 ? wui_tk_sat_i32(want64) : 1;
     wui_tk_rect2i box = {0};
     if (!container_bounds(p, &box)) {
         return (horiz_fit){ .width = want, .max_w = want };
     }
-    int32_t max_w = box.width - chrome_w;
+    int64_t max_w64 = (int64_t)box.width - chrome_w;
+    int32_t max_w = wui_tk_sat_i32(max_w64);
     int32_t width = want < max_w ? want : max_w;
     return (horiz_fit){
         .box = box,
@@ -186,20 +185,20 @@ static preview_budget compute_budget(
         return (preview_budget){ .box = h.box };
     }
     wui_tk_vec2i be = wui_tk_insets2i_extent(s->box.border_insets);
-    int32_t title_h = be.y + s->pad.top + title_line_h(&p->widget) +
+    int64_t title_h = (int64_t)be.y + s->pad.top + title_line_h(&p->widget) +
                       s->pad.bottom;
-    int32_t avail_h = p->state.dragging ? h.box.height : hover_avail_height(p, h.box);
+    int64_t avail_h = p->state.dragging ? (int64_t)h.box.height : hover_avail_height(p, h.box);
     if (avail_h < title_h) {
         return (preview_budget){ .box = h.box };
     }
-    int32_t max_image_h = avail_h - title_h - s->gap;
+    int64_t max_image_h = avail_h - title_h - s->gap;
     if (max_image_h < 0) {
         max_image_h = 0;
     }
     return (preview_budget){
         .box = h.box,
         .width = h.width,
-        .max_height = max_image_h,
+        .max_height = wui_tk_sat_i32(max_image_h),
         .fits_title = true
     };
 }
@@ -215,18 +214,20 @@ static preview_card card_layout(
     const ui_tab_preview_skin *s) {
     int32_t cell_h = title_line_h(&p->widget);
     wui_tk_insets2i b = s->box.border_insets;
-    int32_t x = b.left + s->pad.left;
-    int32_t y = b.top + s->pad.top;
+    int64_t x = (int64_t)b.left + s->pad.left;
+    int64_t y = (int64_t)b.top + s->pad.top;
     int32_t want_w = fit_horiz(p, s).width;
     wui_tk_vec2i img = p->state.image.size;
     int32_t content_w = want_w > img.x ? want_w : img.x;
     preview_card l = {
-        .title = wui_tk_rect2i_make(x, y, content_w, cell_h)
+        .title = wui_tk_rect2i_make(wui_tk_sat_i32(x), wui_tk_sat_i32(y), content_w, cell_h)
     };
-    y += cell_h + (img.y > 0 ? s->gap : 0);
-    l.image = wui_tk_rect2i_make(x, y, img.x, img.y);
+    y += (int64_t)cell_h + (img.y > 0 ? s->gap : 0);
+    l.image = wui_tk_rect2i_make(wui_tk_sat_i32(x), wui_tk_sat_i32(y), img.x, img.y);
     y += img.y;
-    l.size = wui_tk_vec2i_make(x + content_w + s->pad.right + b.right, y + s->pad.bottom + b.bottom);
+    l.size = wui_tk_vec2i_make(
+        wui_tk_sat_i32(x + content_w + s->pad.right + b.right),
+        wui_tk_sat_i32(y + s->pad.bottom + b.bottom));
     return l;
 }
 
@@ -381,8 +382,8 @@ static wui_tk_placement cur_placement(const wui_tk_tab_preview *p) {
         ui_tab_preview_skin s = skin_of(&p->widget, true);
         wui_tk_vec2i size = card_layout(p, &s).size;
         place.kind = WUI_TK_PLACE_AT;
-        place.anchor.x = p->state.follow_pos.x - size.x / 2;
-        place.anchor.y = p->state.follow_pos.y - size.y / 2;
+        place.anchor.x = wui_tk_sat_i32((int64_t)p->state.follow_pos.x - size.x / 2);
+        place.anchor.y = wui_tk_sat_i32((int64_t)p->state.follow_pos.y - size.y / 2);
         return place;
     }
     place.kind = WUI_TK_PLACE_BELOW;
@@ -496,7 +497,8 @@ static uint64_t preview_tick(wui_tk_widget *widget, uint64_t now_ms) {
     wui_tk_tab_preview *p = preview_of(widget);
     if (!p->state.shown && !p->state.hidden_for_size && p->state.pending >= 0) {
         if (p->state.show_at == 0u) {
-            p->state.show_at = now_ms + SHOW_DELAY_MS;
+            p->state.show_at = now_ms > UINT64_MAX - SHOW_DELAY_MS
+                ? UINT64_MAX : now_ms + SHOW_DELAY_MS;
         }
         if (now_ms < p->state.show_at) {
             return p->state.show_at;
@@ -516,7 +518,8 @@ static uint64_t preview_tick(wui_tk_widget *widget, uint64_t now_ms) {
         return 0u;
     }
     if (p->state.refresh_at == 0u) {
-        p->state.refresh_at = now_ms + REFRESH_MS;
+        p->state.refresh_at = now_ms > UINT64_MAX - REFRESH_MS
+            ? UINT64_MAX : now_ms + REFRESH_MS;
     } else if (now_ms >= p->state.refresh_at) {
         enum capture_change change = CAPTURE_CHANGE_NONE;
         enum capture_result res = capture(p, p->state.index, &change);
@@ -529,7 +532,8 @@ static uint64_t preview_tick(wui_tk_widget *widget, uint64_t now_ms) {
         }
         apply_change(p, change);
         place_cur(p);
-        p->state.refresh_at = now_ms + REFRESH_MS;
+        p->state.refresh_at = now_ms > UINT64_MAX - REFRESH_MS
+            ? UINT64_MAX : now_ms + REFRESH_MS;
     }
     return p->state.refresh_at;
 }

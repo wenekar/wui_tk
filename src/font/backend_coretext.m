@@ -538,16 +538,38 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     if (has_xf) {
         bbox = CGRectApplyAffineTransform(bbox, glyph_xf);
     }
+    if (!isfinite(bbox.origin.x) || !isfinite(bbox.origin.y) ||
+        !isfinite(bbox.size.width) || !isfinite(bbox.size.height)) {
+        return false;
+    }
     CGFloat stroke_w = synth_bold ? fmax(0.5, font_size * 0.04) : 0.0;
-    int32_t pad = 1 + (synth_bold ? (int32_t)ceil(stroke_w * 0.5) : 0);
+    double pad_d = 1.0 + (synth_bold && isfinite(stroke_w) ? ceil(stroke_w * 0.5) : 0.0);
+    if (!isfinite(pad_d) || pad_d > 1024.0) {
+        return false;
+    }
+    int32_t pad = (int32_t)pad_d;
 
     CGFloat subpx = (CGFloat)(phase & 3u) * 0.25;
-    int32_t left = (int32_t)floor(bbox.origin.x + subpx) - pad;
-    int32_t bottom = (int32_t)floor(bbox.origin.y) - pad;
-    int32_t right = (int32_t)ceil(bbox.origin.x + subpx + bbox.size.width) + pad;
-    int32_t top = (int32_t)ceil(bbox.origin.y + bbox.size.height) + pad;
-    uint32_t w = (uint32_t)(right - left);
-    uint32_t h = (uint32_t)(top - bottom);
+    double left_d = floor((double)bbox.origin.x + (double)subpx) - (double)pad;
+    double bottom_d = floor((double)bbox.origin.y) - (double)pad;
+    double right_d = ceil((double)bbox.origin.x + (double)subpx + (double)bbox.size.width) + (double)pad;
+    double top_d = ceil((double)bbox.origin.y + (double)bbox.size.height) + (double)pad;
+    if (!isfinite(left_d) || !isfinite(bottom_d) || !isfinite(right_d) || !isfinite(top_d) ||
+        left_d < (double)INT32_MIN || right_d > (double)INT32_MAX ||
+        bottom_d < (double)INT32_MIN || top_d > (double)INT32_MAX) {
+        return false;
+    }
+    int32_t left = (int32_t)left_d;
+    int32_t bottom = (int32_t)bottom_d;
+    int32_t right = (int32_t)right_d;
+    int32_t top = (int32_t)top_d;
+    int64_t bw = (int64_t)right - (int64_t)left;
+    int64_t bh = (int64_t)top - (int64_t)bottom;
+    if (bw <= 0 || bh <= 0 || bw > 16384 || bh > 16384) {
+        return false;
+    }
+    uint32_t w = (uint32_t)bw;
+    uint32_t h = (uint32_t)bh;
 
     if (!wui_tk_raster_bitmap_alloc(out_bm, w, h, color)) {
         return false;

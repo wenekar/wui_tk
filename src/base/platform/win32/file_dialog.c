@@ -147,7 +147,11 @@ static char *normalize_win32_spec(const char *patterns, char **first_ext) {
     if (!patterns || !patterns[0]) {
         return NULL;
     }
-    size_t cap = strlen(patterns) * 3u + 8u;
+    size_t plen = strlen(patterns);
+    if (plen > (SIZE_MAX - 8u) / 3u) {
+        return NULL;
+    }
+    size_t cap = plen * 3u + 8u;
     char *buf = (char *)malloc(cap);
     if (!buf) {
         return NULL;

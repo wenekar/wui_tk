@@ -127,7 +127,24 @@ static void test_reap(void) {
     assert(errno == ECHILD);
 }
 
+static void test_nonblocking_pipe_flags(void) {
+    errno = 0;
+    assert(wui_tk_proc_nonblocking_pipe(NULL) == -1);
+    assert(errno == EINVAL);
+
+    int fds[2] = {-1, -1};
+    assert(wui_tk_proc_nonblocking_pipe(fds) == 0);
+    for (int i = 0; i < 2; i++) {
+        int fd_flags = fcntl(fds[i], F_GETFD);
+        int fl_flags = fcntl(fds[i], F_GETFL);
+        assert(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0);
+        assert(fl_flags >= 0 && (fl_flags & O_NONBLOCK) != 0);
+        close(fds[i]);
+    }
+}
+
 int main(void) {
+    test_nonblocking_pipe_flags();
     test_exit_code();
     test_killed();
     test_pipe_close_early();

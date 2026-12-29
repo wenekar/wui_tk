@@ -175,9 +175,7 @@ uint8_t wui_tk_shadow_box_alpha(wui_tk_rect2i box, int32_t radius, int32_t blur,
     }
     const wui_tk_shadow_mask *mask = wui_tk_shadow_mask_shape(radius, blur);
     if (!mask) {
-        bool inside = p.x >= box.x && p.x < box.x + box.width &&
-                      p.y >= box.y && p.y < box.y + box.height;
-        return inside ? 255u : 0u;
+        return wui_tk_rect2i_contains(box, p) ? 255u : 0u;
     }
     return wui_tk_shadow_coverage(mask, box, p);
 }
@@ -193,15 +191,18 @@ void wui_tk_shadow_box_row(wui_tk_rect2i box, int32_t radius, int32_t blur,
     }
     const wui_tk_shadow_mask *mask = wui_tk_shadow_mask_shape(radius, blur);
     if (!mask) {
-        bool y_ok = (y >= box.y && y < box.y + box.height);
+        int64_t end_x = (int64_t)box.x + box.width;
+        int64_t end_y = (int64_t)box.y + box.height;
+        bool y_ok = ((int64_t)y >= box.y && (int64_t)y < end_y);
         for (int32_t i = 0; i < count; i++) {
-            int32_t px = x0 + i;
-            out_alpha[i] = (y_ok && px >= box.x && px < box.x + box.width) ? 255u : 0u;
+            int64_t px = (int64_t)x0 + i;
+            out_alpha[i] = (y_ok && px >= box.x && px < end_x) ? 255u : 0u;
         }
         return;
     }
     for (int32_t i = 0; i < count; i++) {
-        out_alpha[i] = wui_tk_shadow_coverage(mask, box, wui_tk_vec2i_make(x0 + i, y));
+        out_alpha[i] = wui_tk_shadow_coverage(
+            mask, box, wui_tk_vec2i_make(wui_tk_sat_i32((int64_t)x0 + i), y));
     }
 }
 

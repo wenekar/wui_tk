@@ -370,20 +370,24 @@ bool wui_tk_accessibility_publish_set_build(
     if (!next || !set) {
         return false;
     }
-    for (size_t i = 0u; i < next->count; i++) {
-        if (!publish_add(set, next->nodes[i].id)) {
-            return false;
+    set->count = 0u;
+    if (set->index && set->index_capacity > 0u) {
+        memset(set->index, 0, set->index_capacity * sizeof(*set->index));
+    }
+    bool full = !previous || !previous->count;
+    for (size_t i = 0u; !full && i < previous->count; i++) {
+        if (!wui_tk_accessibility_tree_find(next, previous->nodes[i].id)) {
+            full = true;
         }
     }
-    if (!previous || !previous->count) {
+    if (full) {
+        for (size_t i = 0u; i < next->count; i++) {
+            if (!publish_add(set, next->nodes[i].id)) {
+                return false;
+            }
+        }
         return true;
     }
-    for (size_t i = 0u; i < previous->count; i++) {
-        if (!wui_tk_accessibility_tree_find(next, previous->nodes[i].id)) {
-            return true;
-        }
-    }
-    wui_tk_accessibility_publish_set_destroy(set);
     for (size_t i = 0u; i < next->count; i++) {
         const wui_tk_accessibility_node *node = &next->nodes[i];
         const wui_tk_accessibility_node *old = wui_tk_accessibility_tree_find(previous, node->id);

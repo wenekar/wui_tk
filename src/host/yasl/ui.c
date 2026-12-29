@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -193,10 +194,16 @@ void wui_tk_yasl_ui_configure(
     }
     if (rescaled) {
         if (old > 0) {
-            float ratio = (float)g.scale_120 / (float)old;
+            double ratio = (double)g.scale_120 / (double)old;
+            double mx = (double)ui->menu_at.x * ratio;
+            double my = (double)ui->menu_at.y * ratio;
             ui->menu_at = (wui_tk_vec2i){
-                .x = (int32_t)((float)ui->menu_at.x * ratio + 0.5f),
-                .y = (int32_t)((float)ui->menu_at.y * ratio + 0.5f),
+                .x = !isfinite(mx) ? 0
+                    : (mx <= (double)INT32_MIN ? INT32_MIN
+                    : (mx >= (double)INT32_MAX ? INT32_MAX : (int32_t)llround(mx))),
+                .y = !isfinite(my) ? 0
+                    : (my <= (double)INT32_MIN ? INT32_MIN
+                    : (my >= (double)INT32_MAX ? INT32_MAX : (int32_t)llround(my))),
             };
         }
         wui_tk_yasl_ui_restyle(w);

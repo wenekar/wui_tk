@@ -5,8 +5,9 @@
 #include "wui_tk/accessibility.h"
 #include "wui_tk/widgets.h"
 
-#include <stdlib.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define PROGRESS_CELLS 12
 #define PROGRESS_H 6
@@ -30,14 +31,14 @@ static wui_tk_vec2i progress_measure(
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
-    int32_t width = advance > 0 ? PROGRESS_CELLS * advance : 160;
+    int64_t width = advance > 0 ? (int64_t)PROGRESS_CELLS * advance : 160;
     int32_t height = cell_h > 0 ? cell_h / 2 : PROGRESS_H;
     if (height < PROGRESS_H) {
         height = PROGRESS_H;
     }
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        width + extent.x + border.x,
-        height + extent.y + border.y);
+        wui_tk_sat_i32(width + extent.x + border.x),
+        wui_tk_sat_i32((int64_t)height + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
 }
 
@@ -71,20 +72,27 @@ static void progress_paint(const wui_tk_widget *widget, wui_tk_paint_context *pa
         if (span < 1) {
             span = content.width;
         }
-        int32_t travel = content.width - span;
-        int32_t phase = progress->state.phase;
+        int64_t travel = (int64_t)content.width - span;
+        int64_t phase = progress->state.phase;
         if (phase < 0) {
             phase = -phase;
         }
-        int32_t period = travel > 0 ? 2 * travel : 1;
-        int32_t offset = travel > 0 ? (phase * travel / 40) % period : 0;
+        int64_t period = travel > 0 ? 2 * travel : 1;
+        int64_t offset = travel > 0 ? (phase * travel / 40) % period : 0;
         if (offset > travel) {
             offset = period - offset;
         }
-        bar.x = content.x + offset;
+        bar.x = wui_tk_sat_i32((int64_t)content.x + offset);
         bar.width = span;
     } else {
-        bar.width = (int32_t)((float)content.width * wui_tk_progress_value(progress));
+        double w = (double)content.width * (double)wui_tk_progress_value(progress);
+        if (!isfinite(w) || w <= 0.0) {
+            bar.width = 0;
+        } else if (w >= (double)content.width) {
+            bar.width = content.width;
+        } else {
+            bar.width = (int32_t)w;
+        }
     }
     if (bar.width <= 0) {
         return;
@@ -98,12 +106,14 @@ static uint64_t progress_tick(wui_tk_widget *widget, uint64_t now_ms) {
         return 0u;
     }
     if (progress->state.next_tick == 0u) {
-        progress->state.next_tick = now_ms + PROGRESS_TICK_MS;
+        progress->state.next_tick = now_ms > UINT64_MAX - PROGRESS_TICK_MS
+            ? UINT64_MAX : now_ms + PROGRESS_TICK_MS;
     } else if (now_ms >= progress->state.next_tick) {
         progress->state.phase = (progress->state.phase + 1) % 80;
-        while (now_ms >= progress->state.next_tick) {
-            progress->state.next_tick += PROGRESS_TICK_MS;
-        }
+        uint64_t cur = progress->state.next_tick;
+        uint64_t steps = (now_ms - cur) / PROGRESS_TICK_MS + 1u;
+        progress->state.next_tick = steps > (UINT64_MAX - cur) / PROGRESS_TICK_MS
+            ? UINT64_MAX : cur + steps * PROGRESS_TICK_MS;
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     return progress->state.next_tick;
@@ -114,8 +124,10 @@ static bool progress_accessibility(
     wui_tk_accessibility_node_spec *out) {
     static _Thread_local char value[32];
     const wui_tk_progress *progress = WUI_TK_CONTAINER_OF(widget, const wui_tk_progress, widget);
-    snprintf(value, sizeof(value), "%d%%",
-             (int)(wui_tk_progress_value(progress) * 100.0f + 0.5f));
+    float v = wui_tk_progress_value(progress);
+    if (!isfinite(v) || v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    snprintf(value, sizeof(value), "%d%%", (int)(v * 100.0f + 0.5f));
     out->role = WUI_TK_ACCESSIBILITY_ROLE_PROGRESS_INDICATOR;
     out->value = value;
     if (progress->state.indeterminate) {
@@ -161,7 +173,7 @@ void wui_tk_progress_set_value(wui_tk_progress *progress, float value) {
         return;
     }
     wui_tk_progress_widget(progress);
-    if (value < 0.0f) value = 0.0f;
+    if (!isfinite(value) || value < 0.0f) value = 0.0f;
     if (value > 1.0f) value = 1.0f;
     if (value == progress->state.value) {
         return;

@@ -114,7 +114,7 @@ static bool is_valid_utf8(const char *s, size_t len) {
 
 static bool append_escaped_str(wui_tk_json_writer *j, const char *s, size_t len) {
     static const char hex[] = "0123456789abcdef";
-    if (!ensure_cap(j, len + 2u)) {
+    if (len > SIZE_MAX - 2u || !ensure_cap(j, len + 2u)) {
         return false;
     }
     if (!append_byte(j, '"')) {

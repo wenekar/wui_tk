@@ -22,6 +22,7 @@ static wui_tk_slider *slider_of(wui_tk_widget *widget) {
 }
 
 static float clampf(float v, float lo, float hi) {
+    if (!isfinite(v)) return lo;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -30,6 +31,9 @@ static float clampf(float v, float lo, float hi) {
 static float slider_quantize(const wui_tk_slider *slider, float value) {
     float lo = slider->state.min;
     float hi = slider->state.max;
+    if (!isfinite(lo) || !isfinite(hi)) {
+        return 0.0f;
+    }
     if (hi < lo) {
         float t = lo;
         lo = hi;
@@ -37,21 +41,31 @@ static float slider_quantize(const wui_tk_slider *slider, float value) {
     }
     value = clampf(value, lo, hi);
     float step = slider->state.step;
-    if (step > 0.0f) {
-        float steps = roundf((value - lo) / step);
-        value = lo + steps * step;
-        value = clampf(value, lo, hi);
+    if (isfinite(step) && step > 0.0f) {
+        double steps = round(((double)value - (double)lo) / (double)step);
+        double snapped = (double)lo + steps * (double)step;
+        if (isfinite(snapped)) {
+            value = clampf((float)snapped, lo, hi);
+        }
     }
     return value;
 }
 
 static float slider_ratio(const wui_tk_slider *slider) {
-    float lo = slider->state.min;
-    float hi = slider->state.max;
-    if (hi <= lo) {
+    double lo = (double)slider->state.min;
+    double hi = (double)slider->state.max;
+    double span = hi - lo;
+    if (!isfinite(span) || span <= 0.0) {
         return 0.0f;
     }
-    return clampf((slider->state.value - lo) / (hi - lo), 0.0f, 1.0f);
+    double r = ((double)slider->state.value - lo) / span;
+    if (!isfinite(r) || r <= 0.0) {
+        return 0.0f;
+    }
+    if (r >= 1.0) {
+        return 1.0f;
+    }
+    return (float)r;
 }
 
 static wui_tk_vec2i slider_measure(
@@ -67,10 +81,10 @@ static wui_tk_vec2i slider_measure(
     wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
     wui_tk_vec2i extent = wui_tk_insets2i_extent(pad);
     wui_tk_vec2i border = wui_tk_insets2i_extent(wui_tk_widget_border_insets(widget));
-    int32_t track = advance > 0 ? SLIDER_TRACK_CELLS * advance : 120;
+    int64_t track = advance > 0 ? (int64_t)SLIDER_TRACK_CELLS * advance : 120;
     wui_tk_vec2i natural = wui_tk_vec2i_make(
-        track + extent.x + border.x,
-        cell_h + extent.y + border.y);
+        wui_tk_sat_i32(track + extent.x + border.x),
+        wui_tk_sat_i32((int64_t)cell_h + extent.y + border.y));
     return wui_tk_constraints_clamp(constraints, natural);
 }
 
@@ -109,7 +123,10 @@ static void slider_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         height);
     int32_t radius = height / 2;
     wui_tk_paint_rounded_rect(paint, track, radius, track_color);
-    int32_t filled = (int32_t)((float)track.width * slider_ratio(slider));
+    double filled_d = (double)track.width * (double)slider_ratio(slider);
+    int32_t filled = (!isfinite(filled_d) || filled_d <= 0.0)
+        ? 0
+        : (filled_d >= (double)track.width ? track.width : (int32_t)filled_d);
     if (filled > 0) {
         wui_tk_rect2i done = track;
         done.width = filled;
@@ -124,8 +141,9 @@ static void slider_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         knob,
         knob);
     if (thumb.x < content.x) thumb.x = content.x;
-    if (thumb.x + thumb.width > content.x + content.width) {
-        thumb.x = content.x + content.width - thumb.width;
+    int64_t max_thumb_x = (int64_t)content.x + content.width - thumb.width;
+    if ((int64_t)thumb.x > max_thumb_x) {
+        thumb.x = wui_tk_sat_i32(max_thumb_x);
     }
     if (thumb.x < content.x) thumb.x = content.x;
     wui_tk_paint_rounded_rect(
@@ -159,7 +177,16 @@ static void slider_commit(wui_tk_slider *slider, float value, uint32_t modifiers
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_CHANGE;
     act.id = slider->state.action_id;
-    act.arg = (int32_t)lroundf(next * 1000.0f);
+    double scaled = round((double)next * 1000.0);
+    if (!isfinite(scaled)) {
+        act.arg = 0;
+    } else if (scaled >= (double)INT32_MAX) {
+        act.arg = INT32_MAX;
+    } else if (scaled <= (double)INT32_MIN) {
+        act.arg = INT32_MIN;
+    } else {
+        act.arg = (int32_t)scaled;
+    }
     act.modifiers = modifiers;
     wui_tk_widget_notify(&slider->widget, act);
 }
@@ -169,10 +196,13 @@ static void slider_set_from_x(wui_tk_slider *slider, int32_t x, uint32_t modifie
     if (bounds.width <= 0) {
         return;
     }
-    float ratio = (float)(x - bounds.x) / (float)bounds.width;
-    ratio = clampf(ratio, 0.0f, 1.0f);
-    float value = slider->state.min + ratio * (slider->state.max - slider->state.min);
-    slider_commit(slider, value, modifiers);
+    double ratio = (double)((int64_t)x - bounds.x) / (double)bounds.width;
+    if (!isfinite(ratio) || ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    double lo = (double)slider->state.min;
+    double hi = (double)slider->state.max;
+    double value = lo + ratio * (hi - lo);
+    slider_commit(slider, (float)value, modifiers);
 }
 
 static bool slider_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -368,7 +398,7 @@ wui_tk_slider *wui_tk_slider_new(wui_tk_widget *parent) {
 }
 
 void wui_tk_slider_set_range(wui_tk_slider *slider, float min, float max) {
-    if (!slider) {
+    if (!slider || !isfinite(min) || !isfinite(max)) {
         return;
     }
     wui_tk_slider_widget(slider);
@@ -388,12 +418,12 @@ void wui_tk_slider_set_step(wui_tk_slider *slider, float step) {
         return;
     }
     wui_tk_slider_widget(slider);
-    slider->state.step = step > 0.0f ? step : 0.0f;
+    slider->state.step = (isfinite(step) && step > 0.0f) ? step : 0.0f;
     wui_tk_slider_set_value(slider, slider->state.value);
 }
 
 void wui_tk_slider_set_value(wui_tk_slider *slider, float value) {
-    if (!slider) {
+    if (!slider || !isfinite(value)) {
         return;
     }
     wui_tk_slider_widget(slider);

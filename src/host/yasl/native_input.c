@@ -264,7 +264,7 @@ static wui_tk_input_key_route queue_key(
     /* The key goes to the focused widget first. Step 3 (`ui_route.c`) runs
      * the keymap of the window only when no widget handles the key. */
     if (len) {
-        if (len > WUI_TK_TEXT_LIMIT_INPUT || !(ev.text_utf8 = malloc(len))) {
+        if (!text || len > WUI_TK_TEXT_LIMIT_INPUT || !(ev.text_utf8 = malloc(len))) {
             return WUI_TK_INPUT_KEY_DROPPED;
         }
         memcpy(ev.text_utf8, text, len);
@@ -280,9 +280,29 @@ static wui_tk_input_key_route queue_key(
     return WUI_TK_INPUT_KEY_PASSTHROUGH;
 }
 
+static int32_t round_f64_to_i32(double v)
+{
+    if (!isfinite(v)) {
+        return 0;
+    }
+    if (v <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (v >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)llround(v);
+}
+
+static int clamp_ime_offset(size_t off)
+{
+    return off > (size_t)INT_MAX ? INT_MAX : (int)off;
+}
+
 static wui_tk_vec2i scaled_pos(const struct yasl_event *in, double scale)
 {
-    return wui_tk_vec2i_make((int32_t)lround(in->x * scale), (int32_t)lround(in->y * scale));
+    return wui_tk_vec2i_make(round_f64_to_i32(in->x * scale),
+                             round_f64_to_i32(in->y * scale));
 }
 
 static wui_tk_vec2i device_pos(
@@ -294,12 +314,28 @@ static wui_tk_vec2i device_pos(
 
 static int popup_of(const wui_tk_yasl_window *w, const struct yasl_surface *s)
 {
-    for (int i = 1; i < w->native_count; i++) {
-        if (w->natives[i].surface == s) {
-            return i;
+    const struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    if (ui && ui->menu_popup && s) {
+        for (int i = 0; i < ui->menu_popups; i++) {
+            if (ui->menu_popup[i].surface == s) {
+                return i + 1;
+            }
         }
     }
     return 0;
+}
+
+static bool is_secondary_surface(const wui_tk_yasl_window *w, const struct yasl_surface *s)
+{
+    if (popup_of(w, s) != 0) {
+        return true;
+    }
+    for (int i = 1; i < w->native_count; i++) {
+        if (w->natives[i].surface == s) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void queue_mouse(wui_tk_yasl_window *w, const struct yasl_event *in)
@@ -326,7 +362,7 @@ static void queue_mouse(wui_tk_yasl_window *w, const struct yasl_event *in)
 
 static uint16_t pen_pressure_u16(double p)
 {
-    if (p <= 0.0) {
+    if (!isfinite(p) || p <= 0.0) {
         return 0u;
     }
     if (p >= 1.0) {
@@ -337,6 +373,9 @@ static uint16_t pen_pressure_u16(double p)
 
 static int8_t pen_tilt_i8(double t)
 {
+    if (!isfinite(t)) {
+        return 0;
+    }
     if (t <= -90.0) {
         return -90;
     }
@@ -539,14 +578,15 @@ void wui_tk_yasl_window_native_input(
              * WUI_TK_EVENT_TEXT_EDIT do not receive the same text twice; the
              * UI router falls back to WUI_TK_EVENT_TEXT when unhandled. */
             if ((!in->text && in->length) ||
+                w->input.text_bytes > WUI_TK_TEXT_LIMIT_INPUT ||
                 in->length > WUI_TK_TEXT_LIMIT_INPUT - w->input.text_bytes) {
                 break;
             }
             wui_tk_input_event ev = {
                 .kind = WUI_TK_INPUT_KIND_IME,
                 .ime = {
-                    .begin = (int)in->ime.begin,
-                    .end = (int)in->ime.end,
+                    .begin = clamp_ime_offset(in->ime.begin),
+                    .end = clamp_ime_offset(in->ime.end),
                     .revision = in->ime.revision,
                     .edit = true,
                     .source = (uint8_t)source,
@@ -579,9 +619,9 @@ void wui_tk_yasl_window_native_input(
         break;
     case YASL_EVENT_DROP: {
         /* A drop position is in the coordinates of its surface, and the
-         * router hit-tests the window surface. A menu popup takes no drop,
+         * router hit-tests the window surface. A secondary surface takes no drop,
          * so a drop event on a popup leaves the window and drops nothing. */
-        bool on_popup = popup_of(w, in->surface) != 0;
+        bool on_popup = is_secondary_surface(w, in->surface);
         bool release = in->action == YASL_DROP_RELEASE;
         bool queued = release && in->text && !on_popup &&
                       queue_drop_release(w, in);
@@ -608,12 +648,14 @@ void wui_tk_yasl_window_native_input(
                 w->drag_ud);
         }
         break;
-    case YASL_EVENT_COMPOSITION:
+    case YASL_EVENT_COMPOSITION: {
+        int ime_begin = clamp_ime_offset(in->ime.begin);
+        int ime_end = clamp_ime_offset(in->ime.end);
         free(w->ime_preedit);
         if (in->text && in->length > 0) {
             w->ime_preedit = strndup(in->text, in->length);
-            w->ime_begin = (int)in->ime.begin;
-            w->ime_end = (int)in->ime.end;
+            w->ime_begin = ime_begin;
+            w->ime_end = ime_end;
             w->ime_revision = in->ime.revision;
         } else {
             w->ime_preedit = NULL;
@@ -623,10 +665,11 @@ void wui_tk_yasl_window_native_input(
         }
         wui_tk_input_queue_push_ime(
             &w->input, in->text, in->length,
-            (int)in->ime.begin, (int)in->ime.end,
+            ime_begin, ime_end,
             in->ime.revision, false);
         wui_tk_yasl_window_redraw(w);
         break;
+    }
     case YASL_EVENT_INPUT_RESET:
         wui_tk_input_keyboard_reset(&w->keyboard);
         w->held_button = WUI_TK_POINTER_BUTTON_NONE;

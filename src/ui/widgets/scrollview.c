@@ -97,7 +97,8 @@ static bar_skin_s bar_skin(const wui_tk_scrollview *sv, int state) {
     int32_t track_w = wui_tk_css_ctx_size(
         scale, track.width,
         (float)wui_tk_ctx_px(scale, state == BAR_IDLE ? BAR_TRACK_IDLE : BAR_TRACK_HOVER));
-    int32_t inner = track_w - pad.left - pad.right;
+    int64_t inner64 = (int64_t)track_w - pad.left - pad.right;
+    int32_t inner = inner64 > 0 ? wui_tk_sat_i32(inner64) : 0;
     float widget_opacity = wui_tk_css_effective_opacity(&widget->style);
     float track_opacity = widget_opacity * wui_tk_css_effective_opacity(&track);
     float thumb_opacity = widget_opacity * wui_tk_css_effective_opacity(&thumb);
@@ -148,7 +149,7 @@ static int32_t bar_reserve(const wui_tk_scrollview *sv) {
         return 0;
     }
     bar_skin_s s = bar_skin(sv, BAR_IDLE);
-    return s.margin.left + s.track_w + s.margin.right;
+    return wui_tk_sat_i32((int64_t)s.margin.left + s.track_w + s.margin.right);
 }
 
 static int geometry_state(const wui_tk_scrollview *sv, int state) {
@@ -165,35 +166,37 @@ static bool bar_geometry(
     bar_skin_s s = bar_skin(sv, geometry_state(sv, state));
     wui_tk_scroll_metrics m = bar_metrics(sv);
     wui_tk_vec2i size = wui_tk_rect2i_size(sv->widget.bounds);
-    int32_t track_x = size.x - s.margin.right - s.track_w;
-    int32_t top = s.margin.top + s.pad.top;
-    int32_t run = size.y - top - s.margin.bottom - s.pad.bottom;
+    int64_t track_x = (int64_t)size.x - s.margin.right - s.track_w;
+    int64_t top = (int64_t)s.margin.top + s.pad.top;
+    int64_t run = (int64_t)size.y - top - s.margin.bottom - s.pad.bottom;
     int32_t history = m.history_lines;
     int32_t rows = m.visible_lines;
     if (track_x < 0 || history <= 0 || rows <= 0 || run < 1) {
         return false;
     }
-    int32_t th = (int32_t)((int64_t)run * rows / ((int64_t)history + rows));
+    int64_t th = run * rows / ((int64_t)history + rows);
     if (th < s.thumb_min) {
         th = run < s.thumb_min ? run : s.thumb_min;
     }
     int32_t offset = m.view_offset < 0 ? 0
                    : m.view_offset > history ? history : m.view_offset;
-    int32_t travel = run - th;
-    int32_t inner = s.track_w - s.pad.left - s.pad.right;
-    int32_t thumb_x = track_x + s.pad.left + (inner - s.thumb_w) / 2;
+    int64_t travel = run - th;
+    int64_t inner = (int64_t)s.track_w - s.pad.left - s.pad.right;
+    int64_t thumb_x = track_x + s.pad.left + (inner - s.thumb_w) / 2;
     if (thumb_x < track_x + s.pad.left) {
         thumb_x = track_x + s.pad.left;
     }
+    int64_t track_h = (int64_t)size.y - s.margin.top - s.margin.bottom;
     *out = (bar_geom_s){
         .track = wui_tk_rect2i_make(
-            track_x, s.margin.top, s.track_w, size.y - s.margin.top - s.margin.bottom),
+            wui_tk_sat_i32(track_x), s.margin.top, s.track_w,
+            track_h > 0 ? wui_tk_sat_i32(track_h) : 0),
         .thumb = wui_tk_rect2i_make(
-            thumb_x,
-            top + (int32_t)((int64_t)travel * (history - offset) / history),
+            wui_tk_sat_i32(thumb_x),
+            wui_tk_sat_i32(top + travel * ((int64_t)history - offset) / history),
             s.thumb_w,
-            th),
-        .travel = travel
+            wui_tk_sat_i32(th)),
+        .travel = wui_tk_sat_i32(travel)
     };
     return true;
 }
@@ -236,8 +239,9 @@ static void bar_drag_to(wui_tk_scrollview *sv, int32_t y, uint32_t modifiers) {
     int state = sv->state.bar_state;
     int32_t travel = bar_geometry(sv, state, &g) ? g.travel : 0;
     bar_skin_s s = bar_skin(sv, geometry_state(sv, state));
+    int64_t raw_top = (int64_t)y - sv->state.grab_y - s.margin.top - s.pad.top;
     int32_t top = travel > 0
-        ? wui_tk_clamp_i32(y - sv->state.grab_y - s.margin.top - s.pad.top, 0, travel)
+        ? (raw_top < 0 ? 0 : (raw_top > travel ? travel : (int32_t)raw_top))
         : 0;
     if (sv->state.has_metrics) {
         int32_t history = sv->state.metrics.history_lines;
@@ -439,7 +443,8 @@ static uint64_t scrollview_tick(wui_tk_widget *widget, uint64_t now_ms) {
         return 0u;
     }
     if (sv->state.hide_at == 0u) {
-        sv->state.hide_at = now_ms + BAR_HIDE_AFTER_MS;
+        sv->state.hide_at = now_ms > UINT64_MAX - BAR_HIDE_AFTER_MS
+            ? UINT64_MAX : now_ms + BAR_HIDE_AFTER_MS;
     }
     if (now_ms < sv->state.hide_at) {
         return sv->state.hide_at;
@@ -512,6 +517,7 @@ static void scrollview_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
     }
     sv->state.scroll_y = wui_tk_clamp_i32(sv->state.scroll_y, 0, sv_max_offset(sv));
     if (!child) {
+        sync_bar(sv);
         return;
     }
     int32_t tw = bar_reserve(sv);
@@ -539,11 +545,11 @@ static void scrollview_reveal(wui_tk_widget *widget, wui_tk_widget *descendant) 
     if (row.height > view.height) {
         return;
     }
-    int32_t dy = row.y < view.y ? row.y - view.y
-               : (row.y + row.height > view.y + view.height)
-                     ? row.y + row.height - view.y - view.height
-                     : 0;
-    wui_tk_scrollview_scroll_by(sv, dy);
+    int64_t row_end = (int64_t)row.y + row.height;
+    int64_t view_end = (int64_t)view.y + view.height;
+    int64_t dy = row.y < view.y ? (int64_t)row.y - view.y
+               : (row_end > view_end ? row_end - view_end : 0);
+    wui_tk_scrollview_scroll_by(sv, wui_tk_sat_i32(dy));
 }
 
 static const wui_tk_widget_ops SCROLLVIEW_OPS = {

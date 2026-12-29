@@ -53,15 +53,42 @@ void wui_tk_proc_spawn_detached(char *const argv[]) {
     }
 }
 
+static void close_pipe(int fds[2]) {
+    for (int i = 0; i < 2; i++) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
+        }
+    }
+}
+
 int wui_tk_proc_nonblocking_pipe(int fds[2]) {
+    if (!fds) {
+        errno = EINVAL;
+        return -1;
+    }
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    return 0;
+#else
     if (pipe(fds) < 0) {
         return -1;
     }
     for (int i = 0; i < 2; i++) {
-        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-        fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL, 0) | O_NONBLOCK);
+        int flags = fcntl(fds[i], F_GETFL, 0);
+        if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0 || flags < 0 ||
+            fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) < 0) {
+            int err = errno;
+            close_pipe(fds);
+            fds[0] = -1;
+            fds[1] = -1;
+            errno = err;
+            return -1;
+        }
     }
     return 0;
+#endif
 }
 
 void wui_tk_proc_eventfd_close(int rd_fd, int wr_fd) {
@@ -70,14 +97,6 @@ void wui_tk_proc_eventfd_close(int rd_fd, int wr_fd) {
     }
     if (wr_fd >= 0 && wr_fd != rd_fd) {
         close(wr_fd);
-    }
-}
-
-static void close_pipe(int fds[2]) {
-    for (int i = 0; i < 2; i++) {
-        if (fds[i] >= 0) {
-            close(fds[i]);
-        }
     }
 }
 
@@ -100,17 +119,18 @@ static int raise_pipe_fds(int fds[2]) {
 }
 
 static int spawn_pipe(int fds[2]) {
-    if (pipe(fds) < 0) {
+    if (wui_tk_proc_nonblocking_pipe(fds) < 0) {
         return -1;
     }
-    for (int i = 0; i < 2; i++) {
-        if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0 ||
-            fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL, 0) | O_NONBLOCK) < 0) {
-            close_pipe(fds);
-            return -1;
-        }
-    }
     return raise_pipe_fds(fds);
+}
+
+static int dup2_eintr(int oldfd, int newfd) {
+    int rc;
+    do {
+        rc = dup2(oldfd, newfd);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
 }
 
 int wui_tk_proc_spawn(char *const argv[], wui_tk_proc_child *child) {
@@ -149,8 +169,8 @@ int wui_tk_proc_spawn(char *const argv[], wui_tk_proc_child *child) {
     }
     if (pid == 0) {
         wui_tk_proc_child_unblock_signals();
-        if (dup2(in[0], STDIN_FILENO) < 0 || dup2(out[1], STDOUT_FILENO) < 0 ||
-            dup2(err[1], STDERR_FILENO) < 0) {
+        if (dup2_eintr(in[0], STDIN_FILENO) < 0 || dup2_eintr(out[1], STDOUT_FILENO) < 0 ||
+            dup2_eintr(err[1], STDERR_FILENO) < 0) {
             _exit(127);
         }
         for (int i = 0; i < 2; i++) {

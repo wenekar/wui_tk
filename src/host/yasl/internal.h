@@ -1,6 +1,7 @@
 #ifndef WUI_TK_HOST_YASL_INTERNAL_H
 #define WUI_TK_HOST_YASL_INTERNAL_H
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,7 +24,17 @@
 /* Converts a platform scale factor into the 120ths of a UI scale. */
 static inline uint32_t wui_tk_yasl_scale_120_of(double scale)
 {
-    return (uint32_t)(scale * WUI_TK_YASL_SCALE_UNIT + 0.5);
+    if (!isfinite(scale) || scale <= 0.0) {
+        return WUI_TK_YASL_SCALE_UNIT;
+    }
+    double scaled = scale * WUI_TK_YASL_SCALE_UNIT + 0.5;
+    if (scaled < 1.0) {
+        return 1u;
+    }
+    if (scaled >= (double)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)scaled;
 }
 
 #define WUI_TK_YASL_NATIVE_MAX 16

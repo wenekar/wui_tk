@@ -232,10 +232,14 @@ static void l0_fill(struct wui_tk_cell_class *k, uint32_t slot) {
         }
     }
     unsigned base = s * WUI_TK_CELL_CACHE_L0_WAYS;
-    for (unsigned w = WUI_TK_CELL_CACHE_L0_WAYS - 1u; w > 0u; w--) {
-        if (!set->id[w - 1u]) {
-            continue;
+    unsigned empty = WUI_TK_CELL_CACHE_L0_WAYS - 1u;
+    for (unsigned w = 0u; w < WUI_TK_CELL_CACHE_L0_WAYS; w++) {
+        if (!set->id[w]) {
+            empty = w;
+            break;
         }
+    }
+    for (unsigned w = empty; w > 0u; w--) {
         set->id[w] = set->id[w - 1u];
         set->px[w] = set->px[w - 1u];
         l0_list(z, L0_ID0 + base + w, z->slot[L0_ID0 + base + w - 1u]);

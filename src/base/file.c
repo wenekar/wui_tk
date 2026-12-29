@@ -33,23 +33,30 @@ char *wui_tk_file_read(const char *path, const char *what) {
     }
     struct stat st;
     FILE *f = NULL;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+    int err = 0;
+    if (fstat(fd, &st) != 0) {
+        err = errno;
+    } else if (!S_ISREG(st.st_mode)) {
+        err = EINVAL;
+    } else {
         f = fdopen(fd, "r");
+        if (!f) {
+            err = errno;
+        }
     }
     if (!f) {
-        int err = errno;
         close(fd);
         errno = err ? err : EINVAL;
         fprintf(stderr, "[%s] cannot open %s: %s\n",
                 what, path, strerror(errno));
         return NULL;
     }
-    long sz = (long)st.st_size;
     char *buf = NULL;
-    if (sz > 0 && sz < 1024 * 1024) {
-        buf = malloc((size_t)sz + 1u);
+    if (st.st_size > 0 && st.st_size < (off_t)(1024 * 1024)) {
+        size_t sz = (size_t)st.st_size;
+        buf = malloc(sz + 1u);
         if (buf) {
-            size_t rd = fread(buf, 1u, (size_t)sz, f);
+            size_t rd = fread(buf, 1u, sz, f);
             buf[rd] = '\0';
         }
     }

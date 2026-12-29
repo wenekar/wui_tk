@@ -79,12 +79,20 @@ bool wui_tk_unicode_spacing_mark(uint32_t cp) {
 }
 
 uint32_t wui_tk_utf8_decode_step(uint32_t *state, uint32_t *codep, uint32_t byte) {
+    if (!state || !codep) {
+        return WUI_TK_UTF8_REJECT;
+    }
+    uint32_t st = *state;
+    if (st > 8u) {
+        *state = WUI_TK_UTF8_REJECT;
+        return WUI_TK_UTF8_REJECT;
+    }
     byte &= 0xFFu;
     uint32_t type = g_utf8d[byte];
-    *codep = (*state != WUI_TK_UTF8_ACCEPT)
+    *codep = (st != WUI_TK_UTF8_ACCEPT)
         ? ((byte & 0x3Fu) | (*codep << 6))
         : ((0xFFu >> type) & byte);
-    *state = g_utf8d[256u + (*state) * 16u + type];
+    *state = g_utf8d[256u + st * 16u + type];
     return *state;
 }
 
@@ -244,6 +252,16 @@ size_t wui_tk_utf8_sanitize(char *dst, size_t cap, wui_tk_str src) {
 }
 
 char *wui_tk_utf8_sanitize_dup(wui_tk_str src) {
+    if (wui_tk_str_is_empty(src)) {
+        char *dst = (char *)malloc(1u);
+        if (dst) {
+            dst[0] = '\0';
+        }
+        return dst;
+    }
+    if (src.len == SIZE_MAX) {
+        return NULL;
+    }
     size_t cap = src.len + 1u;
     char *dst = (char *)malloc(cap);
     if (!dst) {

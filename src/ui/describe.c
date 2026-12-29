@@ -30,8 +30,10 @@ static wui_tk_vec2i slice_node_measure(
         float ah = (constraints.max.y >= INT32_MAX) ? 1e6f : (float)constraints.max.y;
         sz = node->props.measure(wui_tk_vec2f_make(aw, ah), node->props.userdata);
     }
-    int32_t w = (isfinite(sz.x) && sz.x > 0.0f) ? (int32_t)ceilf(sz.x) : 0;
-    int32_t h = (isfinite(sz.y) && sz.y > 0.0f) ? (int32_t)ceilf(sz.y) : 0;
+    int32_t w = (isfinite(sz.x) && sz.x > 0.0f)
+        ? (sz.x >= 2147483648.0f ? INT32_MAX : (int32_t)ceilf(sz.x)) : 0;
+    int32_t h = (isfinite(sz.y) && sz.y > 0.0f)
+        ? (sz.y >= 2147483648.0f ? INT32_MAX : (int32_t)ceilf(sz.y)) : 0;
     return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(w, h));
 }
 
@@ -975,7 +977,7 @@ static void clear_bind_slots(const wui_tk_view_node *node) {
     if (bind->dropdown && *bind->dropdown == node->storage) *bind->dropdown = NULL;
     if (bind->scrollview && *bind->scrollview == node->storage) *bind->scrollview = NULL;
     if (bind->list && *bind->list == node->storage) *bind->list = NULL;
-    if (bind->menu && *bind->menu == &((wui_tk_menu_node *)node->storage)->menu) *bind->menu = NULL;
+    if (bind->menu && node->storage && *bind->menu == &((wui_tk_menu_node *)node->storage)->menu) *bind->menu = NULL;
     if (bind->toggle && *bind->toggle == node->storage) *bind->toggle = NULL;
     if (bind->slider && *bind->slider == node->storage) *bind->slider = NULL;
     if (bind->progress && *bind->progress == node->storage) *bind->progress = NULL;

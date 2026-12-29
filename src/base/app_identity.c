@@ -76,16 +76,15 @@ static bool installed_data_dir(const char *app_id, char *out, size_t sz) {
     if (n <= 0 || (size_t)n >= sizeof(candidate)) {
         return false;
     }
-    char resolved[WUI_TK_APP_IDENTITY_PATH_MAX];
-    if (!realpath(candidate, resolved)) {
+    char *resolved = realpath(candidate, NULL);
+    if (!resolved) {
         return false;
     }
     struct stat st;
-    if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return false;
-    }
-    n = snprintf(out, sz, "%s", resolved);
-    return n > 0 && (size_t)n < sz;
+    bool is_dir = stat(resolved, &st) == 0 && S_ISDIR(st.st_mode);
+    n = is_dir ? snprintf(out, sz, "%s", resolved) : -1;
+    free(resolved);
+    return is_dir && n > 0 && (size_t)n < sz;
 #else
     (void)app_id;
     (void)out;
@@ -108,13 +107,15 @@ bool wui_tk_app_identity_init(wui_tk_app_identity *out, const char *app_id) {
         return false;
     }
     size_t len = strlen(out->config_dir);
-    if (snprintf(out->config_dir + len, sizeof(out->config_dir) - len, "/%s",
-                 app_id) >= (int)(sizeof(out->config_dir) - len)) {
+    int n = snprintf(out->config_dir + len, sizeof(out->config_dir) - len, "/%s",
+                     app_id);
+    if (n < 0 || (size_t)n >= sizeof(out->config_dir) - len) {
         return false;
     }
     len = strlen(out->cache_dir);
-    if (snprintf(out->cache_dir + len, sizeof(out->cache_dir) - len, "/%s",
-                 app_id) >= (int)(sizeof(out->cache_dir) - len)) {
+    n = snprintf(out->cache_dir + len, sizeof(out->cache_dir) - len, "/%s",
+                 app_id);
+    if (n < 0 || (size_t)n >= sizeof(out->cache_dir) - len) {
         return false;
     }
     if (!installed_data_dir(app_id, out->data_dir, sizeof(out->data_dir))) {

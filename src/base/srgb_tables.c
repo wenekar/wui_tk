@@ -40,10 +40,15 @@ void wui_tk_srgb_build_luts(void) {
             double l = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
             wui_tk_srgb_to_linear[i] = (uint16_t)(l * 65535.0 + 0.5);
         }
+        wui_tk_srgb_to_linear[256] = 65535u;
+        wui_tk_srgb_to_linear[257] = 65535u;
         for (int i = 0; i < 65536; i++) {
             double l = (double)i / 65535.0;
             double c = l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1.0 / 2.4) - 0.055;
             wui_tk_srgb_from_linear[i] = (uint8_t)(c * 255.0 + 0.5);
+        }
+        for (int i = 65536; i < 65540; i++) {
+            wui_tk_srgb_from_linear[i] = 255u;
         }
         atomic_store_explicit(&wui_tk_srgb_luts_ready, true, memory_order_release);
     }

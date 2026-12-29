@@ -188,8 +188,12 @@ void wui_tk_input_config_init(const wui_tk_app_identity *identity) {
     if (!path || !ascii_strcasecmp(path, "NONE")) {
         return;
     }
-    if (path != g_config_path && strlen(path) < sizeof(g_config_path)) {
-        memcpy(g_config_path, path, strlen(path) + 1u);
+    if (path != g_config_path) {
+        size_t len = strlen(path);
+        if (len >= sizeof(g_config_path)) {
+            return;
+        }
+        memcpy(g_config_path, path, len + 1u);
     }
     g_config_has_path = true;
 #ifndef _WIN32
