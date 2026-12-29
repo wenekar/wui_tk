@@ -251,6 +251,8 @@ struct yasl_backend_ops {
      * example at its next display callback. Without it, frame requests are
      * paced by the refresh interval. */
     bool (*surface_frame_in_flight)(const struct yasl_surface *s);
+    /* Optional; called after the application presents a frame to a native surface. */
+    void (*surface_note_present)(struct yasl_surface *s);
     bool (*surface_cpu_acquire)(struct yasl_surface *s, struct yasl_private_framebuffer *out);
     bool (*surface_cpu_commit)(struct yasl_surface *s, const struct yasl_private_framebuffer *fb, const struct yasl_private_damage_list *damage);
     void (*surface_cpu_discard)(struct yasl_surface *s);

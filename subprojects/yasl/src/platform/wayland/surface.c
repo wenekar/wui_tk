@@ -15,6 +15,62 @@ static void set_state(struct wayland_surface *w, uint32_t state)
     yasl_private_surface_notify_state(&w->base, state);
 }
 
+/* A compositor sends no frame callbacks for a hidden surface. The probe treats a window as
+ * hidden when a callback stays away for PROBE_TIMEOUT_NS, and starts at most once in
+ * PROBE_INTERVAL_NS, so an animation does not wake the loop at each frame. */
+#define PROBE_TIMEOUT_NS UINT64_C(500000000)
+#define PROBE_INTERVAL_NS UINT64_C(250000000)
+
+static void probe_set_hidden(struct wayland_surface *w, bool hidden)
+{
+    w->probe_hidden = hidden;
+    set_state(w, hidden ? w->base.state | YASL_PRIVATE_STATE_SUSPENDED
+                        : w->base.state & ~(uint32_t)YASL_PRIVATE_STATE_SUSPENDED);
+}
+
+static void probe_done(void *data, struct wl_callback *cb, uint32_t ms)
+{
+    (void)ms;
+    struct wayland_surface *w = data;
+    wl_callback_destroy(cb);
+    w->probe_cb = NULL;
+    w->probe_done_ns = yasl_private_loop_now_ns();
+    if (w->probe_timer) yasl_private_surface_del_timer(&w->base, w->probe_timer);
+    w->probe_timer = 0;
+    if (w->probe_hidden) probe_set_hidden(w, false);
+}
+
+static const struct wl_callback_listener probe_listener = { .done = probe_done };
+
+static uint64_t probe_timeout(void *ud, yasl_private_timer_id id, uint64_t interval_ns)
+{
+    (void)id; (void)interval_ns;
+    struct wayland_surface *w = ud;
+    w->probe_timer = 0;
+    if (w->probe_cb && !w->closed) probe_set_hidden(w, true);
+    return 0;
+}
+
+/* xdg-shell.xml (xdg_toplevel.state.suspended): version 6 reports hidden windows itself.
+ * wayland.xml (wl_surface.frame): the callback applies to the next commit, which the next
+ * successful present makes. The timer starts only then, because a window that presents
+ * nothing more would otherwise wait for a callback that no commit carries. */
+void wayland_surface_note_present(struct yasl_surface *s)
+{
+    struct wayland_surface *w = (struct wayland_surface *)s;
+    if (!w->toplevel || !w->configured || w->closed || w->probe_hidden || w->probe_timer ||
+        xdg_toplevel_get_version(w->toplevel) >= XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION)
+        return;
+    if (w->probe_cb) {
+        w->probe_timer = yasl_private_surface_add_timer(s, PROBE_TIMEOUT_NS, probe_timeout, w);
+        return;
+    }
+    if (w->probe_done_ns && yasl_private_loop_now_ns() - w->probe_done_ns < PROBE_INTERVAL_NS)
+        return;
+    if ((w->probe_cb = wl_surface_frame(w->surface)))
+        wl_callback_add_listener(w->probe_cb, &probe_listener, w);
+}
+
 static void toplevel_configure(void *data, struct xdg_toplevel *toplevel,
         int32_t width, int32_t height, struct wl_array *states)
 {
@@ -35,6 +91,7 @@ static void toplevel_configure(void *data, struct xdg_toplevel *toplevel,
         default: break;
         }
     }
+    if (w->probe_hidden) state |= YASL_PRIVATE_STATE_SUSPENDED;
     w->req_width = width; w->req_height = height;
     set_state(w, state);
 }
@@ -238,7 +295,10 @@ void surface_release_native(struct wayland_surface *w)
     DROP(fifo, wp_fifo_v1_destroy); DROP(commit_timer, wp_commit_timer_v1_destroy);
     surface_feedback_destroy(w);
     if (gl) pthread_mutex_lock(&w->gl_state_mutex);
-    DROP(frame_cb, wl_callback_destroy);
+    DROP(frame_cb, wl_callback_destroy); DROP(probe_cb, wl_callback_destroy);
+    if (w->probe_timer) yasl_private_surface_del_timer(&w->base, w->probe_timer);
+    w->probe_timer = w->probe_done_ns = 0;
+    w->probe_hidden = false;
     atomic_store(&w->frame_in_flight, false);
     for (int i = 0; i < NBUF; i++) buffer_destroy(&w->buffers[i]);
     DROP(frac_scale, wp_fractional_scale_v1_destroy); DROP(viewport, wp_viewport_destroy);

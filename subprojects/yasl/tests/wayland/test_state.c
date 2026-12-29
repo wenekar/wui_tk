@@ -655,8 +655,99 @@ static void test_title_length_cap(void)
     mc_stop(mc);
 }
 
+static uint32_t wait_frame_callback(struct mc *mc, uint32_t surface_id, uint32_t previous)
+{
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surface_id, &si));
+    return si.last_frame_cb_id == previous ? 0 : si.last_frame_cb_id;
+}
+
+/* Waits up to timeout_ms for a WINDOW event and returns its state, or -1. */
+static int64_t next_window_state(int timeout_ms)
+{
+    yasl_event ev;
+    while (yasl_wait_event(&ev, timeout_ms) > 0)
+        if (ev.type == YASL_EVENT_WINDOW) return (int64_t)ev.window.state;
+    return -1;
+}
+
+/* Before xdg_toplevel version 6, a compositor cannot report a hidden window. YASL then finds
+ * one from the presents of a native surface: a withheld frame callback sets the suspended
+ * state, a configure retains it, and the callback clears it. */
+static void test_hidden_native_window(void)
+{
+    struct mc *mc = mc_start(&(struct mc_config){ .wm_base_version = 5, .manual_frame_done = true });
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "hidden", .width = 320, .height = 240, .type = YASL_SURFACE_NATIVE,
+    });
+    assert(s != NULL);
+    struct mc_surface_info si = {0};
+    assert(mc_wait_toplevel(mc, 0, 0, &si));
+    (void)sync_and_drain(s);
+
+    /* The first present requests a callback that no commit carries yet. A window that then
+     * stays idle is not hidden. */
+    yasl_surface_note_present(s);
+    (void)sync_and_drain(s);
+    uint32_t shown = wait_frame_callback(mc, si.surface_id, 0);
+    assert(shown != 0);
+    assert(next_window_state(700) == -1);
+    yasl_surface_note_present(s);
+    assert(mc_send_frame_done(mc, shown, 1));
+    (void)sync_and_drain(s);
+    /* A present soon after a callback starts no new probe. */
+    yasl_surface_note_present(s);
+    (void)sync_and_drain(s);
+    assert(wait_frame_callback(mc, si.surface_id, shown) == 0);
+    assert(next_window_state(600) == -1);
+
+    yasl_surface_note_present(s);
+    (void)sync_and_drain(s);
+    uint32_t hidden = wait_frame_callback(mc, si.surface_id, shown);
+    assert(hidden != 0);
+    yasl_surface_note_present(s);
+    int64_t state = next_window_state(2000);
+    assert(state >= 0 && (state & YASL_STATE_SUSPENDED));
+
+    uint32_t maximized = MC_XDG_TOPLEVEL_STATE_MAXIMIZED;
+    assert(mc_send_toplevel_configure(mc, si.toplevel_id, 320, 240, &maximized, 1,
+                                      mc_next_serial(mc)));
+    struct drained_events evs = sync_and_drain(s);
+    assert(evs.last_window.state & YASL_STATE_MAXIMIZED);
+    assert(evs.last_window.state & YASL_STATE_SUSPENDED);
+
+    assert(mc_send_frame_done(mc, hidden, 2));
+    evs = sync_and_drain(s);
+    assert(evs.window_count == 1);
+    assert(!(evs.last_window.state & YASL_STATE_SUSPENDED));
+    assert(mc_protocol_errors(mc) == 0);
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+
+    /* A compositor of version 6 reports hidden windows itself, so no probe starts. */
+    mc = mc_start(&(struct mc_config){ .manual_frame_done = true });
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "reported", .width = 320, .height = 240, .type = YASL_SURFACE_NATIVE,
+    });
+    assert(s != NULL);
+    assert(mc_wait_toplevel(mc, 0, 0, &si));
+    (void)sync_and_drain(s);
+    yasl_surface_note_present(s);
+    (void)sync_and_drain(s);
+    assert(wait_frame_callback(mc, si.surface_id, 0) == 0);
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
+    test_hidden_native_window();
     test_toplevel_states_decor_and_close();
     test_floating_size_and_requests();
     test_ack_configure_cpu_vs_native();

@@ -178,6 +178,13 @@ YASL_API int yasl_surface_client_to_screen(const yasl_surface *surface, double x
  * present, or REFRESH when it lacks a display callback. A request never draws
  * immediately, so it cannot outrun the display. Requests coalesce. */
 YASL_API int yasl_surface_request_frame(yasl_surface *surface);
+/** Reports that the application presented a frame to a YASL_SURFACE_NATIVE surface. Call it
+ * on the owner thread after each successful vkQueuePresentKHR(), and not after a failed one.
+ * Such a present does not always wait while the window is hidden, so on a Wayland compositor
+ * that does not report hidden windows YASL detects them from these calls and sets
+ * YASL_STATE_SUSPENDED. Without these calls the state stays clear there. Does nothing for
+ * other surfaces. */
+YASL_API void yasl_surface_note_present(yasl_surface *surface);
 /** Returns the display frame interval of the surface in nanoseconds. Follows the
  * display that the window is on, falling back to a 60 Hz interval when the
  * platform reports no estimate. Returns 0 for an invalid surface. */
@@ -564,9 +571,11 @@ struct yasl_cpu_frame {
     uint32_t *pixels;
     int pixel_width, pixel_height;
     int stride_bytes;
+    bool preserved; /**< pixels contains the last committed frame. */
 };
 /** Acquires a writable CPU framebuffer for surface and writes its descriptor to out.
- * The caller must write every pixel before calling yasl_cpu_commit(). The borrowed
+ * The caller must write every pixel before calling yasl_cpu_commit(), or every
+ * pixel that differs from the last committed frame if out->preserved is true. The borrowed
  * buffer remains valid until yasl_cpu_commit(), yasl_cpu_discard(), surface
  * destruction, or the next event wait; commit or discard the frame before waiting.
  * Returns 0 on success, -EAGAIN when waiting for configure or a free buffer,
@@ -575,8 +584,9 @@ struct yasl_cpu_frame {
  * arguments. */
 YASL_API int yasl_cpu_acquire(yasl_surface *surface, struct yasl_cpu_frame *out);
 /** Submits the frame acquired with yasl_cpu_acquire() and releases the acquisition.
- * damage lists count pixel rectangles with nonnegative extents; pass NULL or
- * count 0 for full-surface damage. Returns 0 on success, -EINVAL when no frame is
+ * damage lists count pixel rectangles with nonnegative extents and must cover every
+ * pixel that differs from the last committed frame; pass NULL or count 0 for
+ * full-surface damage. Returns 0 on success, -EINVAL when no frame is
  * acquired or damage fails validation (discarding the acquired frame), -ENOTCONN
  * when the display is offline, -ESTALE if the surface resized while acquired, or
  * another negative errno on backend failure. A nonzero token asks for one

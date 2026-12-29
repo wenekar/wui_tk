@@ -89,6 +89,7 @@ static int buffer_prepare(struct wayland_surface *w, struct buffer *b, int width
     if (b->proxy) wl_buffer_destroy(b->proxy);
     b->proxy = proxy; b->width = width; b->height = height; b->format = format;
     b->busy = b->presented = false;
+    b->stale.n = -1;
     wl_buffer_add_listener(proxy, &buffer_listener, b);
     yasl_private_clock_note_resize(&w->clock, yasl_private_loop_now_ns() - t0);
     long faults = minor_faults() - faults_before;
@@ -422,6 +423,68 @@ static void commit_buffer(struct wayland_surface *w, int idx)
     w->buffers[idx].busy = w->buffers[idx].presented = true;
 }
 
+/* The longest run of acquires that skip a large copy. */
+#define SYNC_BACKOFF_MAX 16
+
+/* Returns true if damage covers at least half of the surface. */
+static bool damage_is_large(const struct wayland_surface *w, const struct yasl_private_damage_list *damage)
+{
+    int64_t area = 0;
+    for (int i = 0; i < damage->n; i++)
+        area += (int64_t)damage->rects[i].width * damage->rects[i].height;
+    return damage->n < 0 || area >= (int64_t)w->width * w->height / 2;
+}
+
+static void copy_rect(struct buffer *dst, const struct buffer *src, struct yasl_private_rect2i r)
+{
+    size_t stride = (size_t)dst->width, at = (size_t)r.y * stride + (size_t)r.x;
+    if (r.width == dst->width) {
+        memcpy(dst->pixels + at, src->pixels + at, (size_t)r.height * stride * sizeof(uint32_t));
+        return;
+    }
+    for (int y = 0; y < r.height; y++, at += stride)
+        memcpy(dst->pixels + at, src->pixels + at, (size_t)r.width * sizeof(uint32_t));
+}
+
+/* Copies the regions that buffer idx lacks from the shown buffer, so the caller can draw only
+ * what changed. Returns false if the buffer does not contain the last committed frame. */
+static bool buffer_sync(struct wayland_surface *w, int idx)
+{
+    struct buffer *b = &w->buffers[idx];
+    const struct buffer *shown = &w->buffers[w->shown];
+    if (!w->has_shown || w->parent || shown->stale.n != 0 || !shown->pixels ||
+        shown->width != b->width || shown->height != b->height || shown->format != b->format)
+        return false;
+    if (damage_is_large(w, &b->stale)) {
+        /* A caller that redraws most of the surface at each frame gains nothing from this copy. */
+        if (w->sync_skip > 0) { w->sync_skip--; return false; }
+        w->synced_large = true;
+    }
+    if (b->stale.n < 0)
+        copy_rect(b, shown, (struct yasl_private_rect2i){ 0, 0, b->width, b->height });
+    for (int i = 0; i < b->stale.n; i++) copy_rect(b, shown, b->stale.rects[i]);
+    return true;
+}
+
+/* Records damage of the frame in buffer cur for the buffers that lack it, and skips more large
+ * copies while the caller still redraws most of the surface after such a copy. */
+static void buffers_note_commit(struct wayland_surface *w, const struct yasl_private_damage_list *damage)
+{
+    for (int i = 0; i < NBUF; i++) {
+        struct buffer *b = &w->buffers[i];
+        if (i == w->cur) b->stale = (struct yasl_private_damage_list){0};
+        else if (damage->n != 0)
+            yasl_private_damage_union(&b->stale, damage->n < 0 ? NULL : damage->rects, damage->n);
+    }
+    if (!damage_is_large(w, damage)) {
+        w->sync_skip = w->sync_backoff = 0;
+    } else if (w->synced_large) {
+        w->sync_backoff = w->sync_backoff ? (uint8_t)(w->sync_backoff * 2) : 1;
+        if (w->sync_backoff > SYNC_BACKOFF_MAX) w->sync_backoff = SYNC_BACKOFF_MAX;
+        w->sync_skip = w->sync_backoff;
+    }
+}
+
 static bool submit_current_buffer(struct wayland_surface *w, const struct yasl_private_damage_list *damage)
 {
     w->damage.n = damage->n;
@@ -430,6 +493,7 @@ static bool submit_current_buffer(struct wayland_surface *w, const struct yasl_p
         memcpy(w->damage.rects, damage->rects, (size_t)damage->n * sizeof(damage->rects[0]));
     if (!wayland_surface_arm_frame(w)) { surface_fail(w); return false; }
     commit_buffer(w, w->cur);
+    buffers_note_commit(w, damage);
     w->shown = w->cur;
     w->has_shown = true;
     return true;
@@ -468,10 +532,15 @@ bool wayland_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_fra
     w->cur = idx; w->want_draw = false;
     if (w->parent) memset(b->pixels, 0, (size_t)w->width * (size_t)w->height * sizeof(uint32_t));
     w->damage = (struct yasl_private_damage_list){0};
+    w->synced_large = false;
+    bool preserved = buffer_sync(w, idx);
+    /* The caller can write any pixel from now on, and a discard keeps those writes. */
+    b->stale.n = -1;
     w->direct_acquired = true;
     *out = (struct yasl_private_framebuffer){
         .generation = yasl_private_frame_begin(&w->base), .pixels = b->pixels,
         .size = { .x = w->width, .y = w->height }, .stride_bytes = w->width * (int)sizeof(uint32_t),
+        .preserved = preserved,
     };
     return true;
 }

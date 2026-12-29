@@ -592,6 +592,13 @@ int yasl_surface_request_frame(yasl_surface *s)
     return 0;
 }
 
+void yasl_surface_note_present(yasl_surface *s)
+{
+    if (yasl_public_connected(s) && s->presenter != YASL_PRIVATE_PRESENTER_CPU &&
+        s->presenter != YASL_PRIVATE_PRESENTER_GL && s->display->ops->surface_note_present)
+        s->display->ops->surface_note_present(s);
+}
+
 uint64_t yasl_surface_frame_interval_ns(const yasl_surface *s)
 {
     if (!yasl_public_surface((yasl_surface *)s, false))
@@ -1360,6 +1367,7 @@ int yasl_cpu_acquire(yasl_surface *s, struct yasl_cpu_frame *out)
         .pixel_width = fb.size.x,
         .pixel_height = fb.size.y,
         .stride_bytes = fb.stride_bytes ? fb.stride_bytes : fb.size.x * (int)sizeof(uint32_t),
+        .preserved = fb.preserved,
     };
     return 0;
 }

@@ -845,17 +845,17 @@ void wui_tk_yasl_window_native_draw(
         } else {
             n->cpu_direct = true;
             n->cpu_committed = false;
-            /* The acquired display buffer does not retain prior frame pixels,
-             * so every frame starts fresh. */
             wui_tk_yasl_window_native_compose_ptr(w, n, (wui_tk_framebuffer){
                 .pixels = cf.pixels,
                 .size = wui_tk_vec2i_make(cf.pixel_width, cf.pixel_height),
-                .fresh = true,
+                .fresh = !cf.preserved,
             });
             struct wui_tk_yasl_native *cur = native_find(w, s);
             if (cur) {
                 if (cur->cpu_direct && !cur->cpu_committed) {
                     yasl_cpu_discard(s);
+                    /* The renderer history describes the discarded frame. */
+                    cur->repaint = true;
                 }
                 cur->cpu_direct = false;
                 cur->cpu_committed = false;
@@ -1383,17 +1383,25 @@ bool wui_tk_yasl_window_present(
             n->frame_submitted = presented;
             n->repaint = !presented;
         }
+        if (presented) {
+            yasl_surface_note_present(frame->surface);
+        }
         return presented;
     }
     const struct yasl_damage *yd_ptr = NULL;
     int yd_count = 0;
     struct yasl_damage yd[WUI_TK_DAMAGE_MAX_RECTS];
-    if (damage && !wui_tk_damage_is_all(damage) && damage->count > 0) {
+    if (damage && !wui_tk_damage_is_all(damage)) {
         for (int i = 0; i < damage->count; i++) {
             yd[i] = yasl_damage_of(damage->rects[i]);
         }
         yd_ptr = yd;
         yd_count = damage->count;
+        if (yd_count == 0) {
+            /* A compositor can leave a commit without damage unreported, and
+             * the next frame waits for that report. One pixel is enough. */
+            yd[yd_count++] = (struct yasl_damage){ 0, 0, 1, 1 };
+        }
     }
     uint64_t token = 0;
 #ifndef __APPLE__

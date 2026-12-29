@@ -224,7 +224,8 @@ static int test_finding_1(void)
     uint32_t commits_before_discard = si.commit_count;
     struct yasl_cpu_frame f4 = {0};
     assert(yasl_cpu_acquire(s, &f4) == 0);
-    assert(f4.pixels == f1.pixels && f4.pixels[0] == 0x11223344u);
+    /* Buffer A receives the last committed frame, which buffer C holds. */
+    assert(f4.pixels == f1.pixels && f4.preserved && f4.pixels[0] == 0xaabbccddu);
     assert(yasl_cpu_acquire(s, &f_busy) == -EBUSY);
     yasl_cpu_discard(s);
     if (yasl_cpu_commit(s, NULL, 0, 0) != -EINVAL) {
@@ -240,8 +241,8 @@ static int test_finding_1(void)
 
     struct yasl_cpu_frame f5 = {0};
     assert(yasl_cpu_acquire(s, &f5) == 0);
-    if (f5.pixels != f4.pixels || f5.pixels[0] != 0x11223344u) {
-        fprintf(stderr, "FAIL [F1b-discard]: post-discard acquire did not reuse intact buffer A "
+    if (f5.pixels != f4.pixels || !f5.preserved || f5.pixels[0] != 0xaabbccddu) {
+        fprintf(stderr, "FAIL [F1b-discard]: post-discard acquire did not restore buffer A "
                 "(pixel=0x%08x)\n", f5.pixels[0]);
         failures++;
     }
@@ -631,9 +632,121 @@ static int test_opaque_format(void)
     return 0;
 }
 
+/* Acquires a frame, checks whether it is preserved, and checks that preserved pixels match
+ * the content that shown holds. */
+static struct yasl_cpu_frame acquire_checked(yasl_surface *s, bool preserved, const uint32_t *shown)
+{
+    struct yasl_cpu_frame f = {0};
+    assert(yasl_cpu_acquire(s, &f) == 0);
+    assert(f.preserved == preserved);
+    for (int i = 0; preserved && i < f.pixel_width * f.pixel_height; i++)
+        assert(f.pixels[i] == shown[i]);
+    return f;
+}
+
+/* Paints rect of the frame and of shown with color, commits it, and returns the buffer. */
+static uint32_t paint_commit(struct mc *mc, yasl_surface *s, uint32_t surf_id,
+                             const struct yasl_cpu_frame *f, uint32_t *shown,
+                             struct yasl_damage rect, uint32_t color)
+{
+    for (int y = rect.y; y < rect.y + rect.height; y++)
+        for (int x = rect.x; x < rect.x + rect.width; x++)
+            f->pixels[y * f->pixel_width + x] = shown[y * f->pixel_width + x] = color;
+    uint64_t seq = mc_req_seq(mc);
+    assert(yasl_cpu_commit(s, &rect, 1, 0) == 0);
+    assert(mc_wait_obj_request(mc, surf_id, MC_OP_SURFACE_COMMIT, seq, 0, NULL));
+    struct mc_surface_info si = {0};
+    assert(mc_get_surface(mc, surf_id, &si));
+    return si.last_buffer_id;
+}
+
+/* yasl_cpu_frame.preserved: a new buffer receives the last committed frame, so a caller can
+ * paint only what changed, across buffer rotation and after a discarded frame. A resize gives
+ * undefined pixels, and a caller that repaints everything stops paying for the copy. */
+static int test_preserved_frames(void)
+{
+    enum { W = 100, H = 80 };
+    static uint32_t shown[W * H];
+    struct mc *mc = mc_start(&(struct mc_config){ .manual_buffer_release = true });
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "preserved", .width = W, .height = H, .type = YASL_SURFACE_CPU,
+    });
+    assert(s != NULL);
+    uint32_t surf_id = mc_surface_id(s);
+    assert(surf_id != 0);
+    mc_drain_events(NULL, 0, 0);
+    const struct yasl_damage full = {0, 0, W, H};
+
+    struct yasl_cpu_frame f = acquire_checked(s, false, NULL);
+    uint32_t held = paint_commit(mc, s, surf_id, &f, shown, full, 0xff101010u);
+    /* Small paints at new places, while two buffers take turns. */
+    for (int i = 0; i < 12; i++) {
+        f = acquire_checked(s, true, shown);
+        uint32_t next = paint_commit(mc, s, surf_id, &f, shown,
+                                     (struct yasl_damage){ i * 7, i * 5, 9, 6 },
+                                     0xff000000u + (uint32_t)i * 0x050301u);
+        assert(next != held);
+        assert(mc_send_buffer_release(mc, held));
+        assert(mc_display_roundtrip(s) == 0);
+        held = next;
+    }
+
+    /* The pixels of a discarded frame never show, so they must not reach the next one. */
+    f = acquire_checked(s, true, shown);
+    memset(f.pixels, 0x5a, sizeof(shown));
+    yasl_cpu_discard(s);
+    f = acquire_checked(s, true, shown);
+    uint32_t next = paint_commit(mc, s, surf_id, &f, shown, (struct yasl_damage){ 0, 0, 1, 1 },
+                                 0xffabcdefu);
+    assert(mc_send_buffer_release(mc, held));
+    assert(mc_display_roundtrip(s) == 0);
+    held = next;
+
+    /* Full repaints soon get buffers without a copy, and small ones get copies again. */
+    int copies = 0;
+    for (int i = 0; i < 40; i++) {
+        assert(yasl_cpu_acquire(s, &f) == 0);
+        copies += f.preserved;
+        next = paint_commit(mc, s, surf_id, &f, shown, full, 0xff000000u + (uint32_t)i);
+        assert(mc_send_buffer_release(mc, held));
+        assert(mc_display_roundtrip(s) == 0);
+        held = next;
+    }
+    assert(copies <= 8);
+    bool resumed = false;
+    for (int i = 0; i < 20 && !resumed; i++) {
+        assert(yasl_cpu_acquire(s, &f) == 0);
+        resumed = f.preserved;
+        if (!resumed) memcpy(f.pixels, shown, sizeof(shown));
+        next = paint_commit(mc, s, surf_id, &f, shown, (struct yasl_damage){ i, i, 3, 3 },
+                            0xffffffffu);
+        assert(mc_send_buffer_release(mc, held));
+        assert(mc_display_roundtrip(s) == 0);
+        held = next;
+    }
+    assert(resumed);
+    (void)acquire_checked(s, true, shown);
+    yasl_cpu_discard(s);
+
+    assert(yasl_surface_request_size(s, W + 20, H) == 0);
+    assert(mc_display_roundtrip(s) == 0);
+    mc_drain_events(NULL, 0, 0);
+    (void)acquire_checked(s, false, NULL);
+    yasl_cpu_discard(s);
+    assert(mc_protocol_errors(mc) == 0);
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+    printf("preserved frames: ok\n");
+    return 0;
+}
+
 int main(void)
 {
     int total_failures = 0;
+    total_failures += test_preserved_frames();
     total_failures += test_opaque_format();
     total_failures += test_finding_1();
     total_failures += test_finding_3();

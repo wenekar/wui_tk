@@ -64,6 +64,9 @@ struct buffer {
     uint32_t format;
     bool busy;
     bool presented;
+    /* The regions where pixels differs from the last committed frame: n is -1 when any
+     * pixel can differ, and 0 when pixels contains that frame. */
+    struct yasl_private_damage_list stale;
 };
 
 struct wl_conn_output {
@@ -496,8 +499,19 @@ struct wayland_surface {
     uint32_t pending_serial;
     uint32_t popup_pending_token;
     struct yasl_private_damage_list damage;
+    /* Acquires left that skip a large copy, and the length of the last such run. */
+    uint8_t sync_skip, sync_backoff;
+
+    /* The visibility probe of a native toplevel: its pending frame callback, the timer that
+     * runs after a present committed that callback, and the time of the last callback. */
+    struct wl_callback *probe_cb;
+    yasl_private_timer_id probe_timer;
+    uint64_t probe_done_ns;
 
     /* 1-byte booleans packed tightly */
+    /* The probe found the window hidden. */
+    bool probe_hidden;
+    bool synced_large;
 #if YASL_HAS_WAYLAND_EGL
     bool gl_built;
     /* True when the geometry changed after surface_gl_take_geometry last copied it into
@@ -568,6 +582,7 @@ bool wayland_surface_start_interactive_move_resize(struct yasl_surface *s, unsig
 void wayland_surface_set_title(struct yasl_surface *s, const char *title);
 void wayland_surface_schedule_redraw(struct yasl_surface *s);
 bool wayland_surface_frame_in_flight(const struct yasl_surface *s);
+void wayland_surface_note_present(struct yasl_surface *s);
 bool wayland_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_framebuffer *out);
 bool wayland_surface_cpu_commit(struct yasl_surface *s, const struct yasl_private_framebuffer *fb,
                                 const struct yasl_private_damage_list *damage);

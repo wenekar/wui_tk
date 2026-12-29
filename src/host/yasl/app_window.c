@@ -536,10 +536,16 @@ static wui_tk_status yasl_app_present_cpu(
         window->retry_frame = result == -EAGAIN;
         return WUI_TK_ERR_IO;
     }
+    const wui_tk_damage *d = window->cpu_damage;
+    bool tracked = d && !wui_tk_damage_is_all(d);
+    /* Preserved pixels hold the previous commit, so only the damaged area needs paint. */
+    wui_tk_rect2i clip = tracked && frame.preserved
+        ? wui_tk_damage_bounds(d)
+        : wui_tk_rect2i_make(0, 0, frame.pixel_width, frame.pixel_height);
     wui_tk_status status = wui_tk_renderer_render_xrgb(
         window->renderer, scene, frame.pixels,
         frame.pixel_width, frame.pixel_height, frame.stride_bytes / (int)sizeof(uint32_t),
-        wui_tk_rect2i_make(0, 0, frame.pixel_width, frame.pixel_height), clear, dpr, now_ms);
+        clip, clear, dpr, now_ms);
     if (status != WUI_TK_OK) {
         yasl_cpu_discard(state->surface);
         return status;
@@ -551,10 +557,7 @@ static wui_tk_status yasl_app_present_cpu(
     /* Cocoa gives CPU frames no presentation feedback, so they stay untagged. */
     token = wui_tk_yasl_present_mark(&state->present, window->cpu_present, state->surface,
                                      window->frame_start_ns);
-    /* The frame renders every pixel, so each buffer is complete, and the surface damage only
-     * has to cover the pixels that differ from the previous commit. */
-    const wui_tk_damage *d = window->cpu_damage;
-    if (d && !wui_tk_damage_is_all(d)) {
+    if (tracked) {
         for (int32_t i = 0; i < d->count; i++) {
             damage[i] = (struct yasl_damage){
                 d->rects[i].x, d->rects[i].y, d->rects[i].width, d->rects[i].height,

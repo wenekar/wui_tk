@@ -29,6 +29,8 @@ typedef struct wui_tk_framebuffer {
     uint32_t *(*acquire_pixels)(void *ud, wui_tk_vec2i size);
     void *acquire_pixels_ud;
     wui_tk_vec2i size;
+    /* True when pixels does not contain the previous frame. The value can change at each
+     * frame, so a caller with its own canvas must update that canvas in both cases. */
     bool fresh;
     bool transaction;
     /* Allows Metal to wait for an in-flight frame slot before calling acquire.

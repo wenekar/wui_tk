@@ -643,6 +643,7 @@ const struct yasl_backend_ops yasl_wayland_backend = {
     .surface_start_interactive_move_resize = wayland_surface_start_interactive_move_resize,
     .surface_set_title = wayland_surface_set_title, .surface_schedule_redraw = wayland_surface_schedule_redraw,
     .surface_frame_in_flight = wayland_surface_frame_in_flight,
+    .surface_note_present = wayland_surface_note_present,
     .surface_cpu_acquire = wayland_surface_cpu_acquire, .surface_cpu_commit = wayland_surface_cpu_commit,
     .surface_cpu_discard = wayland_surface_cpu_discard, .surface_read_pixels = wayland_surface_read_pixels,
     .surface_set_pointer_mode = wayland_surface_set_pointer_mode, .surface_geometry = wayland_surface_geometry,
