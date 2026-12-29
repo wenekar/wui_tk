@@ -246,14 +246,28 @@ typedef struct wui_tk_grid_text_style {
  * Zero-initialized {0} represents an empty scope. */
 typedef struct wui_tk_scene_scope {
     uint64_t key;
-    uint64_t hash;
+    uint64_t hash; /* Covers the scope's own ops and the position of its child scopes among them. */
     const void *owner;
     wui_tk_rect2i ink;
     int32_t depth;
     int32_t first_op;
     int32_t end_op;
     int32_t children;
+    /* First and last wui_tk_scene.op_keys entry of the scope's own ops, valid when
+     * key_count > 0. */
+    int32_t first_key;
+    int32_t last_key;
+    int32_t key_count;
+    uint64_t ops_hash; /* Covers the scope's own ops only. */
 } wui_tk_scene_scope;
+
+/* Damage key of a pixel-space op. The hash covers the content of the op, its clip, and its
+ * position among the child scopes; ink is the clipped surface area that it can paint. */
+typedef struct wui_tk_scene_op_key {
+    uint64_t hash;
+    wui_tk_rect2i ink;
+    int32_t next; /* Next key of the same scope; valid except in the last key. */
+} wui_tk_scene_op_key;
 
 /* Scope stack frame entry saved across nested begin_node / begin_part / end_scope calls. */
 typedef struct wui_tk_scene_frame {
@@ -447,6 +461,11 @@ typedef struct wui_tk_scene {
     struct wui_tk_scene_text_run *text_runs;
     uint32_t text_run_count;
     uint32_t text_run_cap;
+
+    /* Damage keys of the pixel-space ops in paint order. */
+    wui_tk_scene_op_key *op_keys;
+    uint32_t op_key_count;
+    uint32_t op_key_cap;
 } wui_tk_scene;
 
 /* Packs primitive kind (low 4 bits) and corner mask (high 4 bits) into one byte. */
@@ -877,21 +896,30 @@ typedef struct wui_tk_damage_record {
     uint64_t key;
     uint64_t hash;
     wui_tk_rect2i ink;
+    uint64_t ops_hash;
+    int32_t first_key;
+    int32_t key_count;
     bool used;
 } wui_tk_damage_record;
 
-/* Incremental scope-based damage diff tracker across frames.
- * Zero-initialized {0} is valid and triggers full damage on the first frame. */
+/* Incremental damage diff tracker across frames. It compares scopes, and then the ops of each
+ * changed scope. Zero-initialized {0} is valid and triggers full damage on the first frame. */
 typedef struct wui_tk_damage_tracker {
     wui_tk_damage_record *records;
     int32_t *slots;
     int32_t count;
     int32_t cap;
     int32_t slot_cap;
+    wui_tk_scene_op_key *op_keys;
+    int32_t op_key_cap;
+    int32_t scratch_cap;
+    int32_t *scratch;
     bool valid;
 } wui_tk_damage_tracker;
 
 /* Computes incremental damage rectangles between the previous tracked frame and scene into out.
+ * A changed scope damages only the ops that differ while the sequence of scopes is unchanged,
+ * and its whole ink otherwise.
  * Reports full damage when scopes present in both frames change relative paint order. */
 WUI_TK_EXPORT void wui_tk_damage_track(
     wui_tk_damage_tracker *tracker,

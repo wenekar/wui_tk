@@ -801,6 +801,10 @@ static wui_tk_status present(
             .base = wui_tk_color_to_argb32(clear) | 0xFF000000u,
             .repaint = true,
         };
+        if (app->window.drawable.vk_surface) {
+            frame.ui_damage = &app->scene_damage;
+            frame.repaint = wui_tk_damage_is_all(&app->scene_damage);
+        }
         app->window.retry_frame = false;
 #ifdef WUI_TK_APP_ASYNC_METAL
         wui_tk_damage damage;

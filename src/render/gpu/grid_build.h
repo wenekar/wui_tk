@@ -209,6 +209,9 @@ struct wui_tk_gpu_build {
     wui_tk_vec2f *path_pts;
     wui_tk_vec2f *poly_pts;
     int *poly_idx;
+    /* When not NULL, a scene build skips the ops that draw nothing inside these rectangles. The
+     * caller sets it for one build and then restricts drawing to the same rectangles. */
+    const wui_tk_damage *region;
     uint64_t image_clock;
     int cap_clips;
     int cap_path_pts;
@@ -230,6 +233,13 @@ struct wui_tk_gpu_build {
 wui_tk_status wui_tk_gpu_grid_render_offscreen(
     wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i size,
     uint32_t *out_argb, size_t out_bytes);
+
+/* Like wui_tk_gpu_grid_render_offscreen(), but argb holds the previous frame on entry and only
+ * the rectangles of region are redrawn, as in a swapchain image that kept its pixels. region is
+ * not NULL and lies inside size. frame must draw a scene alone, without grids. */
+wui_tk_status wui_tk_gpu_grid_redraw_offscreen(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, const wui_tk_damage *region,
+    wui_tk_vec2i size, uint32_t *argb, size_t bytes);
 #endif
 
 bool wui_tk_gpu_build_init(struct wui_tk_gpu_build *b);

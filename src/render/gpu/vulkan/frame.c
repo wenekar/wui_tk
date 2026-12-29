@@ -1220,7 +1220,8 @@ static wui_tk_status vk_target_render_internal(
         }
     }
 
-    if (wui_tk_vk_present(target, image_index, pslot_idx, serial, target->allow_tearing, false,
+    if (wui_tk_vk_present(target, image_index, pslot_idx, serial, NULL,
+                          target->allow_tearing, false,
                           target->present_hook) != WUI_TK_VK_PRESENT_SHOWN) {
         return WUI_TK_ERR_IO;
     }

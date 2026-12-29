@@ -470,6 +470,7 @@ static void update_prev_target_ns(wui_tk_gpu_target *target, bool want_targeted,
 
 enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint32_t image_index,
                                                 uint32_t pslot_idx, uint64_t submit_serial,
+                                                const wui_tk_damage *damage,
                                                 bool unpaced, bool transaction,
                                                 const wui_tk_gpu_present_hook *hook) {
     if (!target || !target->ctx || !target->sc.swapchain ||
@@ -604,6 +605,32 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
     if (attach_timing) {
         *pnext_tail = &timings_info;
         pnext_tail = &timings_info.pNext;
+    }
+    VkRectLayerKHR region_rects[WUI_TK_DAMAGE_MAX_RECTS];
+    VkPresentRegionKHR region = { .pRectangles = region_rects };
+    VkPresentRegionsKHR regions_info = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR,
+        .swapchainCount = 1u,
+        .pRegions = &region,
+    };
+    if (ctx->incremental_present && damage && !wui_tk_damage_is_all(damage)) {
+        const wui_tk_vec2i extent = {
+            (int32_t)sc->extent.width, (int32_t)sc->extent.height };
+        for (int32_t i = 0; i < damage->count; i++) {
+            wui_tk_rect2i r = damage->rects[i];
+            if (wui_tk_rect2i_clip(&r, extent)) {
+                region_rects[region.rectangleCount++] = (VkRectLayerKHR){
+                    .offset = { r.x, r.y },
+                    .extent = { (uint32_t)r.width, (uint32_t)r.height },
+                };
+            }
+        }
+        if (region.rectangleCount == 0u) {
+            /* A count of 0 reports the whole image, so an unchanged frame reports one pixel. */
+            region_rects[region.rectangleCount++] = (VkRectLayerKHR){ .extent = { 1u, 1u } };
+        }
+        *pnext_tail = &regions_info;
+        pnext_tail = &regions_info.pNext;
     }
 
     VkResult pres = ctx->vk.QueuePresentKHR(ctx->graphics_queue, &pinfo);

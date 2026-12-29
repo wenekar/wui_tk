@@ -1012,7 +1012,9 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
             : caps.currentTransform,
         .compositeAlpha = alpha_flag,
         .presentMode = wui_tk_vk_mode_to_vk(plan.create_mode),
-        .clipped = VK_TRUE,
+        /* An acquired image keeps its last frame only in a swapchain that is not clipped. Grid
+         * surfaces redraw just the damage of that image. */
+        .clipped = VK_FALSE,
         .oldSwapchain = old_swapchain,
     };
 

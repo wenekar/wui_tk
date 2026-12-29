@@ -925,6 +925,7 @@ wui_tk_status wui_tk_scene_reset(wui_tk_scene *scene, wui_tk_rect2f viewport) {
     scene->cpu_image_count = 0u;
     scene->pixel_clip_depth = 0u;
     scene->text_run_count = 0u;
+    scene->op_key_count = 0u;
     return stream_reset(stream_from_scene(scene));
 }
 
@@ -939,6 +940,7 @@ void wui_tk_scene_destroy(wui_tk_scene *scene) {
     free(scene->cpu_images);
     free(scene->pixel_clips);
     free(scene->text_runs);
+    free(scene->op_keys);
     memset(scene, 0, sizeof(*scene));
 }
 
@@ -1539,6 +1541,7 @@ static bool px_scope_push(wui_tk_scene *s, uint64_t key, const void *owner, wui_
     memset(&sc, 0, sizeof(sc));
     sc.key = key;
     sc.hash = px_hash_bytes(WUI_TK_FNV1A64_BASIS, &ordinal, sizeof(ordinal));
+    sc.ops_hash = sc.hash;
     sc.owner = owner;
     sc.depth = (int32_t)s->scope_depth;
     sc.first_op = (int32_t)s->op_count;
@@ -1757,22 +1760,33 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
 
 static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
     wui_tk_scene_scope *sc = px_scope_current(s);
-    if (!sc) {
+    if (!sc || s->op_key_count >= (uint32_t)INT32_MAX ||
+        !WUI_TK_GROW(s->op_keys, s->op_key_cap, s->op_key_count + 1u)) {
         s->overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     s->op_count++;
     s->scene_flags |= WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
     wui_tk_rect2i ink = px_op_ink(s, op);
-    uint64_t h = sc->hash;
+    uint64_t h = WUI_TK_FNV1A64_BASIS;
     if (s->pixel_clip_depth > 0u) {
         wui_tk_rect2i clip = s->pixel_clips[s->pixel_clip_depth - 1u];
         h = px_hash_bytes(h, &clip, sizeof(clip));
         ink = wui_tk_rect2i_intersect(ink, clip);
     }
     h = px_hash_op(h, s, op);
-    sc->hash = h;
+    sc->ops_hash = px_hash_u64(sc->ops_hash, h);
+    h = px_hash_u64(h, (uint64_t)sc->children);
+    sc->hash = px_hash_u64(sc->hash, h);
     sc->ink = wui_tk_rect2i_union(sc->ink, ink);
+    int32_t key = (int32_t)s->op_key_count++;
+    s->op_keys[key] = (wui_tk_scene_op_key){ .hash = h, .ink = ink, .next = -1 };
+    if (sc->key_count++ > 0) {
+        s->op_keys[sc->last_key].next = key;
+    } else {
+        sc->first_key = key;
+    }
+    sc->last_key = key;
     sc->end_op = (int32_t)s->op_count;
     if (s->scope_count > 0u) {
         s->scopes[0].end_op = (int32_t)s->op_count;
@@ -1819,6 +1833,7 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
     dst->cpu_image_count = 0u;
     dst->pixel_clip_depth = 0u;
     dst->text_run_count = 0u;
+    dst->op_key_count = 0u;
     dst->textured_instance_count = 0u;
     dst->scene_flags = 0u;
     dst->overflow = 0u;
@@ -1836,7 +1851,8 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
         !px_copy_array(&dst->scopes, &dst->scope_cap, src->scopes, src->scope_count, sizeof(*src->scopes)) ||
         !px_copy_array(&dst->cpu_images, &dst->cpu_image_cap, src->cpu_images, src->cpu_image_count, sizeof(*src->cpu_images)) ||
         !px_copy_array(&dst->pixel_clips, &dst->pixel_clip_cap, src->pixel_clips, src->pixel_clip_depth, sizeof(*src->pixel_clips)) ||
-        !px_copy_array(&dst->text_runs, &dst->text_run_cap, src->text_runs, src->text_run_count, sizeof(*src->text_runs))) {
+        !px_copy_array(&dst->text_runs, &dst->text_run_cap, src->text_runs, src->text_run_count, sizeof(*src->text_runs)) ||
+        !px_copy_array(&dst->op_keys, &dst->op_key_cap, src->op_keys, src->op_key_count, sizeof(*src->op_keys))) {
         dst->overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
@@ -1857,6 +1873,7 @@ wui_tk_status wui_tk_scene_copy(wui_tk_scene *dst, const wui_tk_scene *src) {
     dst->cpu_image_count = src->cpu_image_count;
     dst->pixel_clip_depth = src->pixel_clip_depth;
     dst->text_run_count = src->text_run_count;
+    dst->op_key_count = src->op_key_count;
     dst->textured_instance_count = src->textured_instance_count;
     dst->scene_flags = src->scene_flags;
     dst->damage = src->damage;

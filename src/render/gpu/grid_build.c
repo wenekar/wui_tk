@@ -3695,6 +3695,9 @@ static bool ui_cache_replay(
 }
 #endif
 
+/* Only the cell grid build defines this type; other builds pass NULL to build_scene(). */
+struct wui_tk_gpu_ui_cache;
+
 static bool build_scene(
     struct wui_tk_gpu_build *b, wui_tk_font_session *fonts, wui_tk_font_instance *ufont,
     const wui_tk_grid_font *ui_font_desc, const wui_tk_scene *scene,
@@ -3725,6 +3728,10 @@ static bool build_scene(
             }
             b->failed = true;
             break;
+        }
+        if (b->region && op->kind > WUI_TK_OP_POP_XFORM &&
+            !wui_tk_damage_intersects(b->region, gpu_op_vis(scene, op, clip, canvas_rect))) {
+            continue;
         }
         switch (op->kind) {
         case WUI_TK_OP_PUSH_CLIP:

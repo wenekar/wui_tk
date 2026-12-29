@@ -1,4 +1,4 @@
-/* Incremental scope-based damage diff tracker across frames. */
+/* Incremental damage diff tracker across frames: scopes first, then the ops of changed scopes. */
 
 #include "wui_tk/scene.h"
 
@@ -74,6 +74,17 @@ static int32_t damage_find_record(wui_tk_damage_tracker *t, uint64_t key, int32_
     return damage_slot_find(t, key);
 }
 
+/* Copies the op keys of s, which every record then refers to. Returns false without memory. */
+static bool damage_remember_ops(wui_tk_damage_tracker *t, const wui_tk_scene *s) {
+    if (!WUI_TK_GROW_I32(t->op_keys, t->op_key_cap, (int32_t)s->op_key_count)) {
+        return false;
+    }
+    if (s->op_key_count > 0u) {
+        memcpy(t->op_keys, s->op_keys, (size_t)s->op_key_count * sizeof(*t->op_keys));
+    }
+    return true;
+}
+
 static WUI_TK_DT_COLD void damage_remember(wui_tk_damage_tracker *t, const wui_tk_scene *s) {
     if (s->scope_count > (uint32_t)(INT32_MAX / 2)) {
         wui_tk_damage_tracker_reset(t);
@@ -81,7 +92,7 @@ static WUI_TK_DT_COLD void damage_remember(wui_tk_damage_tracker *t, const wui_t
     }
     int32_t n = (int32_t)s->scope_count;
     if (!WUI_TK_GROW_I32(t->records, t->cap, n) ||
-        !WUI_TK_GROW_I32(t->slots, t->slot_cap, n * 2)) {
+        !WUI_TK_GROW_I32(t->slots, t->slot_cap, n * 2) || !damage_remember_ops(t, s)) {
         wui_tk_damage_tracker_reset(t);
         return;
     }
@@ -95,6 +106,9 @@ static WUI_TK_DT_COLD void damage_remember(wui_tk_damage_tracker *t, const wui_t
             .key = s->scopes[i].key,
             .hash = s->scopes[i].hash,
             .ink = s->scopes[i].ink,
+            .ops_hash = s->scopes[i].ops_hash,
+            .first_key = s->scopes[i].first_key,
+            .key_count = s->scopes[i].key_count,
             .used = false,
         };
     }
@@ -116,6 +130,123 @@ static WUI_TK_DT_COLD void damage_track_first(
     struct wui_tk_damage *out) {
     wui_tk_damage_add_all(out);
     damage_remember(tracker, scene);
+}
+
+/* Limits the scratch size of a diff. A larger scope damages its whole ink. */
+#define DAMAGE_DIFF_MAX_OPS (1 << 20)
+
+static bool damage_op_eq(const wui_tk_scene_op_key *a, const wui_tk_scene_op_key *b) {
+    return a->hash == b->hash && wui_tk_rect2i_eq(a->ink, b->ink);
+}
+
+static void damage_gather_ops(const wui_tk_scene_op_key *keys, int32_t key, int32_t n, int32_t *ids) {
+    for (int32_t i = 0; i < n; i++, key = keys[key].next) {
+        ids[i] = key;
+    }
+}
+
+/* Returns the slot of hash: its value is the first remaining old op with that hash, or -1. */
+static uint32_t damage_op_slot(
+    const int32_t *slots, uint32_t mask, const wui_tk_scene_op_key *keys, const int32_t *ids,
+    uint64_t hash) {
+    uint32_t s = damage_key_hash(hash) & mask;
+    while (slots[s] >= 0 && keys[ids[slots[s]]].hash != hash) {
+        s = (s + 1u) & mask;
+    }
+    return s;
+}
+
+/* Damages the ops that differ between the recorded scope rec and its new state sc. Both lists
+ * are in paint order, so the longest common subsequence of equal ops paints the same pixels
+ * outside the ink of all other ops. */
+static WUI_TK_DT_COLD void damage_diff_ops(
+    wui_tk_damage_tracker *t, const wui_tk_damage_record *rec,
+    const wui_tk_scene *scene, const wui_tk_scene_scope *sc, struct wui_tk_damage *out) {
+    int32_t m = rec->key_count;
+    int32_t n = sc->key_count;
+    if (m > DAMAGE_DIFF_MAX_OPS || n > DAMAGE_DIFF_MAX_OPS ||
+        !WUI_TK_GROW_I32(t->scratch, t->scratch_cap, 6 * m + 4 * n + 4)) {
+        wui_tk_damage_add(out, rec->ink);
+        wui_tk_damage_add(out, sc->ink);
+        return;
+    }
+    const wui_tk_scene_op_key *was = t->op_keys;
+    const wui_tk_scene_op_key *now = scene->op_keys;
+    int32_t *old_ids = t->scratch;
+    int32_t *new_ids = old_ids + m;
+    int32_t *match = new_ids + n;  /* Per new op: the equal old op, or -1. */
+    int32_t *prev = match + n;     /* Per new op: the preceding op of its subsequence. */
+    int32_t *tails = prev + n;     /* Per length: the last op of the best subsequence. */
+    int32_t *next = tails + n;     /* Per old op: the next op with that hash, -1, or -2. */
+    int32_t *slots = next + m;
+    damage_gather_ops(was, rec->first_key, m, old_ids);
+    damage_gather_ops(now, sc->first_key, n, new_ids);
+    while (m > 0 && n > 0 && damage_op_eq(&was[old_ids[0]], &now[new_ids[0]])) {
+        old_ids++;
+        new_ids++;
+        m--;
+        n--;
+    }
+    while (m > 0 && n > 0 && damage_op_eq(&was[old_ids[m - 1]], &now[new_ids[n - 1]])) {
+        m--;
+        n--;
+    }
+
+    uint32_t cap = 4u;
+    while (cap < 2u * (uint32_t)m) {
+        cap *= 2u;
+    }
+    memset(slots, 0xFF, (size_t)cap * sizeof(*slots));
+    for (int32_t i = m - 1; i >= 0; i--) {
+        uint32_t s = damage_op_slot(slots, cap - 1u, was, old_ids, was[old_ids[i]].hash);
+        next[i] = slots[s];
+        slots[s] = i;
+    }
+    int32_t len = 0;
+    for (int32_t j = 0; j < n; j++) {
+        uint32_t s = damage_op_slot(slots, cap - 1u, was, old_ids, now[new_ids[j]].hash);
+        int32_t i = slots[s];
+        match[j] = -1;
+        if (i < 0 || next[i] == -2) {
+            continue;
+        }
+        if (next[i] >= 0) {
+            slots[s] = next[i];
+        } else {
+            next[i] = -2; /* The slot must stay occupied for the probes of other hashes. */
+        }
+        if (!damage_op_eq(&was[old_ids[i]], &now[new_ids[j]])) {
+            continue;
+        }
+        match[j] = i;
+        int32_t lo = 0;
+        for (int32_t hi = len; lo < hi;) {
+            int32_t mid = lo + (hi - lo) / 2;
+            if (match[tails[mid]] < i) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        prev[j] = lo > 0 ? tails[lo - 1] : -1;
+        tails[lo] = j;
+        len += lo == len;
+    }
+
+    int32_t keep = len > 0 ? tails[len - 1] : -1;
+    for (int32_t j = n - 1; j >= 0; j--) {
+        if (j != keep) {
+            wui_tk_damage_add(out, now[new_ids[j]].ink);
+            continue;
+        }
+        while (--m > match[j]) {
+            wui_tk_damage_add(out, was[old_ids[m]].ink);
+        }
+        keep = prev[j];
+    }
+    while (--m >= 0) {
+        wui_tk_damage_add(out, was[old_ids[m]].ink);
+    }
 }
 
 static WUI_TK_DT_COLD void damage_track_slow_diff(
@@ -151,13 +282,19 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
                  * update in place without clearing or rebuilding the hash table. */
                 for (; i < n; i++) {
                     if (records[i].hash != scopes[i].hash) {
-                        if ((out->flags & WUI_TK_DAMAGE_ALL) == 0u) {
-                            wui_tk_damage_add(out, records[i].ink);
-                            wui_tk_damage_add(out, scopes[i].ink);
-                        }
+                        damage_diff_ops(tracker, &records[i], scene, &scopes[i], out);
                         records[i].hash = scopes[i].hash;
+                        records[i].ops_hash = scopes[i].ops_hash;
                         records[i].ink = scopes[i].ink;
                     }
+                }
+                /* A changed op count moves the keys of unchanged scopes as well. */
+                for (i = 0; i < n; i++) {
+                    records[i].first_key = scopes[i].first_key;
+                    records[i].key_count = scopes[i].key_count;
+                }
+                if (!damage_remember_ops(tracker, scene)) {
+                    wui_tk_damage_tracker_reset(tracker);
                 }
                 return;
             }
@@ -181,7 +318,7 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
         }
         last_match = j;
         tracker->records[j].used = true;
-        if (tracker->records[j].hash != sc->hash) {
+        if (tracker->records[j].ops_hash != sc->ops_hash) {
             wui_tk_damage_add(out, tracker->records[j].ink);
             wui_tk_damage_add(out, sc->ink);
         }
@@ -343,5 +480,7 @@ void wui_tk_damage_tracker_destroy(wui_tk_damage_tracker *tracker) {
     }
     free(tracker->records);
     free(tracker->slots);
+    free(tracker->op_keys);
+    free(tracker->scratch);
     memset(tracker, 0, sizeof(*tracker));
 }

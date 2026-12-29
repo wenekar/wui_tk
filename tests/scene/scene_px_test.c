@@ -189,7 +189,8 @@ static void scene_part_damage_test(void) {
     emit_tabs(&s, "a much longer title");
     wui_tk_damage_track(&t, &s, &d);
     assert(!wui_tk_damage_is_all(&d) && d.count > 0);
-    assert(damage_covers(&d, r_at(200, 4, 190, 22)));
+    assert(damage_covers(&d, r_at(216, 7, 144, 16)));
+    assert(!damage_touches(&d, r_at(200, 4, 8, 22)));
     assert(!damage_touches(&d, r_at(0, 0, 190, 30)));
     assert(!damage_touches(&d, r_at(400, 0, 200, 30)));
     wui_tk_damage_tracker_destroy(&t);
@@ -855,6 +856,174 @@ static void scene_px_circle_and_ripple_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+/* A scene of overlapping opaque rectangles: the parent paints ops before and after a child. */
+enum { DIFF_SIDE = 48, DIFF_MAX = 40 };
+
+struct diff_op {
+    wui_tk_rect2i rect;
+    uint32_t color;
+};
+
+struct diff_scene {
+    struct diff_op ops[DIFF_MAX];
+    int count;
+    int child_at; /* The child scope starts before this op. */
+    wui_tk_rect2i child;
+};
+
+static void diff_emit(wui_tk_scene *s, const struct diff_scene *in) {
+    static int parent, child;
+    assert(wui_tk_scene_reset(s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(s, &parent, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    for (int i = 0; i <= in->count; i++) {
+        if (i == in->child_at) {
+            assert(wui_tk_scene_begin_node(s, &child, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(s, in->child, argb(0xFFFFFFFFu)) == WUI_TK_OK);
+            assert(wui_tk_scene_end_scope(s) == WUI_TK_OK);
+        }
+        if (i < in->count) {
+            assert(wui_tk_scene_add_rect_px(s, in->ops[i].rect, argb(in->ops[i].color)) == WUI_TK_OK);
+        }
+    }
+    assert(wui_tk_scene_end_scope(s) == WUI_TK_OK);
+}
+
+/* Paints the ops of s in order, limited to the pixels inside damage d, or all pixels for NULL. */
+static void diff_paint(uint32_t *px, const wui_tk_scene *s, const wui_tk_damage *d) {
+    for (int i = 0; i < DIFF_SIDE * DIFF_SIDE; i++) {
+        int x = i % DIFF_SIDE, y = i / DIFF_SIDE;
+        if (d && !wui_tk_damage_intersects(d, r_at(x, y, 1, 1))) {
+            continue;
+        }
+        px[i] = 0u;
+        for (uint32_t k = 0u; k < s->op_count; k++) {
+            if (wui_tk_rect2i_overlaps(s->ops[k].bounds_px, r_at(x, y, 1, 1))) {
+                px[i] = (uint32_t)s->ops[k].color0.r << 16 | (uint32_t)s->ops[k].color0.g << 8 |
+                        s->ops[k].color0.b;
+            }
+        }
+    }
+}
+
+static int diff_rand(uint32_t *state, int limit) {
+    *state = *state * 1103515245u + 12345u;
+    return (int)((*state >> 16) % (uint32_t)limit);
+}
+
+static struct diff_op diff_random_op(uint32_t *seed) {
+    /* Few positions and colors, so equal ops occur at several places in the list. */
+    return (struct diff_op){
+        r_at(diff_rand(seed, 6) * 7, diff_rand(seed, 6) * 7, 3 + diff_rand(seed, 3) * 5,
+             3 + diff_rand(seed, 3) * 5),
+        0xFF000000u | (uint32_t)(diff_rand(seed, 4) + 1) * 0x203040u,
+    };
+}
+
+/* Repainting only the damage of random insertions, removals, moves, and replacements results
+ * in the same pixels as painting the whole scene. */
+static void scene_damage_op_diff_random_test(void) {
+    static uint32_t kept[DIFF_SIDE * DIFF_SIDE], full[DIFF_SIDE * DIFF_SIDE];
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    struct diff_scene in = { .count = 12, .child_at = 6, .child = r_at(10, 10, 20, 20) };
+    uint32_t seed = 7u;
+    for (int i = 0; i < in.count; i++) {
+        in.ops[i] = diff_random_op(&seed);
+    }
+    int partial = 0;
+    for (int round = 0; round < 3000; round++) {
+        for (int edits = round ? diff_rand(&seed, 4) : 0; edits > 0; edits--) {
+            int at = diff_rand(&seed, in.count);
+            int to = diff_rand(&seed, in.count);
+            struct diff_op op = in.ops[at];
+            switch (diff_rand(&seed, 5)) {
+            case 0:
+                if (in.count < DIFF_MAX) {
+                    memmove(&in.ops[at + 1], &in.ops[at], (size_t)(in.count++ - at) * sizeof(op));
+                    in.ops[at] = diff_random_op(&seed);
+                }
+                break;
+            case 1:
+                if (in.count > 1) {
+                    memmove(&in.ops[at], &in.ops[at + 1], (size_t)(--in.count - at) * sizeof(op));
+                }
+                break;
+            case 2:
+                memmove(&in.ops[at], &in.ops[at + 1], (size_t)(in.count - 1 - at) * sizeof(op));
+                memmove(&in.ops[to + 1], &in.ops[to], (size_t)(in.count - 1 - to) * sizeof(op));
+                in.ops[to] = op;
+                break;
+            case 3:
+                in.ops[at] = diff_random_op(&seed);
+                break;
+            default:
+                in.child_at = diff_rand(&seed, in.count + 1);
+                break;
+            }
+            if (in.child_at > in.count) {
+                in.child_at = in.count;
+            }
+        }
+        diff_emit(&s, &in);
+        wui_tk_damage d;
+        wui_tk_damage_track(&t, &s, &d);
+        partial += !wui_tk_damage_is_all(&d);
+        diff_paint(kept, &s, wui_tk_damage_is_all(&d) ? NULL : &d);
+        diff_paint(full, &s, NULL);
+        assert(memcmp(kept, full, sizeof(full)) == 0);
+    }
+    assert(partial == 2999);
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
+/* Text rows with a caret on top, as an editor paints them in a single scope. */
+static void emit_editor(wui_tk_scene *s, int edited, const char *text, int caret_x) {
+    static int owner;
+    const wui_tk_grid_text_style style = { .advance = 8, .cell_h = 16 };
+    assert(wui_tk_scene_reset(s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(s, &owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(s, r_at(0, 0, 400, 400), argb(0xFF101010u)) == WUI_TK_OK);
+    for (int row = 0; row < 20; row++) {
+        assert(wui_tk_scene_add_grid_text_px(
+                   s, r_at(20, row * 20, 160, 16), style, argb(0xFFE0E0E0u),
+                   wui_tk_cstr(row == edited ? text : "same text")) == WUI_TK_OK);
+    }
+    if (caret_x >= 0) {
+        assert(wui_tk_scene_add_rect_px(s, r_at(caret_x, 100, 2, 16), argb(0xFFFFFFFFu)) == WUI_TK_OK);
+    }
+    assert(wui_tk_scene_end_scope(s) == WUI_TK_OK);
+}
+
+static void scene_damage_op_diff_test(void) {
+    const wui_tk_rect2i caret = r_at(300, 100, 2, 16);
+    const wui_tk_rect2i moved = r_at(320, 100, 2, 16);
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    wui_tk_damage d = {0};
+    emit_editor(&s, -1, NULL, 300);
+    wui_tk_damage_track(&t, &s, &d);
+
+    /* A caret that blinks or moves damages only its own pixels. */
+    emit_editor(&s, -1, NULL, -1);
+    wui_tk_damage_track(&t, &s, &d);
+    assert(!wui_tk_damage_is_all(&d) && d.count == 1 && wui_tk_rect2i_eq(d.rects[0], caret));
+    emit_editor(&s, -1, NULL, 300);
+    wui_tk_damage_track(&t, &s, &d);
+    assert(d.count == 1 && wui_tk_rect2i_eq(d.rects[0], caret));
+    emit_editor(&s, -1, NULL, 320);
+    wui_tk_damage_track(&t, &s, &d);
+    assert(d.count == 2 && damage_covers(&d, caret) && damage_covers(&d, moved));
+
+    /* An edited row damages only that row. */
+    emit_editor(&s, 5, "same texts", 320);
+    wui_tk_damage_track(&t, &s, &d);
+    assert(!wui_tk_damage_is_all(&d) && damage_covers(&d, r_at(20, 100, 80, 16)));
+    assert(!damage_touches(&d, r_at(0, 0, 400, 96)) && !damage_touches(&d, r_at(0, 120, 400, 280)));
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 int main(void) {
     scene_builder_bounds_test();
     scene_copy_test();
@@ -871,6 +1040,8 @@ int main(void) {
     scene_damage_shifted_scope_test();
     scene_damage_reordered_groups_test();
     scene_damage_many_scopes_test();
+    scene_damage_op_diff_test();
+    scene_damage_op_diff_random_test();
     scene_px_misc_ops_test();
     scene_px_circle_and_ripple_test();
     scene_text_run_test();

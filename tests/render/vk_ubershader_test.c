@@ -1,5 +1,6 @@
 /* Offscreen Vulkan tests for unified grid ubershader batching, blank-space glyph skipping,
- * dual-source vs single-output fallback pixel parity, and steady-state build reuse. */
+ * dual-source vs single-output fallback pixel parity, steady-state build reuse, and redraws of
+ * the damaged part of a frame. */
 
 #ifdef NDEBUG
 #  undef NDEBUG
@@ -647,6 +648,142 @@ static void test_steady_state_build_reuse(wui_tk_font_session *fonts) {
     wui_tk_widget_destroy(tree);
 }
 
+enum { REDRAW_W = 320, REDRAW_H = 240, REDRAW_OPS = 40 };
+
+static int redraw_rand(uint32_t *seed, int n) {
+    *seed = *seed * 1103515245u + 12345u;
+    return (int)((*seed >> 16) % (uint32_t)n);
+}
+
+static wui_tk_color redraw_color(uint32_t *seed) {
+    return wui_tk_rgba((uint8_t)redraw_rand(seed, 256), (uint8_t)redraw_rand(seed, 256),
+                       (uint8_t)redraw_rand(seed, 256),
+                       redraw_rand(seed, 2) ? 255u : (uint8_t)(40 + redraw_rand(seed, 200)));
+}
+
+/* Appends one primitive that depends only on seed, so equal seeds give equal ops. */
+static void redraw_add_op(wui_tk_scene *s, uint32_t seed) {
+    static const uint32_t image_px[8 * 8] = { [9] = 0xFFFF2020u, [18] = 0xFF20FF20u,
+                                              [27] = 0x802020FFu, [36] = 0xFFFFFFFFu };
+    const wui_tk_image_ref image = { .pixels = image_px, .gen = 1u, .size = { 8, 8 } };
+    const int kind = redraw_rand(&seed, 15);
+    const wui_tk_rect2i r = wui_tk_rect2i_make(
+        redraw_rand(&seed, REDRAW_W) - 20, redraw_rand(&seed, REDRAW_H) - 20,
+        6 + redraw_rand(&seed, 90), 6 + redraw_rand(&seed, 50));
+    const float fx = (float)r.x + (float)redraw_rand(&seed, 8) / 8.0f;
+    const float fy = (float)r.y + (float)redraw_rand(&seed, 8) / 8.0f;
+    const wui_tk_rect2f rf = wui_tk_rect2f_make(fx, fy, (float)r.width, (float)r.height + 0.375f);
+    const wui_tk_color c = redraw_color(&seed);
+    const wui_tk_color c2 = redraw_color(&seed);
+    const wui_tk_scene_style st = { .color = c, .blend = WUI_TK_BLEND_ALPHA };
+    const wui_tk_scene_text_style text = {
+        .role = WUI_TK_FONT_REGULAR, .size_px = 11.0f + (float)redraw_rand(&seed, 12), .color = c };
+    const wui_tk_vec2f pts[4] = {
+        { fx, fy }, { fx + (float)r.width, fy + 3.5f },
+        { fx + (float)r.width * 0.7f, fy + (float)r.height }, { fx + 2.0f, fy + 9.25f } };
+    wui_tk_status ok = WUI_TK_OK;
+    switch (kind) {
+    case 0: ok = wui_tk_scene_add_rect_px(s, r, c); break;
+    case 1: ok = wui_tk_scene_add_rounded_rect_px(s, r, 7, c); break;
+    case 2: ok = wui_tk_scene_add_rounded_rect_stroke_px(s, r, 6, 2, c); break;
+    case 3: ok = wui_tk_scene_add_shadow_px(s, r, 5, 9, c); break;
+    case 4: ok = wui_tk_scene_add_circle_px(s, wui_tk_vec2i_make(r.x, r.y), 13, c, 200u); break;
+    case 5: ok = wui_tk_scene_add_rect_f_px(s, rf, &st); break;
+    case 6: ok = wui_tk_scene_add_path_px(s, pts, 4u, true, true, 1.0f, &st); break;
+    case 7: ok = wui_tk_scene_add_path_px(s, pts, 4u, false, false, 2.5f, &st); break;
+    case 8: ok = wui_tk_scene_add_linear_gradient_px(s, rf, pts[0], pts[2], c, c2, &st); break;
+    case 9: ok = wui_tk_scene_add_radial_gradient_px(s, rf, pts[1], 40.0f, c, c2, &st); break;
+    case 10: ok = wui_tk_scene_add_wavy_underline_px(s, r, 2, 8, 1, c); break;
+    case 11: ok = wui_tk_scene_add_blend_rect_px(s, r, c, 90u); break;
+    case 12: ok = wui_tk_scene_add_cpu_image_rect_px(s, r, &image, NULL); break;
+    case 13:
+        ok = wui_tk_scene_add_grid_text_px(
+            s, wui_tk_rect2i_make(r.x, r.y, 80, 18),
+            (wui_tk_grid_text_style){ .advance = 8, .cell_h = 18 }, c, wui_tk_cstr("fj Wag_Q"));
+        break;
+    default:
+        ok = wui_tk_scene_add_text_run_px(
+            s, wui_tk_rect2i_make(r.x, r.y, 120, 24), wui_tk_cstr("fjord Wavy"), &text);
+        break;
+    }
+    assert(ok == WUI_TK_OK);
+}
+
+/* Redrawing only the tracked damage of random edits over the previous frame results in the same
+ * pixels as drawing the whole frame, for every primitive and clip. One sequence uses one blend
+ * path, because the two paths can round a blended channel differently. */
+static void test_redraw_region(
+    wui_tk_gpu_context *ctx, wui_tk_font_session *fonts, bool dual_src) {
+    static uint32_t kept[REDRAW_W * REDRAW_H], full[REDRAW_W * REDRAW_H];
+    const wui_tk_vec2i sz = { REDRAW_W, REDRAW_H };
+    wui_tk_scene scene = {0};
+    wui_tk_damage_tracker tracker = {0};
+    uint32_t ops[REDRAW_OPS];
+    uint32_t seed = 3u;
+    for (int i = 0; i < REDRAW_OPS; i++) {
+        ops[i] = (uint32_t)redraw_rand(&seed, 1 << 15) + 1u;
+    }
+    uint32_t culled = 0u;
+    int failed = 0;
+    ctx->test_disable_dual_src = !dual_src;
+    for (int round = 0; round < 300; round++) {
+        for (int edits = round ? redraw_rand(&seed, 3) : 0; edits > 0; edits--) {
+            ops[redraw_rand(&seed, REDRAW_OPS)] = (uint32_t)redraw_rand(&seed, 1 << 15) + 1u;
+        }
+        assert(wui_tk_scene_reset(&scene, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&scene, ops, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+        for (int i = 0; i < REDRAW_OPS; i++) {
+            if (i == 10) {
+                assert(wui_tk_scene_push_clip_px(
+                           &scene, wui_tk_rect2i_make(30, 20, 200, 150)) == WUI_TK_OK);
+            } else if (i == 20) {
+                assert(wui_tk_scene_push_rounded_clip_px(
+                           &scene, wui_tk_rect2i_make(40, 30, 220, 160), 24) == WUI_TK_OK);
+            } else if (i == 26 || i == 30) {
+                assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+            }
+            redraw_add_op(&scene, ops[i]);
+        }
+        assert(wui_tk_scene_end_scope(&scene) == WUI_TK_OK);
+        wui_tk_damage d;
+        wui_tk_damage_track(&tracker, &scene, &d);
+        wui_tk_damage region = {0};
+        for (int32_t i = 0; i < d.count; i++) {
+            wui_tk_rect2i r = d.rects[i];
+            if (wui_tk_rect2i_clip(&r, sz)) {
+                region.rects[region.count++] = r;
+            }
+        }
+
+        const wui_tk_gpu_grid_frame frame = { .fonts = fonts, .ui = &scene, .base = 0xFF141820u };
+        wui_tk_vk_grid_stats whole, part;
+        assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, sz, full, sizeof(full)) == WUI_TK_OK);
+        wui_tk_vk_grid_last_stats(ctx, &whole);
+        if (wui_tk_damage_is_all(&d)) {
+            assert(round == 0);
+            memcpy(kept, full, sizeof(kept));
+            continue;
+        }
+        assert(wui_tk_gpu_grid_redraw_offscreen(
+                   ctx, &frame, &region, sz, kept, sizeof(kept)) == WUI_TK_OK);
+        wui_tk_vk_grid_last_stats(ctx, &part);
+        assert(part.instances <= whole.instances);
+        culled += part.instances < whole.instances;
+        uint32_t max_ch = 0u;
+        uint32_t bad = count_non_zero_diffs(kept, full, REDRAW_W * REDRAW_H, &max_ch);
+        if (bad) {
+            fprintf(stderr, "redraw round %d: %u pixels differ, max %u\n", round, bad, max_ch);
+            failed++;
+            memcpy(kept, full, sizeof(kept));
+        }
+    }
+    assert(failed == 0);
+    assert(culled > 200u);
+    ctx->test_disable_dual_src = false;
+    wui_tk_damage_tracker_destroy(&tracker);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     wui_tk_srgb_build_luts();
     wui_tk_gpu_context *ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){
@@ -667,6 +804,8 @@ int main(void) {
     test_all_primitives_dual_vs_fallback_parity(ctx, fonts);
     test_clipped_scrollview_batching_and_parity(ctx, fonts);
     test_steady_state_build_reuse(fonts);
+    test_redraw_region(ctx, fonts, true);
+    test_redraw_region(ctx, fonts, false);
 
     wui_tk_font_done_session(fonts);
     wui_tk_gpu_destroy(ctx);

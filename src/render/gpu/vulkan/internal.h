@@ -31,6 +31,7 @@ typedef pthread_t wui_tk_vk_thread;
 
 #include <vulkan/vulkan.h>
 
+#include "wui_tk/damage.h"
 #include "wui_tk/gpu.h"
 #include "base/spi/handle.h"
 
@@ -122,6 +123,7 @@ typedef struct wui_tk_vk_fns {
     PFN_vkEndCommandBuffer EndCommandBuffer;
     PFN_vkCmdPipelineBarrier2 CmdPipelineBarrier2;
     PFN_vkCmdClearColorImage CmdClearColorImage;
+    PFN_vkCmdClearAttachments CmdClearAttachments;
     PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
     PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
     PFN_vkCmdBeginRendering CmdBeginRendering;
@@ -511,6 +513,7 @@ struct wui_tk_gpu_context {
     bool timing_rel;
     bool calibrated;
     bool fifo_latest_ready;
+    bool incremental_present;
     bool has_swapchain_flags_caps;
     _Atomic bool device_lost;
     /* White-box waiter collector mode inherited by newly created targets (WUI_TK_VK_WAITER_*). */
@@ -612,8 +615,11 @@ void wui_tk_vk_abandon_image(wui_tk_gpu_target *target, uint32_t image_index,
                              uint32_t acq_idx, uint64_t used_serial);
 void wui_tk_vk_abandon_submitted_image(wui_tk_gpu_target *target, uint32_t image_index,
                                        uint32_t pslot_idx, uint64_t used_serial);
+/* Presents image_index. damage lists the pixels that differ from the frame shown last and may
+ * lie outside the image; NULL or a whole-surface damage reports every pixel. */
 enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint32_t image_index,
                                                 uint32_t pslot_idx, uint64_t submit_serial,
+                                                const wui_tk_damage *damage,
                                                 bool unpaced, bool transaction,
                                                 const wui_tk_gpu_present_hook *hook);
 

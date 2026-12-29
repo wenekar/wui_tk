@@ -101,9 +101,25 @@ struct wui_tk_vk_grid_texture {
 };
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
+/* Damage that the swapchain images of one grid surface still miss. An image keeps the frame drawn
+ * into it last, so redrawing pending[i] in image i gives the current frame. */
+struct grid_image_damage {
+    /* wui_tk_vk_swapchain.generation that pending describes, or 0 for none. */
+    uint64_t chain;
+    /* Frame properties outside the scene that change its pixels. */
+    const wui_tk_font_session *fonts;
+    uint64_t font_epoch;
+    wui_tk_grid_font ui_font;
+    uint32_t base;
+    /* Changes since the frame that the presentation engine showed last. */
+    wui_tk_damage unshown;
+    wui_tk_damage pending[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
+};
+
 struct wui_tk_vk_grid_surface {
     wui_tk_gpu_context *ctx;
     wui_tk_gpu_target *target;
+    struct grid_image_damage damage;
     struct wui_tk_vk_grid_texture pixels;
     wui_tk_vec2i request_size;
     /* Highest timeline serial submitted by frames of this grid surface (covers pixels uploads). */
@@ -1083,6 +1099,7 @@ static bool grid_target_prepare(
     if (!gs->target || (void *)gs->target->surface != td->vk_surface) {
         wui_tk_gpu_target_destroy(gs->target);
         gs->target = NULL;
+        gs->damage.chain = 0u;
         wui_tk_gpu_target_desc d = *td;
         d.width = (uint32_t)size.x;
         d.height = (uint32_t)size.y;
@@ -1149,6 +1166,125 @@ static wui_tk_vec2i target_bounds(const wui_tk_gpu_target *t, wui_tk_vec2i canva
         canvas.y < (int32_t)t->sc.extent.height ? canvas.y : (int32_t)t->sc.extent.height);
 }
 
+static void damage_merge(wui_tk_damage *into, const wui_tk_damage *from) {
+    if (!from || wui_tk_damage_is_all(from)) {
+        wui_tk_damage_add_all(into);
+        return;
+    }
+    for (int32_t i = 0; i < from->count; i++) {
+        wui_tk_damage_add(into, from->rects[i]);
+    }
+}
+
+/* Returns the changes of frame since the previous frame of the surface, or NULL when they are not
+ * known. Grids report no damage here, and wui_tk_gpu_update_image() changes the pixels of a GPU
+ * image without changing the scene. */
+static const wui_tk_damage *frame_damage(
+    const wui_tk_framebuffer *fb, const wui_tk_gpu_grid_frame *frame) {
+    if (fb->fresh || fb->transaction || frame->repaint || frame->grid || frame->graphics ||
+        frame->behind_text || frame->behind_cells || frame->grid_slot_count > 0u ||
+        !frame->ui || !wui_tk_scene_is_valid(frame->ui)) {
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < frame->ui->op_count; i++) {
+        const wui_tk_scene_op *op = &frame->ui->ops[i];
+        if (op->kind == WUI_TK_OP_IMAGE && !(op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS)) {
+            return NULL;
+        }
+    }
+    return frame->ui_damage;
+}
+
+/* Adds the changes of frame to every image of the surface. Runs for each frame, also for one that
+ * is dropped later, because the next frame reports only the changes after this one. */
+static void image_damage_add_frame(
+    struct wui_tk_vk_grid_surface *gs, const wui_tk_framebuffer *fb,
+    const wui_tk_gpu_grid_frame *frame) {
+    struct grid_image_damage *d = &gs->damage;
+    uint64_t epoch = 0u;
+    if (frame->fonts) {
+        (void)wui_tk_font_get_epoch(frame->fonts, &epoch);
+    }
+    const wui_tk_damage *changes = frame_damage(fb, frame);
+    if (d->fonts != frame->fonts || d->font_epoch != epoch || d->base != frame->base ||
+        d->ui_font.size_pt != frame->ui_font.size_pt ||
+        d->ui_font.scale_120 != frame->ui_font.scale_120) {
+        changes = NULL;
+    }
+    d->fonts = frame->fonts;
+    d->font_epoch = epoch;
+    d->ui_font = frame->ui_font;
+    d->base = frame->base;
+    damage_merge(&d->unshown, changes);
+    for (uint32_t i = 0u; gs->target && i < gs->target->sc.image_count; i++) {
+        damage_merge(&d->pending[i], changes);
+    }
+}
+
+static void image_damage_add_all(struct wui_tk_vk_grid_surface *gs) {
+    wui_tk_damage_add_all(&gs->damage.unshown);
+    for (uint32_t i = 0u; i < WUI_TK_VK_SWAPCHAIN_IMAGES_MAX; i++) {
+        wui_tk_damage_add_all(&gs->damage.pending[i]);
+    }
+}
+
+/* Returns the rectangles to redraw in image image_index, or NULL to redraw all of it. Loading the
+ * old pixels pays off only while most of them stay. */
+static const wui_tk_damage *image_damage_region(
+    const struct wui_tk_vk_grid_surface *gs, uint32_t image_index, wui_tk_vec2i canvas,
+    wui_tk_damage *storage) {
+    const wui_tk_vk_swapchain *sc = &gs->target->sc;
+    const wui_tk_damage *pending = &gs->damage.pending[image_index];
+    if (wui_tk_damage_is_all(pending) || sc->extent.width != (uint32_t)canvas.x ||
+        sc->extent.height != (uint32_t)canvas.y) {
+        return NULL;
+    }
+    int64_t area = 0;
+    *storage = (wui_tk_damage){0};
+    for (int32_t i = 0; i < pending->count; i++) {
+        wui_tk_rect2i r = pending->rects[i];
+        if (wui_tk_rect2i_clip(&r, canvas)) {
+            storage->rects[storage->count++] = r;
+            area += (int64_t)r.width * r.height;
+        }
+    }
+    return area <= (int64_t)canvas.x * canvas.y / 2 ? storage : NULL;
+}
+
+/* A swapchain image held for one frame. */
+struct grid_image {
+    uint32_t index;
+    uint32_t acquire;
+    bool held;
+};
+
+static bool grid_image_acquire(
+    wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
+    struct wui_tk_vk_grid_surface *gs, const wui_tk_framebuffer *fb,
+    const wui_tk_gpu_target_desc *td, uint64_t wait_ns, uint64_t *observed_completed,
+    struct grid_image *img) {
+    if (!grid_target_prepare(ctx, g, gs, td, fb->size, fb->transaction) ||
+        !grid_swapchain_acquire(ctx, g, gs, fb->size, td->allow_tearing, fb->transaction,
+                                wait_ns, observed_completed, &img->index, &img->acquire)) {
+        return false;
+    }
+    img->held = true;
+    if (gs->damage.chain != gs->target->sc.generation) {
+        gs->damage.chain = gs->target->sc.generation;
+        image_damage_add_all(gs);
+    }
+    return true;
+}
+
+/* Gives back an image that no submitted frame uses. Its pixels are undefined afterwards. */
+static void grid_image_abandon(struct wui_tk_vk_grid_surface *gs, struct grid_image *img) {
+    if (img->held) {
+        wui_tk_vk_abandon_image(gs->target, img->index, img->acquire, 0u);
+        wui_tk_damage_add_all(&gs->damage.pending[img->index]);
+        img->held = false;
+    }
+}
+
 static bool frame_begin(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot) {
     if (ctx->vk.ResetCommandPool(ctx->device, slot->cmd_pool, 0u) != VK_SUCCESS) {
         return false;
@@ -1160,15 +1296,20 @@ static bool frame_begin(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot) {
     return ctx->vk.BeginCommandBuffer(slot->cmd, &info) == VK_SUCCESS;
 }
 
+/* Begins rendering into image, which is in layout from. VK_IMAGE_LAYOUT_UNDEFINED discards its
+ * pixels and fills it with clear, unless clear is NULL. Any other layout keeps the pixels; region
+ * then lists the rectangles to fill with clear. */
 static void pass_begin_view(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, VkCommandBuffer cmd,
-    VkImage image, VkImageView view, VkExtent2D extent, wui_tk_vec2i canvas,
-    bool stretch_scale, const VkClearColorValue *clear) {
+    VkImage image, VkImageView view, VkImageLayout from, VkExtent2D extent, wui_tk_vec2i canvas,
+    bool stretch_scale, const VkClearColorValue *clear, const wui_tk_damage *region) {
+    const bool keep = from != VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageMemoryBarrier2 to_target = image_barrier(
-        image,
-        VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    to_target.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        image, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    to_target.srcStageMask |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (keep) {
+        to_target.dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+    }
     VkDependencyInfo dep = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .imageMemoryBarrierCount = 1u,
@@ -1180,7 +1321,9 @@ static void pass_begin_view(
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
         .imageView = view,
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .loadOp = keep    ? VK_ATTACHMENT_LOAD_OP_LOAD
+                  : clear ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                          : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
     };
     if (clear) {
@@ -1194,6 +1337,21 @@ static void pass_begin_view(
         .pColorAttachments = &color,
     };
     ctx->vk.CmdBeginRendering(cmd, &rendering);
+    if (keep && clear && region && region->count > 0) {
+        const VkClearAttachment fill = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .clearValue.color = *clear,
+        };
+        VkClearRect rects[WUI_TK_DAMAGE_MAX_RECTS];
+        for (int32_t i = 0; i < region->count; i++) {
+            const wui_tk_rect2i r = region->rects[i];
+            rects[i] = (VkClearRect){
+                .rect = { { r.x, r.y }, { (uint32_t)r.width, (uint32_t)r.height } },
+                .layerCount = 1u,
+            };
+        }
+        ctx->vk.CmdClearAttachments(cmd, 1u, &fill, (uint32_t)region->count, rects);
+    }
 
     /* During maintenance1 STRETCH scaling, draw the logical canvas into the old swapchain extent
      * so the presentation engine stretches it back to the live window size. */
@@ -1217,9 +1375,10 @@ static void pass_begin_view(
 static void pass_begin(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, VkCommandBuffer cmd,
     const wui_tk_gpu_target *t, uint32_t image_index, wui_tk_vec2i canvas,
-    const VkClearColorValue *clear) {
+    const VkClearColorValue *clear, const wui_tk_damage *region) {
     pass_begin_view(ctx, g, cmd, t->sc.images[image_index], t->sc.views[image_index],
-                    t->sc.extent, canvas, target_uses_stretch(t, canvas), clear);
+                    region ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED,
+                    t->sc.extent, canvas, target_uses_stretch(t, canvas), clear, region);
 }
 
 /* SUBMIT_NOT_PRESENTED reports a frame whose command buffer runs although the presentation
@@ -1234,7 +1393,8 @@ static enum frame_submit_result frame_submit(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_surface *gs, wui_tk_vk_frame_slot *slot,
     uint32_t image_index, uint32_t acq_idx, uint64_t *observed_completed,
     const VkSemaphoreSubmitInfo *extra_waits, uint32_t extra_wait_count,
-    bool unpaced, bool transaction, const wui_tk_gpu_present_hook *hook) {
+    const wui_tk_damage *damage, bool unpaced, bool transaction,
+    const wui_tk_gpu_present_hook *hook) {
     wui_tk_gpu_target *t = gs->target;
     ctx->vk.CmdEndRendering(slot->cmd);
     VkImageMemoryBarrier2 to_present = image_barrier(
@@ -1306,7 +1466,7 @@ static enum frame_submit_result frame_submit(
     gs->last_serial = serial;
     wui_tk_vk_mark_acquire_consumed(t, acq_idx, serial);
 
-    if (wui_tk_vk_present(t, image_index, pslot_idx, serial, unpaced, transaction, hook) ==
+    if (wui_tk_vk_present(t, image_index, pslot_idx, serial, damage, unpaced, transaction, hook) ==
         WUI_TK_VK_PRESENT_SHOWN) {
         return SUBMIT_PRESENTED;
     }
@@ -1699,11 +1859,16 @@ static bool cmd_needs_dual(
     return false;
 }
 
+static void commands_record_rect(
+    struct record_state *rs, wui_tk_rect2i bounds, bool stretch_scale, VkExtent2D extent);
+
+/* Records the draw commands of the build, clipped to region, or to bounds when region is NULL.
+ * region is not combined with stretch_scale. */
 static void commands_record(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     const struct wui_tk_vk_grid_pipe_set *pset,
     VkCommandBuffer cmd, uint32_t slot_idx, uint32_t total_insts,
-    wui_tk_vec2i bounds, bool stretch_scale, VkExtent2D extent) {
+    wui_tk_vec2i bounds, const wui_tk_damage *region, bool stretch_scale, VkExtent2D extent) {
     const struct wui_tk_gpu_build *b = &g->build;
     struct record_state rs = {
         .ctx = ctx,
@@ -1727,7 +1892,21 @@ static void commands_record(
     VkDeviceSize zero_offset = 0u;
     ctx->vk.CmdBindVertexBuffers(cmd, 0u, 1u, &inst_buf, &zero_offset);
     rs.stats.vbuf_binds = 1u;
+    if (region) {
+        for (int32_t i = 0; i < region->count; i++) {
+            commands_record_rect(&rs, region->rects[i], false, extent);
+        }
+    } else {
+        commands_record_rect(
+            &rs, wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), bounds), stretch_scale, extent);
+    }
+    g->last_stats = rs.stats;
+}
 
+static void commands_record_rect(
+    struct record_state *rs, wui_tk_rect2i bounds, bool stretch_scale, VkExtent2D extent) {
+    const struct wui_tk_vk_grid_state *g = rs->g;
+    const struct wui_tk_gpu_build *b = &g->build;
     uint32_t cursor = 0u;
     uint32_t batch_first = 0u;
     uint32_t batch_count = 0u;
@@ -1736,7 +1915,7 @@ static void commands_record(
     int batch_pipe = -1;
     bool batch_subpx = false;
     int16_t batch_rclip = -1;
-    bool dual_src = pset->dual_src;
+    bool dual_src = rs->pset->dual_src;
     bool promoted_dual = false;
 
     for (uint32_t i = 0u; i < b->n_cmds; i++) {
@@ -1744,16 +1923,17 @@ static void commands_record(
         if (!c->count) {
             continue;
         }
-        wui_tk_rect2i scissor = c->scissor;
-        bool visible = wui_tk_rect2i_clip(&scissor, bounds);
+        wui_tk_rect2i scissor = wui_tk_rect2i_intersect(c->scissor, bounds);
+        bool visible = !wui_tk_rect2i_is_empty(scissor);
         if (visible && stretch_scale) {
-            scissor = scale_scissor_to_extent(scissor, bounds, extent);
+            scissor = scale_scissor_to_extent(
+                scissor, wui_tk_vec2i_make(bounds.width, bounds.height), extent);
             visible = (scissor.width > 0 && scissor.height > 0);
         }
         if (!visible) {
             if (batch_count) {
                 flush_draw_batch(
-                    &rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
+                    rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
                     batch_first, batch_count);
                 batch_count = 0u;
             }
@@ -1802,7 +1982,7 @@ static void commands_record(
         } else {
             if (batch_count) {
                 flush_draw_batch(
-                    &rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
+                    rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
                     batch_first, batch_count);
             }
             batch_first = cursor;
@@ -1818,10 +1998,9 @@ static void commands_record(
 
     if (batch_count) {
         flush_draw_batch(
-            &rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
+            rs, batch_scissor, batch_set, batch_pipe, batch_subpx, batch_rclip,
             batch_first, batch_count);
     }
-    g->last_stats = rs.stats;
 }
 
 wui_tk_status wui_tk_vk_grid_begin_scene(
@@ -1907,7 +2086,7 @@ void wui_tk_vk_grid_record_draws(
         0u, (uint32_t)sizeof(push), &push);
     const VkExtent2D extent = { width, height };
     commands_record(ctx, g, pset, cmd, slot_idx, total_insts,
-                    wui_tk_vec2i_make((int32_t)width, (int32_t)height), false, extent);
+                    wui_tk_vec2i_make((int32_t)width, (int32_t)height), NULL, false, extent);
 }
 
 void wui_tk_vk_grid_commit_scene(wui_tk_gpu_context *ctx) {
@@ -1927,10 +2106,14 @@ void wui_tk_vk_grid_abort_scene(wui_tk_gpu_context *ctx, bool uploads_recorded) 
 }
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
+/* Uploads, records, and submits the built frame. img may hold the swapchain image already; then
+ * region lists the rectangles that the build covers, or is NULL for the whole image. The caller
+ * abandons an image that is still held on return. */
 static wui_tk_gpu_grid_status draw_built(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     struct wui_tk_vk_grid_surface *gs, uint32_t slot_idx, uint64_t *observed_completed,
-    const wui_tk_framebuffer *fb, uint32_t base, uint64_t wait_ns, bool *out_submitted) {
+    const wui_tk_framebuffer *fb, uint32_t base, uint64_t wait_ns,
+    struct grid_image *img, const wui_tk_damage *region, bool *out_submitted) {
     uint64_t total_u64 = count_build_instances(&g->build);
     if (total_u64 > (uint64_t)UINT32_MAX ||
         total_u64 > (uint64_t)(SIZE_MAX / sizeof(struct grid_uber_inst))) {
@@ -1953,29 +2136,16 @@ static wui_tk_gpu_grid_status draw_built(
     }
 
     const wui_tk_gpu_target_desc *td = frame_drawable_desc(fb);
-    if (!grid_target_prepare(ctx, g, gs, td, fb->size, fb->transaction)) {
+    if (!img->held &&
+        !grid_image_acquire(ctx, g, gs, fb, td, wait_ns, observed_completed, img)) {
         wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_GPU_GRID_DROPPED;
     }
     const struct wui_tk_vk_grid_pipe_set *pset =
         pipelines_ensure(ctx, g, gs->target->sc.surface_format.format);
-    if (!pset) {
-        wui_tk_vk_abort_image_uploads(ctx);
-        return WUI_TK_GPU_GRID_DROPPED;
-    }
-
-    uint32_t image_index = 0u;
-    uint32_t acq_idx = 0u;
-    if (!grid_swapchain_acquire(ctx, g, gs, fb->size, td->allow_tearing, fb->transaction,
-                                wait_ns, observed_completed, &image_index, &acq_idx)) {
-        wui_tk_vk_abort_image_uploads(ctx);
-        return WUI_TK_GPU_GRID_DROPPED;
-    }
-
     wui_tk_vk_frame_slot *slot = &ctx->slots[slot_idx];
-    if (!frame_begin(ctx, slot)) {
+    if (!pset || !frame_begin(ctx, slot)) {
         wui_tk_vk_abort_image_uploads(ctx);
-        wui_tk_vk_abandon_image(gs->target, image_index, acq_idx, 0u);
         return WUI_TK_GPU_GRID_DROPPED;
     }
     if ((g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, slot->cmd)) ||
@@ -1983,7 +2153,6 @@ static wui_tk_gpu_grid_status draw_built(
         (void)ctx->vk.EndCommandBuffer(slot->cmd);
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
-        wui_tk_vk_abandon_image(gs->target, image_index, acq_idx, 0u);
         return WUI_TK_GPU_GRID_DROPPED;
     }
 
@@ -1997,13 +2166,19 @@ static wui_tk_gpu_grid_status draw_built(
     } else {
         wui_tk_gpu_color(base, 1.0f, clear.float32);
     }
-    pass_begin(ctx, g, slot->cmd, gs->target, image_index, fb->size, &clear);
+    const bool stretch = target_uses_stretch(gs->target, fb->size);
+    pass_begin(ctx, g, slot->cmd, gs->target, img->index, fb->size, &clear, region);
     commands_record(ctx, g, pset, slot->cmd, slot_idx, total_insts,
-                    target_bounds(gs->target, fb->size),
-                    target_uses_stretch(gs->target, fb->size), gs->target->sc.extent);
+                    target_bounds(gs->target, fb->size), region, stretch, gs->target->sc.extent);
+    /* From here the submission or the presentation engine owns the image. */
+    img->held = false;
     enum frame_submit_result submit = frame_submit(
-        ctx, gs, slot, image_index, acq_idx, observed_completed,
-        extra_waits, extra_wait_count, td->allow_tearing, fb->transaction, td->present);
+        ctx, gs, slot, img->index, img->acquire, observed_completed,
+        extra_waits, extra_wait_count, stretch ? NULL : &gs->damage.unshown,
+        td->allow_tearing, fb->transaction, td->present);
+    if (submit != SUBMIT_PRESENTED) {
+        wui_tk_damage_add_all(&gs->damage.pending[img->index]);
+    }
     if (submit == SUBMIT_FAILED) {
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
@@ -2011,7 +2186,12 @@ static wui_tk_gpu_grid_status draw_built(
     }
     wui_tk_vk_commit_image_uploads(ctx);
     *out_submitted = true;
-    return submit == SUBMIT_PRESENTED ? WUI_TK_GPU_GRID_PRESENTED : WUI_TK_GPU_GRID_DROPPED;
+    if (submit != SUBMIT_PRESENTED) {
+        return WUI_TK_GPU_GRID_DROPPED;
+    }
+    wui_tk_damage_reset(&gs->damage.pending[img->index]);
+    wui_tk_damage_reset(&gs->damage.unshown);
+    return WUI_TK_GPU_GRID_PRESENTED;
 }
 
 wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
@@ -2026,35 +2206,57 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     if (!gs) {
         return WUI_TK_GPU_GRID_UNUSED;
     }
+    image_damage_add_frame(gs, fb, frame);
     bool resizing = fb->transaction || !wui_tk_vec2i_eq(gs->request_size, fb->size);
+    const uint64_t wait_ns = resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS;
     uint32_t slot_idx = 0u;
     uint64_t completed = 0u;
     if (!slot_acquire(ctx, g, resizing ? GRID_RESIZE_WAIT_NS : 0u, &slot_idx, &completed)) {
         return WUI_TK_GPU_GRID_DROPPED;
     }
-    if (!wui_tk_gpu_build_frame(&g->build, frame, fb->size)) {
-        return WUI_TK_GPU_GRID_UNUSED;
+    /* A partial redraw needs the image before the build, because the damage depends on the frame
+     * that the image holds. Other frames build first: a frame that the GPU cannot draw then
+     * returns to the CPU path without taking an image. */
+    struct grid_image img = {0};
+    wui_tk_damage storage;
+    const wui_tk_damage *region = NULL;
+    if (!resizing && gs->damage.chain != 0u && !wui_tk_damage_is_all(&gs->damage.unshown)) {
+        if (!grid_image_acquire(ctx, g, gs, fb, frame_drawable_desc(fb), wait_ns,
+                                &completed, &img)) {
+            return WUI_TK_GPU_GRID_DROPPED;
+        }
+        region = image_damage_region(gs, img.index, fb->size, &storage);
     }
+    g->build.region = region;
+    bool built = wui_tk_gpu_build_frame(&g->build, frame, fb->size);
+    g->build.region = NULL;
     bool submitted = false;
-    wui_tk_gpu_grid_status st = draw_built(
-        ctx, g, gs, slot_idx, &completed, fb, frame->base,
-        resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS, &submitted);
-    if (submitted) {
-        wui_tk_gpu_build_commit(&g->build);
-    } else {
-        wui_tk_gpu_build_abort(&g->build);
+    wui_tk_gpu_grid_status st = WUI_TK_GPU_GRID_UNUSED;
+    if (built) {
+        st = draw_built(ctx, g, gs, slot_idx, &completed, fb, frame->base, wait_ns,
+                        &img, region, &submitted);
+        if (submitted) {
+            wui_tk_gpu_build_commit(&g->build);
+        } else {
+            wui_tk_gpu_build_abort(&g->build);
+        }
+    }
+    grid_image_abandon(gs, &img);
+    if (st != WUI_TK_GPU_GRID_PRESENTED) {
+        wui_tk_damage_add_all(&gs->damage.unshown);
     }
     return st;
 }
 
 /* Records and submits a built grid frame into target, copies target into readback, and waits
- * for the submission. The upload rollback matches draw_built(): a recording or submission
+ * for the submission. With a region, target first receives the pixels of out_argb. The upload rollback matches draw_built(): a recording or submission
  * failure forgets the atlas layout so that the next frame uploads it again. */
 static wui_tk_status offscreen_draw_built(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     const struct wui_tk_vk_grid_pipe_set *pset, uint32_t slot_idx,
-    wui_tk_vec2i size, uint32_t base, wui_tk_vk_image_slot *target,
-    wui_tk_vk_buffer *readback, uint32_t *out_argb) {
+    wui_tk_vec2i size, uint32_t base, const wui_tk_damage *region,
+    wui_tk_vk_image_slot *target, wui_tk_vk_buffer *previous, wui_tk_vk_buffer *readback,
+    uint32_t *out_argb) {
     const size_t bytes = (size_t)size.x * (size_t)size.y * 4u;
     uint64_t total_u64 = count_build_instances(&g->build);
     if (total_u64 > (uint64_t)UINT32_MAX ||
@@ -2072,7 +2274,10 @@ static wui_tk_status offscreen_draw_built(
         !resolve_gpu_images(ctx, g, slot_idx, extra_waits, &extra_wait_count, 16u) ||
         !wui_tk_vk_create_image_2d(
             ctx, (uint32_t)size.x, (uint32_t)size.y, GRID_TEXEL_FORMAT,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, target) ||
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT, target) ||
+        (region && !wui_tk_vk_buffer_ensure(
+            ctx, previous, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) ||
         !wui_tk_vk_buffer_ensure_readback(ctx, readback, bytes)) {
         wui_tk_vk_abort_image_uploads(ctx);
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -2098,18 +2303,30 @@ static wui_tk_status offscreen_draw_built(
     wui_tk_gpu_color(base, 1.0f, color);
     const VkClearColorValue clear = { .float32 = { color[0], color[1], color[2], color[3] } };
     const VkExtent2D extent = { (uint32_t)size.x, (uint32_t)size.y };
-    pass_begin_view(ctx, g, cmd, target->image, target->view, extent, size, false, &clear);
-    commands_record(ctx, g, pset, cmd, slot_idx, total_insts, size, false, extent);
+    const VkBufferImageCopy copy = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
+        .imageExtent = { extent.width, extent.height, 1u },
+    };
+    if (region) {
+        memcpy(previous->mapped, out_argb, bytes);
+        wui_tk_vk_record_image_barrier(
+            ctx, cmd, target->image,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        ctx->vk.CmdCopyBufferToImage(cmd, previous->buffer, target->image,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+    }
+    pass_begin_view(ctx, g, cmd, target->image, target->view,
+                    region ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                    extent, size, false, &clear, region);
+    commands_record(ctx, g, pset, cmd, slot_idx, total_insts, size, region, false, extent);
     ctx->vk.CmdEndRendering(cmd);
     wui_tk_vk_record_image_barrier(
         ctx, cmd, target->image,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    VkBufferImageCopy copy = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u },
-        .imageExtent = { extent.width, extent.height, 1u },
-    };
     ctx->vk.CmdCopyImageToBuffer(cmd, target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                  readback->buffer, 1u, &copy);
     VkMemoryBarrier2 to_host = {
@@ -2167,9 +2384,9 @@ static wui_tk_status offscreen_draw_built(
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_gpu_grid_render_offscreen(
-    wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i size,
-    uint32_t *out_argb, size_t out_bytes) {
+static wui_tk_status offscreen_render(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, const wui_tk_damage *region,
+    wui_tk_vec2i size, uint32_t *out_argb, size_t out_bytes) {
     if (!ctx || !frame || !out_argb || size.x <= 0 || size.y <= 0 ||
         (uint64_t)size.x * (uint64_t)size.y > (uint64_t)(SIZE_MAX / 4u) ||
         out_bytes < (size_t)size.x * (size_t)size.y * 4u) {
@@ -2185,13 +2402,17 @@ wui_tk_status wui_tk_gpu_grid_render_offscreen(
         !(pset = pipelines_ensure(ctx, g, GRID_TEXEL_FORMAT))) {
         return WUI_TK_ERR_IO;
     }
-    if (!wui_tk_gpu_build_frame(&g->build, frame, size)) {
+    g->build.region = region;
+    bool built = wui_tk_gpu_build_frame(&g->build, frame, size);
+    g->build.region = NULL;
+    if (!built) {
         return WUI_TK_ERR_VALIDATION;
     }
     wui_tk_vk_image_slot target = {0};
+    wui_tk_vk_buffer previous = {0};
     wui_tk_vk_buffer readback = {0};
-    wui_tk_status st = offscreen_draw_built(ctx, g, pset, slot_idx, size, frame->base, &target,
-                                            &readback, out_argb);
+    wui_tk_status st = offscreen_draw_built(ctx, g, pset, slot_idx, size, frame->base, region,
+                                            &target, &previous, &readback, out_argb);
     if (st == WUI_TK_OK) {
         wui_tk_gpu_build_commit(&g->build);
     } else {
@@ -2200,8 +2421,22 @@ wui_tk_status wui_tk_gpu_grid_render_offscreen(
         grid_wait_idle(ctx);
     }
     wui_tk_vk_destroy_image_slot(ctx, &target);
+    wui_tk_vk_buffer_destroy(ctx, &previous);
     wui_tk_vk_buffer_destroy(ctx, &readback);
     return st;
+}
+
+wui_tk_status wui_tk_gpu_grid_render_offscreen(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, wui_tk_vec2i size,
+    uint32_t *out_argb, size_t out_bytes) {
+    return offscreen_render(ctx, frame, NULL, size, out_argb, out_bytes);
+}
+
+wui_tk_status wui_tk_gpu_grid_redraw_offscreen(
+    wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, const wui_tk_damage *region,
+    wui_tk_vec2i size, uint32_t *argb, size_t bytes) {
+    return region ? offscreen_render(ctx, frame, region, size, argb, bytes)
+                  : WUI_TK_ERR_INVALID_ARG;
 }
 
 static bool present_pixels(
@@ -2284,7 +2519,7 @@ static bool present_pixels(
         return false;
     }
 
-    pass_begin(ctx, g, cmd, gs->target, image_index, fb->size, NULL);
+    pass_begin(ctx, g, cmd, gs->target, image_index, fb->size, NULL, NULL);
     wui_tk_vec2i scissor_size = target_uses_stretch(gs->target, fb->size)
         ? wui_tk_vec2i_make((int32_t)gs->target->sc.extent.width,
                             (int32_t)gs->target->sc.extent.height)
@@ -2299,7 +2534,7 @@ static bool present_pixels(
     ctx->vk.CmdDraw(cmd, 6u, 1u, 0u, 0u);
     enum frame_submit_result submit = frame_submit(
         ctx, gs, slot, image_index, acq_idx, observed_completed,
-        NULL, 0u, td->allow_tearing, fb->transaction, td->present);
+        NULL, 0u, NULL, td->allow_tearing, fb->transaction, td->present);
     if (submit == SUBMIT_FAILED) {
         gs->pixels.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         return false;
@@ -2319,6 +2554,8 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     if (!gs) {
         return WUI_TK_GPU_GRID_UNUSED;
     }
+    /* The images receive a frame that image_damage_add_frame() did not see. */
+    image_damage_add_all(gs);
     bool resizing = fb->transaction || !wui_tk_vec2i_eq(gs->request_size, fb->size);
     uint32_t slot_idx = 0u;
     uint64_t completed = 0u;

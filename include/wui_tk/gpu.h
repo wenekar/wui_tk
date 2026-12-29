@@ -477,6 +477,7 @@ typedef struct wui_tk_gpu_grid_frame {
     wui_tk_font_session *fonts;
     /* Font descriptor for UI scene text; {0} selects the configured default. */
     wui_tk_grid_font ui_font;
+    /* See wui_tk_grid_frame.ui_damage. */
     const struct wui_tk_damage *ui_damage;
     uint32_t base;
     bool repaint;

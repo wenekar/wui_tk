@@ -220,6 +220,7 @@ static bool load_device_fns(wui_tk_gpu_context *ctx) {
         VK_SYM_REQ(EndCommandBuffer),
         VK_SYM_REQ(CmdPipelineBarrier2),
         VK_SYM_REQ(CmdClearColorImage),
+        VK_SYM_REQ(CmdClearAttachments),
         VK_SYM_REQ(CmdCopyBufferToImage),
         VK_SYM_REQ(CmdCopyImageToBuffer),
         VK_SYM_REQ(CmdBeginRendering),
@@ -424,6 +425,7 @@ typedef struct pd_candidate {
     bool has_timing_rel;
     bool has_fifo_latest_ready;
     bool fifo_latest_ready_is_khr;
+    bool has_incremental_present;
     bool has_swapchain_flags_caps;
     PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR cal_domains_fn;
     int score;
@@ -512,6 +514,7 @@ static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice p
     bool ext_timing_r3 = false;
     bool ext_flr_khr = false;
     bool ext_flr_ext = false;
+    bool ext_incremental = false;
     bool ext_swapchain_flags = false;
 
     uint32_t ext_count = 0;
@@ -558,6 +561,8 @@ static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice p
                         ext_flr_ext = has_extension(
                             exts, ext_count, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
                     }
+                    ext_incremental = has_extension(
+                        exts, ext_count, VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME);
                     ext_swapchain_flags = has_extension(
                         exts, ext_count, VK_EXT_MULTISAMPLED_RENDER_TO_SWAPCHAIN_EXTENSION_NAME);
                 }
@@ -674,6 +679,7 @@ static bool evaluate_physical_device(wui_tk_gpu_context *ctx, VkPhysicalDevice p
     out->has_timing_rel = has_timing_rel;
     out->has_fifo_latest_ready = has_flr;
     out->fifo_latest_ready_is_khr = ext_flr_khr;
+    out->has_incremental_present = ext_incremental;
     out->has_swapchain_flags_caps = ext_swapchain_flags;
     out->cal_domains_fn = has_calibrated ? cal_domains_fn : NULL;
     out->score = score;
@@ -788,7 +794,7 @@ static bool create_owned_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc *
     };
     enabled_features.features.dualSrcBlend = best.has_dual_src_blend ? VK_TRUE : VK_FALSE;
 
-    const char *exts[7];
+    const char *exts[8];
     uint32_t ext_count = 0u;
     void **tail = &v13.pNext;
 
@@ -828,6 +834,9 @@ static bool create_owned_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc *
             : VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME;
         *tail = &flr_feat;
         tail = &flr_feat.pNext;
+    }
+    if (best.has_incremental_present) {
+        exts[ext_count++] = VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME;
     }
 
     VkDeviceCreateInfo dinfo = {
@@ -901,6 +910,7 @@ static bool create_owned_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc *
     ctx->timing_abs = ctx->timing && best.has_timing_abs;
     ctx->timing_rel = ctx->timing && best.has_timing_rel;
     ctx->fifo_latest_ready = best.has_fifo_latest_ready;
+    ctx->incremental_present = best.has_incremental_present;
     ctx->has_swapchain_flags_caps = best.has_swapchain_flags_caps;
 
     ctx->vk.GetDeviceQueue(ctx->device, ctx->graphics_queue_family, 0, &ctx->graphics_queue);
@@ -929,6 +939,7 @@ static bool adopt_borrowed_device(wui_tk_gpu_context *ctx, const wui_tk_gpu_desc
     ctx->timing_rel = false;
     ctx->calibrated = false;
     ctx->fifo_latest_ready = false;
+    ctx->incremental_present = false;
     ctx->has_swapchain_flags_caps = false;
 
     if ((desc->flags & WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND) != 0u &&
