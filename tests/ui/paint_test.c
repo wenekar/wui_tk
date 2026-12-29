@@ -237,7 +237,7 @@ static void paint_box_and_stroke_test(void) {
     assert(scene.op_count == 6u);
     assert(scene.ops[0].kind == WUI_TK_OP_RECT &&
            scene.ops[0].corner_radii[0] == 6.0f &&
-           scene.ops[0].stroke_width == 2.0f &&
+           scene.ops[0].stroke_width == 0.0f &&
            wui_tk_color_to_argb32(scene.ops[0].color0) == 0xFF112233u &&
            wui_tk_rect2i_eq(scene.ops[0].bounds_px, wui_tk_rect2i_make(10, 20, 40, 24)));
     assert(scene.ops[1].kind == WUI_TK_OP_RECT &&
@@ -254,6 +254,12 @@ static void paint_box_and_stroke_test(void) {
         }
     }
 
+    /* Translucent fills must reveal the backdrop through the interior. */
+    probe.box.bg_color.a = 128u;
+    wui_tk_widget_invalidate_flags(&widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(build_scene(&widget, &scene));
+    assert(scene.ops[0].stroke_width == 2.0f && scene.ops[1].color0.a == 128u);
+    probe.box.bg_color.a = 255u;
     probe.stroke_w = 0;
     probe.box.border_width = 3;
     probe.box.radius = 2;

@@ -2824,10 +2824,6 @@ static void px_paint_rounded_rect(
     int64_t ctl_x = (int64_t)r.x + radius, ctl_y = (int64_t)r.y + radius;
     int64_t ctr_x = (int64_t)r.x + r.width - radius - 1;
     int64_t cbl_y = (int64_t)r.y + r.height - radius - 1;
-    int64_t lo_x = ctl_x <= ctr_x ? ctl_x : ctr_x;
-    int64_t hi_x = ctl_x <= ctr_x ? ctr_x : ctl_x;
-    int64_t lo_y = ctl_y <= cbl_y ? ctl_y : cbl_y;
-    int64_t hi_y = ctl_y <= cbl_y ? cbl_y : ctl_y;
     int32_t x0 = visible.x, x1 = visible.x + visible.width;
     int64_t left_end64 = ctl_x < x1 ? ctl_x : x1;
     int64_t band_start64 = ctl_x > x0 ? ctl_x : x0;
@@ -2886,34 +2882,9 @@ static void px_paint_rounded_rect(
         }
         uint32_t *row = px + (size_t)y * (size_t)stride;
         if (use_corner_cache) {
-            int32_t dy_abs = 0;
-            if (y < lo_y) {
-                dy_abs = (int32_t)(lo_y - y);
-            } else if (y > hi_y) {
-                dy_abs = (int32_t)(y - hi_y);
-            }
-            if (dy_abs == 0) {
-                if (alpha == 255u) {
-                    px_fill_span(k, row + x0, x1 - x0, opaque);
-                } else {
-                    if (left_end > x0) {
-                        px_blend_rect_row_cached(k, row + x0, left_end - x0,
-                                                 opaque, (uint8_t)alpha, &corner_rect_cache);
-                    }
-                    if (band_end > band_start) {
-                        px_blend_rect_row_cached(k, row + band_start, band_end - band_start,
-                                                 color, (uint8_t)alpha, &rect_cache);
-                    }
-                    if (x1 > right_start) {
-                        px_blend_rect_row_cached(k, row + right_start, x1 - right_start,
-                                                 opaque, (uint8_t)alpha, &corner_rect_cache);
-                    }
-                }
-                y++;
-                continue;
-            }
+            int32_t dy_abs = (int32_t)(y < ctl_y ? ctl_y - y : y - cbl_y);
             if (!corner_entry->row_ready[dy_abs]) {
-                float dyf = (float)dy_abs;
+                float dyf = (float)dy_abs - 0.5f;
                 float rf = (float)radius;
                 uint8_t *crow_w = corner_entry->cov[dy_abs];
                 crow_w[0] = (uint8_t)alpha;
@@ -2922,7 +2893,7 @@ static void px_paint_rounded_rect(
                 int32_t ne = 1;
                 for (int32_t d = 1; d <= radius; d++) {
                     uint8_t cv = px_scale_cov(
-                        alpha, wui_tk_shape_corner_cov((float)d, dyf, rf));
+                        alpha, wui_tk_shape_corner_cov((float)d - 0.5f, dyf, rf));
                     crow_w[d] = cv;
                     if (all_full) {
                         if (cv == (uint8_t)alpha) {
@@ -2942,26 +2913,26 @@ static void px_paint_rounded_rect(
             const uint8_t *crow = corner_entry->cov[dy_abs];
             int32_t fe = corner_entry->full_end[dy_abs];
             int32_t ne = corner_entry->nz_end[dy_abs];
-            int64_t la0 = lo_x - ne + 1;
-            int64_t la1 = lo_x - fe + 1;
+            int64_t la0 = ctl_x - ne + 1;
+            int64_t la1 = ctl_x - fe + 1;
             if (la0 < x0) la0 = x0;
             if (la1 > x1) la1 = x1;
             for (int32_t x = (int32_t)la0; x < (int32_t)la1; x++) {
                 px_blend_px_opaque_cached(
-                    lut_cache, &row[x], crow[lo_x - x], opaque, &opaque_fg_l, &have_opaque_fg_l,
+                    lut_cache, &row[x], crow[ctl_x - x], opaque, &opaque_fg_l, &have_opaque_fg_l,
                     &corner_lut, &corner_lut_bg, &corner_miss_bg, &have_corner_miss_bg,
                     &corner_pctx, &have_corner_pctx);
             }
             if (alpha == 255u) {
-                int64_t s0 = lo_x - fe + 1;
-                int64_t s1 = hi_x + fe;
+                int64_t s0 = ctl_x - fe + 1;
+                int64_t s1 = ctr_x + fe;
                 if (s0 < x0) s0 = x0;
                 if (s1 > x1) s1 = x1;
                 if (s1 > s0) {
                     px_fill_span(k, row + s0, (int32_t)(s1 - s0), opaque);
                 }
             } else {
-                int64_t ls0 = lo_x - fe + 1;
+                int64_t ls0 = ctl_x - fe + 1;
                 if (ls0 < x0) ls0 = x0;
                 if (left_end > ls0) {
                     px_blend_rect_row_cached(k, row + ls0, (int32_t)(left_end - ls0),
@@ -2971,20 +2942,20 @@ static void px_paint_rounded_rect(
                     px_blend_rect_row_cached(k, row + band_start, band_end - band_start,
                                              color, (uint8_t)alpha, &rect_cache);
                 }
-                int64_t rs1 = hi_x + fe;
+                int64_t rs1 = ctr_x + fe;
                 if (rs1 > x1) rs1 = x1;
                 if (rs1 > right_start) {
                     px_blend_rect_row_cached(k, row + right_start, (int32_t)(rs1 - right_start),
                                              opaque, (uint8_t)alpha, &corner_rect_cache);
                 }
             }
-            int64_t ra0 = hi_x + fe;
-            int64_t ra1 = hi_x + ne;
+            int64_t ra0 = ctr_x + fe;
+            int64_t ra1 = ctr_x + ne;
             if (ra0 < x0) ra0 = x0;
             if (ra1 > x1) ra1 = x1;
             for (int32_t x = (int32_t)ra0; x < (int32_t)ra1; x++) {
                 px_blend_px_opaque_cached(
-                    lut_cache, &row[x], crow[x - hi_x], opaque, &opaque_fg_l, &have_opaque_fg_l,
+                    lut_cache, &row[x], crow[x - ctr_x], opaque, &opaque_fg_l, &have_opaque_fg_l,
                     &corner_lut, &corner_lut_bg, &corner_miss_bg, &have_corner_miss_bg,
                     &corner_pctx, &have_corner_pctx);
             }

@@ -71,9 +71,9 @@ void main()
          * Passing pixel coordinates in out_uv lets the fragment shader avoid gl_FragCoord,
          * preventing RDNA4 from enabling SPI_PS_INPUT_ENA position inputs on solid fills. */
         float r = in_params.x;
-        vec2 first = in_rect.xy + vec2(r);
-        vec2 last = in_rect.xy + in_rect.zw - vec2(r + 1.0);
-        out_geom = vec4(min(first, last), max(first, last));
+        vec2 first = in_rect.xy + vec2(r - 0.5);
+        vec2 last = in_rect.xy + in_rect.zw - vec2(r + 0.5);
+        out_geom = vec4(first, last);
         out_uv = pos;
         out_local = corner * in_rect.zw;
         out_size = in_rect.zw;

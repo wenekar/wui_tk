@@ -97,14 +97,23 @@ int shape_quantize(float v)
 
 int shape_corner_cov(float dx, float dy, float r)
 {
-    float d2 = dx * dx + dy * dy;
-    float in_r = r - 1.0;
-    float out_r = r + 1.0;
-    if (in_r > 0.0 && d2 <= in_r * in_r)
+    float x = min(abs(dx), abs(dy)) - 0.5;
+    float y = max(abs(dx), abs(dy)) - 0.5;
+    float x1 = x + 1.0, y1 = y + 1.0;
+    float rr = r * r;
+    if (x1 * x1 + y1 * y1 <= rr)
         return 255;
-    if (d2 >= out_r * out_r)
+    if (x * x + y * y >= rr)
         return 0;
-    return shape_quantize(r + 0.5 - sqrt(d2));
+    if (r == 1.0)
+        return 200;
+    float a = x * x + y1 * y1 < rr ? sqrt(rr - y1 * y1) : x;
+    float b = x1 * x1 + y * y > rr ? sqrt(rr - y * y) : x1;
+    float mid = 0.5 * (a + b);
+    float delta = 0.288675135 * (b - a);
+    float u = mid - delta, v = mid + delta;
+    float h = 0.5 * (sqrt(rr - u * u) + sqrt(rr - v * v));
+    return shape_quantize((a - x) + (b - a) * (h - y));
 }
 
 int shape_circle_cov(float x, float y, float cx, float cy, float r)
@@ -135,9 +144,9 @@ float image_corner_cov(vec2 local_pos, vec2 box_size, float radius)
     if (!(radius > 0.0))
         return 1.0;
     vec2 p = floor(local_pos);
-    vec2 first = vec2(radius);
-    vec2 last = box_size - vec2(radius + 1.0);
-    vec2 d = p - clamp(p, min(first, last), max(first, last));
+    vec2 first = vec2(radius - 0.5);
+    vec2 last = box_size - vec2(radius + 0.5);
+    vec2 d = p - clamp(p, first, last);
     return (d.x == 0.0 || d.y == 0.0)
         ? 1.0
         : float(shape_corner_cov(d.x, d.y, radius)) / 255.0;
@@ -151,33 +160,34 @@ int shape_rrect_radii_cov(vec2 p, vec4 rect, vec4 radii)
         return 0;
     float x0 = rect.x;
     float y0 = rect.y;
-    float x1 = rect.x + rect.z - 1.0;
-    float y1 = rect.y + rect.w - 1.0;
+    p += vec2(0.5);
+    float x1 = rect.x + rect.z;
+    float y1 = rect.y + rect.w;
     float tl = radii.x;
     if (tl > 0.0) {
-        float cx = min(x0 + tl, x1 - tl);
-        float cy = min(y0 + tl, y1 - tl);
+        float cx = x0 + tl;
+        float cy = y0 + tl;
         if (p.x < cx && p.y < cy)
             return shape_corner_cov(p.x - cx, p.y - cy, tl);
     }
     float tr = radii.y;
     if (tr > 0.0) {
-        float cx = max(x1 - tr, x0 + tr);
-        float cy = min(y0 + tr, y1 - tr);
+        float cx = x1 - tr;
+        float cy = y0 + tr;
         if (p.x > cx && p.y < cy)
             return shape_corner_cov(p.x - cx, p.y - cy, tr);
     }
     float br = radii.z;
     if (br > 0.0) {
-        float cx = max(x1 - br, x0 + br);
-        float cy = max(y1 - br, y0 + br);
+        float cx = x1 - br;
+        float cy = y1 - br;
         if (p.x > cx && p.y > cy)
             return shape_corner_cov(p.x - cx, p.y - cy, br);
     }
     float bl = radii.w;
     if (bl > 0.0) {
-        float cx = min(x0 + bl, x1 - bl);
-        float cy = max(y1 - bl, y0 + bl);
+        float cx = x0 + bl;
+        float cy = y1 - bl;
         if (p.x < cx && p.y > cy)
             return shape_corner_cov(p.x - cx, p.y - cy, bl);
     }

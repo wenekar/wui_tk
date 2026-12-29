@@ -23,29 +23,42 @@ WUI_TK_SHAPE_FN int wui_tk_shape_quantize(float v) {
     return (int)(v * 255.0f + 0.5f);
 }
 
+/* dx and dy measure the distance from the circle center to the pixel center.
+ * Integer pixel bounds and radii put both centers half a pixel apart on each
+ * axis at minimum. Reflect into one octant so the arc has a bounded slope. */
 WUI_TK_SHAPE_FN int wui_tk_shape_corner_cov(float dx, float dy, float r) {
-    float d2 = dx * dx + dy * dy;
-    float in = r - 1.0f;
-    float out = r + 1.0f;
-    if (in > 0.0f && d2 <= in * in) {
+    float ax = dx < 0.0f ? -dx : dx;
+    float ay = dy < 0.0f ? -dy : dy;
+    float x = (ax < ay ? ax : ay) - 0.5f;
+    float y = (ax < ay ? ay : ax) - 0.5f;
+    float x1 = x + 1.0f, y1 = y + 1.0f;
+    float rr = r * r;
+    if (x1 * x1 + y1 * y1 <= rr) {
         return 255;
     }
-    if (d2 >= out * out) {
+    if (x * x + y * y >= rr) {
         return 0;
     }
-    return wui_tk_shape_quantize(r + 0.5f - WUI_TK_SHAPE_SQRT(d2));
+    if (r == 1.0f) {
+        return 200; /* A quarter of a unit disk covers pi/4 of this pixel. */
+    }
+    /* The pixel is full until a, partially covered from a to b, then empty.
+     * Two-point Gauss quadrature integrates just the curved part. */
+    float a = x * x + y1 * y1 < rr ? WUI_TK_SHAPE_SQRT(rr - y1 * y1) : x;
+    float b = x1 * x1 + y * y > rr ? WUI_TK_SHAPE_SQRT(rr - y * y) : x1;
+    float mid = 0.5f * (a + b);
+    float step = 0.288675135f * (b - a);
+    float u = mid - step, v = mid + step;
+    float h = 0.5f * (WUI_TK_SHAPE_SQRT(rr - u * u) + WUI_TK_SHAPE_SQRT(rr - v * v));
+    return wui_tk_shape_quantize((a - x) + (b - a) * (h - y));
 }
 
 WUI_TK_SHAPE_FN int wui_tk_shape_rrect_cov(float x, float y, float x0, float y0,
                                            float w, float h, float r) {
-    float ctl_x = x0 + r;
-    float ctl_y = y0 + r;
-    float ctr_x = x0 + w - r - 1.0f;
-    float cbl_y = y0 + h - r - 1.0f;
-    float lo_x = ctl_x <= ctr_x ? ctl_x : ctr_x;
-    float hi_x = ctl_x <= ctr_x ? ctr_x : ctl_x;
-    float lo_y = ctl_y <= cbl_y ? ctl_y : cbl_y;
-    float hi_y = ctl_y <= cbl_y ? cbl_y : ctl_y;
+    float lo_x = x0 + r - 0.5f;
+    float hi_x = x0 + w - r - 0.5f;
+    float lo_y = y0 + r - 0.5f;
+    float hi_y = y0 + h - r - 0.5f;
     if ((y >= lo_y && y <= hi_y) || (x >= lo_x && x <= hi_x)) {
         return 255;
     }
@@ -60,32 +73,34 @@ WUI_TK_SHAPE_FN int wui_tk_shape_rrect_radii_cov(
     if (x < x0 || x >= x0 + w || y < y0 || y >= y0 + h) {
         return 0;
     }
-    float x1 = x0 + w - 1.0f;
-    float y1 = y0 + h - 1.0f;
+    x += 0.5f;
+    y += 0.5f;
+    float x1 = x0 + w;
+    float y1 = y0 + h;
     if (tl > 0.0f) {
-        float cx = x0 + tl <= x1 - tl ? x0 + tl : x1 - tl;
-        float cy = y0 + tl <= y1 - tl ? y0 + tl : y1 - tl;
+        float cx = x0 + tl;
+        float cy = y0 + tl;
         if (x < cx && y < cy) {
             return wui_tk_shape_corner_cov(x - cx, y - cy, tl);
         }
     }
     if (tr > 0.0f) {
-        float cx = x1 - tr >= x0 + tr ? x1 - tr : x0 + tr;
-        float cy = y0 + tr <= y1 - tr ? y0 + tr : y1 - tr;
+        float cx = x1 - tr;
+        float cy = y0 + tr;
         if (x > cx && y < cy) {
             return wui_tk_shape_corner_cov(x - cx, y - cy, tr);
         }
     }
     if (br > 0.0f) {
-        float cx = x1 - br >= x0 + br ? x1 - br : x0 + br;
-        float cy = y1 - br >= y0 + br ? y1 - br : y0 + br;
+        float cx = x1 - br;
+        float cy = y1 - br;
         if (x > cx && y > cy) {
             return wui_tk_shape_corner_cov(x - cx, y - cy, br);
         }
     }
     if (bl > 0.0f) {
-        float cx = x0 + bl <= x1 - bl ? x0 + bl : x1 - bl;
-        float cy = y1 - bl >= y0 + bl ? y1 - bl : y0 + bl;
+        float cx = x0 + bl;
+        float cy = y1 - bl;
         if (x < cx && y > cy) {
             return wui_tk_shape_corner_cov(x - cx, y - cy, bl);
         }

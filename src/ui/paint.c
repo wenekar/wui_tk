@@ -66,7 +66,8 @@ static int32_t border_insets_max(wui_tk_insets2i b) {
 static bool paint_box_border(
     wui_tk_paint_context *paint,
     wui_tk_rect2i local,
-    const wui_tk_paint_box_style *style) {
+    const wui_tk_paint_box_style *style,
+    bool behind_fill) {
     wui_tk_insets2i b = resolved_border_insets(style);
     if (!border_insets_has_any(b) || style->border_color.a == 0u) {
         return true;
@@ -74,6 +75,11 @@ static bool paint_box_border(
     int32_t radius = style->radius > 0 ? style->radius : 0;
     if (border_insets_uniform(b)) {
         if (radius > 0) {
+            /* Let the opaque inset cover the border color. Blending a hollow
+             * stroke and a fill separately exposes the backdrop along the arc. */
+            if (behind_fill && style->bg_color.a == 255u && radius > b.top) {
+                return wui_tk_paint_rounded_rect(paint, local, radius, style->border_color);
+            }
             return wui_tk_scene_add_rounded_rect_stroke_px(
                 paint->scene, local, radius, b.top, style->border_color) == WUI_TK_OK;
         }
@@ -145,7 +151,7 @@ bool wui_tk_paint_box(
     if (wui_tk_rect2i_is_empty(local)) {
         return true;
     }
-    if (!paint_box_border(paint, local, style)) {
+    if (!paint_box_border(paint, local, style, true)) {
         return false;
     }
     return paint_box_fill(paint, local, style, out_fill);
@@ -348,7 +354,7 @@ static void paint_tree(const struct wui_tk_widget *widget, wui_tk_scene *scene) 
         (void)wui_tk_paint_pop_clip(&paint);
     }
     if (defer_box_border && !scene->overflow) {
-        (void)paint_box_border(&paint, wui_tk_paint_bounds(&paint), &box_style);
+        (void)paint_box_border(&paint, wui_tk_paint_bounds(&paint), &box_style, false);
     }
     wui_tk_scene_end_scope(scene);
 }

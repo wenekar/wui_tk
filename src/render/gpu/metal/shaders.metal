@@ -488,9 +488,9 @@ static inline float grid_image_corner_cov(float2 local_px, float2 box_size, floa
         return 1.0f;
     }
     float2 p = floor(local_px);
-    float2 first = float2(radius);
-    float2 last = box_size - float2(radius + 1.0f);
-    float2 d = p - clamp(p, min(first, last), max(first, last));
+    float2 first = float2(radius - 0.5f);
+    float2 last = box_size - float2(radius + 0.5f);
+    float2 d = p - clamp(p, first, last);
     return any(d == 0.0f)
         ? 1.0f
         : float(wui_tk_shape_corner_cov(d.x, d.y, radius)) / 255.0f;
@@ -870,9 +870,9 @@ vertex GridShapeVertexOut grid_shape_vertex(
     out.box_size = in.rect.zw;
     if (in.mode == GRID_SHAPE_ROUNDED) {
         /* Opposite corner centers are constant across the whole quad. */
-        float2 first = in.rect.xy + in.radius;
-        float2 last = in.rect.xy + in.rect.zw - in.radius - 1.0f;
-        out.bounds = float4(min(first, last), max(first, last));
+        float2 first = in.rect.xy + in.radius - 0.5f;
+        float2 last = in.rect.xy + in.rect.zw - in.radius - 0.5f;
+        out.bounds = float4(first, last);
     } else if (in.mode == GRID_SHAPE_CIRCLE) {
         out.bounds.xy = in.rect.xy + in.radius - 0.5f;
     }

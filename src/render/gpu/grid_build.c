@@ -2139,7 +2139,7 @@ static const struct wui_tk_gpu_atlas_entry *shape_mask(
         for (int y = 0; y < side; y++) {
             for (int x = 0; x < side; x++) {
                 *dst++ = (uint32_t)wui_tk_shape_corner_cov(
-                    (float)(x - radius), (float)(y - radius), (float)radius) << 24;
+                    (float)(x - radius) + 0.5f, (float)(y - radius) + 0.5f, (float)radius) << 24;
             }
         }
     }
@@ -2173,9 +2173,9 @@ static const struct wui_tk_gpu_atlas_entry *stroke_mask(
     float rf = (float)radius;
     float ir = (float)(radius - stroke);
     for (int y = 0; y < side; y++) {
-        float dy = (y < radius) ? (float)(y - radius) : 0.0f;
+        float dy = (y < radius) ? (float)(y - radius) + 0.5f : 0.0f;
         for (int x = 0; x < side; x++) {
-            float dx = (x < radius) ? (float)(x - radius) : 0.0f;
+            float dx = (x < radius) ? (float)(x - radius) + 0.5f : 0.0f;
             int outer_c = (dx == 0.0f || dy == 0.0f)
                 ? 255 : wui_tk_shape_corner_cov(dx, dy, rf);
             if (outer_c > 0 && x >= stroke && y >= stroke) {
@@ -2235,11 +2235,7 @@ static bool emit_sliced_shape(
         if (radius <= 0 || radius > 64) {
             return false;
         }
-        margin_x = wui_tk_min_i32(radius, box.width - radius - 1);
-        margin_y = wui_tk_min_i32(radius, box.height - radius - 1);
-        if (margin_x <= 0 || margin_y <= 0) {
-            return false;
-        }
+        margin_x = margin_y = radius;
         side = radius;
     }
     const struct wui_tk_gpu_atlas_entry *mask = shape_mask(b, radius, blur, side);

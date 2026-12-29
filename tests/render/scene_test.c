@@ -5,6 +5,7 @@
 #include "render/cpu/kernels.h"
 #include "render/cpu/raster.h"
 #include "render/internal/grid_walk.h"
+#include "scene/spi/shape_math.h"
 #include "wui_tk/font.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/render.h"
@@ -96,6 +97,48 @@ static void test_blend_modes_and_blend_rect(void) {
                 assert(out[p] == (in ? wants[k] : 0xFF0000FFu));
             }
         }
+    }
+}
+
+static void test_rounded_pixel_coverage(void) {
+    /* Areas of the unit squares intersecting a quarter disk of radius 3,
+     * integrated from sqrt(9 - x*x) and rounded to 8-bit coverage. */
+    static const int corner[3][3] = {
+        { 7, 147, 241 }, { 147, 255, 255 }, { 241, 255, 255 }
+    };
+    assert(wui_tk_shape_rrect_cov(0, 0, 0, 0, 2, 2, 1) == 200);
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            assert(wui_tk_shape_rrect_cov(x, y, 0, 0, 24, 22, 3) == corner[y][x]);
+        }
+    }
+    /* The inner arc of the 1 px stroke shares the center of the outer arc. */
+    assert(abs(wui_tk_shape_rrect_ring_cov(1, 1, 0, 0, 24, 22, 3, 1) - 175) <= 1);
+    assert(abs(wui_tk_shape_rrect_ring_cov(2, 1, 0, 0, 24, 22, 3, 1) - 22) <= 1);
+
+    /* At the maximum radius a rounded square is a circle, including the
+     * two central rows and columns. Exercise cached and uncached fills. */
+    static const int radii[] = { 1, 3, 4, 6, 8, 32, 33 };
+    for (size_t i = 0; i < sizeof(radii) / sizeof(radii[0]); ++i) {
+        int r = radii[i], d = 2 * r;
+        wui_tk_scene s = {0};
+        uint32_t pixels[2 * 66 * 66];
+        fill_px(pixels, (size_t)(2 * d * d), 0xFF000000u);
+        wui_tk_color white = wui_tk_rgb(255, 255, 255);
+        assert(wui_tk_scene_add_rounded_rect_px(
+                   &s, wui_tk_rect2i_make(0, 0, d, d), r, white) == WUI_TK_OK);
+        assert(wui_tk_scene_add_circle_px(
+                   &s, wui_tk_vec2i_make(d + r, r), r, white, 255u) == WUI_TK_OK);
+        wui_tk_render_scene_cpu_clipped(&s, NULL, NULL, pixels, 2 * d, d, 2 * d,
+                                        wui_tk_rect2i_make(0, 0, 2 * d, d));
+        for (int y = 0; y < d; ++y) {
+            for (int x = 0; x < d; ++x) {
+                int cov = wui_tk_shape_rrect_cov(x, y, 0, 0, d, d, r);
+                assert(wui_tk_shape_rrect_radii_cov(x, y, 0, 0, d, d, r, r, r, r) == cov);
+                assert(pixels[y * 2 * d + x] == pixels[y * 2 * d + d + x]);
+            }
+        }
+        wui_tk_scene_destroy(&s);
     }
 }
 
@@ -2112,6 +2155,7 @@ int main(void) {
     bool fc_pinned = wui_tk_test_fc_pin(g_test_fonts);
     assert(wui_tk_font_instance_default(g_test_fonts) != NULL);
     test_blend_modes_and_blend_rect();
+    test_rounded_pixel_coverage();
     test_image_shapes_text_and_gradients();
     test_solid_rect_9patch_pixel_exact_vs_full_sdf();
     test_glyph_fast_path_pixel_exact_vs_generic();
