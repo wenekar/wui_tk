@@ -2,52 +2,13 @@
 
 #define _GNU_SOURCE
 #include "font/internal/freetype.h"
+#include "font/internal/ft_bitmap.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 /* True when glyphs are drawn as cell glyphs. */
 _Thread_local bool wui_tk_ft_cell_aligned = true;
-
-static inline uint8_t subpx_luma(unsigned a, unsigned b, unsigned c) {
-    return (uint8_t)((a * 77u + b * 150u + c * 29u) >> 8);
-}
-
-static inline uint8_t lcd_luma3(const uint8_t *row, unsigned int c) {
-    const uint8_t *p = row + (size_t)c * 3u;
-    return subpx_luma(p[0], p[1], p[2]);
-}
-
-static inline const uint8_t *bitmap_row(const FT_Bitmap *bm, int r) {
-    int pitch = bm->pitch;
-    size_t apitch = (size_t)(pitch < 0 ? -(int64_t)pitch : pitch);
-    int y = pitch >= 0 ? r : (int)bm->rows - 1 - r;
-    return bm->buffer + (size_t)y * apitch;
-}
-
-static inline uint8_t lcdv_luma(const FT_Bitmap *bm, int r, unsigned int c) {
-    return subpx_luma(bitmap_row(bm, r * 3)[c],
-                      bitmap_row(bm, r * 3 + 1)[c],
-                      bitmap_row(bm, r * 3 + 2)[c]);
-}
-
-static inline uint8_t bitmap_alpha(const FT_Bitmap *bm, const uint8_t *row, unsigned int c) {
-    switch (bm->pixel_mode) {
-    case FT_PIXEL_MODE_GRAY:
-        return (bm->num_grays == 256 || bm->num_grays <= 1) ? row[c]
-            : (uint8_t)((unsigned int)row[c] * 255u / (unsigned int)(bm->num_grays - 1));
-    case FT_PIXEL_MODE_MONO:
-        return (row[c >> 3] & (0x80u >> (c & 7u))) ? 255u : 0u;
-    case FT_PIXEL_MODE_GRAY2:
-        return (uint8_t)(((row[c >> 2] >> (6u - 2u * (c & 3u))) & 3u) * 85u);
-    case FT_PIXEL_MODE_GRAY4:
-        return (uint8_t)(((row[c >> 1] >> ((c & 1u) ? 0u : 4u)) & 15u) * 17u);
-    case FT_PIXEL_MODE_LCD:
-        return lcd_luma3(row, c);
-    default:
-        return 0u;
-    }
-}
 
 bool wui_tk_ft_supported_pixel_mode(const FT_Bitmap *bitmap) {
     switch (bitmap->pixel_mode) {
@@ -161,7 +122,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
         uint64_t bit0 = UINT64_C(1) << x0;
         for (int r = r0; r < r1; r++) {
             int y = dst_y + r;
-            const uint8_t *p = bitmap_row(bm, r) + (size_t)c0 * 3u;
+            const uint8_t *p = ft_bitmap_row(bm, r) + (size_t)c0 * 3u;
             uint8_t *alpha = g->alpha[y] + x0;
             uint8_t *sp = g->subpx[y] + (size_t)x0 * 3u;
             uint64_t row_mask = g->row_masks[y];
@@ -178,7 +139,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
                     sp[(size_t)i * 3u + 1u] = (uint8_t)sg;
                     sp[(size_t)i * 3u + 2u] = (uint8_t)sb;
                     unsigned any = (sr | sg | sb) != 0u;
-                    unsigned luma = subpx_luma(sr, sg, sb);
+                    unsigned luma = ft_subpx_luma(sr, sg, sb);
                     alpha[i] = (uint8_t)(luma | ((luma == 0u) & any));
                     row_mask |= (UINT64_C(0) - (uint64_t)any) & bit;
                     bit <<= 1;
@@ -195,7 +156,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
                     sp[(size_t)i * 3u + 1u] = sg > dg ? sg : dg;
                     sp[(size_t)i * 3u + 2u] = sb > db ? sb : db;
                     unsigned any = (sr | sg | sb) != 0u;
-                    unsigned luma = subpx_luma(sr, sg, sb);
+                    unsigned luma = ft_subpx_luma(sr, sg, sb);
                     uint8_t a = (uint8_t)(luma | ((luma == 0u) & any));
                     uint8_t da = alpha[i];
                     uint8_t na = a > da ? a : da;
@@ -211,7 +172,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
 
     for (int r = r0; r < r1; r++) {
         int y = dst_y + r;
-        const uint8_t *p = bitmap_row(bm, r) + (size_t)c0 * 3u;
+        const uint8_t *p = ft_bitmap_row(bm, r) + (size_t)c0 * 3u;
         uint8_t *alpha = g->alpha[y] + x0;
         uint8_t *sp = g->subpx[y] + (size_t)x0 * 3u;
         uint64_t *masks = wui_tk_glyph_mask(g, y);
@@ -235,7 +196,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
             sp[(size_t)i * 3u + 1u] = sg > dg ? sg : dg;
             sp[(size_t)i * 3u + 2u] = sb > db ? sb : db;
             unsigned any = (sr | sg | sb) != 0u;
-            unsigned luma = subpx_luma(sr, sg, sb);
+            unsigned luma = ft_subpx_luma(sr, sg, sb);
             uint8_t a = (uint8_t)(luma | ((luma == 0u) & any));
             uint8_t da = alpha[i];
             uint8_t na = a > da ? a : da;
@@ -254,7 +215,7 @@ static void blit_direct_gray(wui_tk_glyph *g, const FT_Bitmap *bm,
         uint64_t bit0 = UINT64_C(1) << x0;
         for (int r = r0; r < r1; r++) {
             int y = dst_y + r;
-            const uint8_t *p = bitmap_row(bm, r) + c0;
+            const uint8_t *p = ft_bitmap_row(bm, r) + c0;
             uint8_t *alpha = g->alpha[y] + x0;
             uint64_t row_mask = g->row_masks[y];
             uint64_t bit = bit0;
@@ -282,7 +243,7 @@ static void blit_direct_gray(wui_tk_glyph *g, const FT_Bitmap *bm,
 
     for (int r = r0; r < r1; r++) {
         int y = dst_y + r;
-        const uint8_t *p = bitmap_row(bm, r) + c0;
+        const uint8_t *p = ft_bitmap_row(bm, r) + c0;
         uint8_t *alpha = g->alpha[y] + x0;
         uint64_t *masks = wui_tk_glyph_mask(g, y);
         int cur_w = x0 >> 6;
@@ -337,7 +298,7 @@ static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_
     if (bm->pixel_mode == FT_PIXEL_MODE_BGRA) {
         for (int r = r0; r < r1; r++) {
             int y = dst->y + r;
-            const uint8_t *src_row = bitmap_row(bm, r);
+            const uint8_t *src_row = ft_bitmap_row(bm, r);
             uint32_t *dst_row = wui_tk_glyph_color_at(g, y, 0);
             uint64_t *masks = wui_tk_glyph_mask(g, y);
             int cur_w = (dst->x + c0) >> 6;
@@ -365,7 +326,7 @@ static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_
     bool is_lcd_v = bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
     for (int r = r0; r < r1; r++) {
         int y = dst->y + r;
-        const uint8_t *src_row = bitmap_row(bm, is_lcd_v ? r * 3 + 1 : r);
+        const uint8_t *src_row = ft_bitmap_row(bm, is_lcd_v ? r * 3 + 1 : r);
         uint8_t *alpha = g->alpha[y];
         uint64_t *masks = wui_tk_glyph_mask(g, y);
         int cur_w = (dst->x + c0) >> 6;
@@ -378,8 +339,8 @@ static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_
                 cur_w = w;
                 word_mask = masks[cur_w];
             }
-            uint8_t a = is_lcd_v ? lcdv_luma(bm, r, (unsigned int)c)
-                                 : bitmap_alpha(bm, src_row, (unsigned int)c);
+            uint8_t a = is_lcd_v ? ft_lcdv_luma(bm, r, (unsigned int)c)
+                                 : ft_bitmap_alpha(bm, src_row, (unsigned int)c);
             uint8_t da = alpha[x];
             uint8_t na = a > da ? a : da;
             alpha[x] = na;
@@ -396,7 +357,6 @@ __attribute__((noinline))
 blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
     int sw = wui_tk_ft_bitmap_width(bm), sh = wui_tk_ft_bitmap_height(bm);
     bool color = bm->pixel_mode == FT_PIXEL_MODE_BGRA;
-    bool is_lcd_v = bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
     bool is_lcd = bm->pixel_mode == FT_PIXEL_MODE_LCD;
 
     if (is_lcd && !g->has_subpx_ink) {
@@ -409,48 +369,27 @@ blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
         if (y < 0 || y >= rows) {
             continue;
         }
-        int sy = r * sh / dst->h, sy_end = (r + 1) * sh / dst->h;
-        if (sy_end <= sy) sy_end = sy + 1;
-        if (sy_end > sh) sy_end = sh;
+        unsigned sy, sy_end;
+        ft_bitmap_span(r, sh, dst->h, &sy, &sy_end);
 
         for (int c = 0; c < dst->w; c++) {
             int x = dst->x + c;
             if (x < 0 || x >= (int)g->width) {
                 continue;
             }
-            int sx = c * sw / dst->w, sx_end = (c + 1) * sw / dst->w;
-            if (sx_end <= sx) sx_end = sx + 1;
-            if (sx_end > sw) sx_end = sw;
+            unsigned sx, sx_end;
+            ft_bitmap_span(c, sw, dst->w, &sx, &sx_end);
 
             if (color) {
-                unsigned sum[4] = { 0u, 0u, 0u, 0u }, count = 0u;
-                for (int yy = sy; yy < sy_end; yy++) {
-                    const uint8_t *row = bitmap_row(bm, yy);
-                    for (int xx = sx; xx < sx_end; xx++) {
-                        for (int k = 0; k < 4; k++) {
-                            sum[k] += row[xx * 4 + k];
-                        }
-                        count++;
-                    }
-                }
-                if (!count) {
-                    continue;
-                }
-                uint8_t a = (uint8_t)(sum[3] / count);
-                if (!a) {
-                    continue;
-                }
-                uint8_t b = (uint8_t)(sum[0] / count);
-                uint8_t gg = (uint8_t)(sum[1] / count);
-                uint8_t rr = (uint8_t)(sum[2] / count);
-                *wui_tk_glyph_color_at(g, y, x) = ((uint32_t)a << 24) |
-                    ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | b;
+                uint32_t pixel = ft_bitmap_color_box(bm, sx, sy, sx_end, sy_end);
+                if (!(pixel >> 24)) continue;
+                *wui_tk_glyph_color_at(g, y, x) = pixel;
                 wui_tk_glyph_mark(g, y, x);
             } else if (is_lcd && g->has_subpx_ink && g->subpx) {
-                unsigned sum_r = 0u, sum_g = 0u, sum_b = 0u, count = 0u;
-                for (int yy = sy; yy < sy_end; yy++) {
-                    const uint8_t *row = bitmap_row(bm, yy);
-                    for (int xx = sx; xx < sx_end; xx++) {
+                uint64_t sum_r = 0u, sum_g = 0u, sum_b = 0u, count = 0u;
+                for (unsigned yy = sy; yy < sy_end; yy++) {
+                    const uint8_t *row = ft_bitmap_row(bm, yy);
+                    for (unsigned xx = sx; xx < sx_end; xx++) {
                         const uint8_t *p = row + (size_t)xx * 3u;
                         sum_r += p[0];
                         sum_g += p[1];
@@ -467,7 +406,7 @@ blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
                 if (sr > g->subpx[y][x * 3 + 0]) g->subpx[y][x * 3 + 0] = sr;
                 if (sg > g->subpx[y][x * 3 + 1]) g->subpx[y][x * 3 + 1] = sg;
                 if (sb > g->subpx[y][x * 3 + 2]) g->subpx[y][x * 3 + 2] = sb;
-                uint8_t a = subpx_luma(sr, sg, sb);
+                uint8_t a = ft_subpx_luma(sr, sg, sb);
                 if (a == 0u && (sr || sg || sb)) {
                     a = 1u;
                 }
@@ -478,19 +417,7 @@ blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
                     wui_tk_glyph_mark(g, y, x);
                 }
             } else {
-                unsigned sum = 0u, count = 0u;
-                for (int yy = sy; yy < sy_end; yy++) {
-                    const uint8_t *row = bitmap_row(bm, yy);
-                    for (int xx = sx; xx < sx_end; xx++) {
-                        sum += is_lcd_v ? lcdv_luma(bm, yy, (unsigned int)xx)
-                                        : bitmap_alpha(bm, row, (unsigned int)xx);
-                        count++;
-                    }
-                }
-                if (!count) {
-                    continue;
-                }
-                uint8_t a = (uint8_t)(sum / count);
+                uint8_t a = ft_bitmap_alpha_box(bm, sx, sy, sx_end, sy_end);
                 if (a > g->alpha[y][x]) {
                     g->alpha[y][x] = a;
                 }
@@ -505,7 +432,7 @@ blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
 void wui_tk_ft_blit_bitmap(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
     int w = wui_tk_ft_bitmap_width(bm);
     int h = wui_tk_ft_bitmap_height(bm);
-    if (dst->w <= 0 || dst->h <= 0 || w == 0 || h == 0) {
+    if (dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0) {
         return;
     }
     if (WUI_TK_EXPECT(dst->w == w && dst->h == h, 1)) {

@@ -2,6 +2,7 @@
 
 #include "font/internal.h"
 #include "font/internal/fc_dl.h"
+#include "font/internal/ft_bitmap.h"
 #ifdef WUI_TK_HAVE_FC_DLOPEN
 #  include "font/internal/freetype.h"
 #endif
@@ -743,23 +744,6 @@ static bool ft_be_shape_run(wui_tk_font_system *sys, void *be_face, const uint32
     return true;
 }
 
-static uint8_t ft_bitmap_alpha(const FT_Bitmap *bm, const uint8_t *row, uint32_t c) {
-    switch (bm->pixel_mode) {
-    case FT_PIXEL_MODE_GRAY:
-        return (bm->num_grays == 256 || bm->num_grays <= 1)
-            ? row[c]
-            : (uint8_t)(((unsigned int)row[c] * 255u) / (unsigned int)(bm->num_grays - 1));
-    case FT_PIXEL_MODE_MONO:
-        return (row[c >> 3] & (0x80u >> (c & 7u))) ? 255u : 0u;
-    case FT_PIXEL_MODE_GRAY2:
-        return (uint8_t)(((row[c >> 2] >> (6u - 2u * (c & 3u))) & 3u) * 85u);
-    case FT_PIXEL_MODE_GRAY4:
-        return (uint8_t)(((row[c >> 1] >> ((c & 1u) ? 0u : 4u)) & 15u) * 17u);
-    default:
-        return 0u;
-    }
-}
-
 static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
     if (!st || st->os_prefs_cached) {
         return;
@@ -955,10 +939,7 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
 
     for (uint32_t r = 0u; r < h; r++) {
         uint32_t src_r = (bm->pixel_mode == FT_PIXEL_MODE_LCD_V) ? (r * 3u + 1u) : r;
-        int pitch = bm->pitch;
-        size_t apitch = (size_t)(pitch < 0 ? -(int64_t)pitch : pitch);
-        uint32_t row_idx = pitch >= 0 ? src_r : ((uint32_t)bm->rows - 1u - src_r);
-        const uint8_t *src = bm->buffer + (size_t)row_idx * apitch;
+        const uint8_t *src = ft_bitmap_row(bm, src_r);
         uint8_t *dst_a = out_bm->alpha + (size_t)r * (size_t)w;
 
         if (color) {
@@ -1001,10 +982,8 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
             }
         } else if (bm->pixel_mode == FT_PIXEL_MODE_LCD_V) {
             uint8_t *dst_rgba = out_bm->rgba8 + (size_t)r * (size_t)w * 4u;
-            uint32_t row0_idx = pitch >= 0 ? (r * 3u + 0u) : ((uint32_t)bm->rows - 1u - (r * 3u + 0u));
-            uint32_t row2_idx = pitch >= 0 ? (r * 3u + 2u) : ((uint32_t)bm->rows - 1u - (r * 3u + 2u));
-            const uint8_t *src0 = bm->buffer + (size_t)row0_idx * apitch;
-            const uint8_t *src2 = bm->buffer + (size_t)row2_idx * apitch;
+            const uint8_t *src0 = ft_bitmap_row(bm, src_r - 1u);
+            const uint8_t *src2 = ft_bitmap_row(bm, src_r + 1u);
             for (uint32_t c = 0u; c < w; c++) {
                 uint8_t cr = src0[c];
                 uint8_t cg = src[c];
