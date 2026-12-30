@@ -18,13 +18,13 @@ struct wui_tk_scene_text_run {
     uint32_t family_offset;
     uint32_t family_len;
     uint32_t role;
-    uint32_t weight;
+    uint16_t weight;
+    bool italic;
     float size_px;
     float line_height_px;
     float wrap_width_px;
     float center_y_offset_px;
     wui_tk_color color;
-    bool italic;
     /* The operation and its position among clip shapes and child scopes. */
     uint32_t op_index;
     uint64_t paint_key;

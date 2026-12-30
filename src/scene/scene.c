@@ -1694,6 +1694,27 @@ static const struct wui_tk_scene_text_run *px_text_run_record(
     return r;
 }
 
+/* The builder has already validated this record. Hash the style and
+ * contents once, independent of their offsets in the scene buffer. */
+static inline uint64_t px_hash_text_run(uint64_t h, const wui_tk_scene *s,
+                                        const wui_tk_scene_op *op,
+                                        const struct wui_tk_scene_text_run *r) {
+    uint64_t header = (uint64_t)op->kind | ((uint64_t)r->italic << 8) |
+                      ((uint64_t)r->weight << 16) | ((uint64_t)r->role << 32);
+    const float metrics[] = {
+        r->size_px, r->line_height_px, r->wrap_width_px, r->center_y_offset_px,
+    };
+    h = px_hash_u64(h, header);
+    h = px_hash_bytes(h, &op->bounds_px, sizeof(op->bounds_px));
+    h = px_hash_bytes(h, &r->color, sizeof(r->color));
+    h = px_hash_bytes(h, metrics, sizeof(metrics));
+    h = px_hash_u64(h, (uint64_t)r->family_len << 32 | r->text_len);
+    if (r->family_len) {
+        h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
+    }
+    return px_hash_bytes(h, s->text_buf + r->text_offset, r->text_len);
+}
+
 static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene_op *op) {
     uint64_t hdr = (uint64_t)op->kind |
                    ((uint64_t)op->opacity << 8) |
@@ -1744,28 +1765,6 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
                               (size_t)op->data_count * sizeof(*s->points));
         }
     }
-    if (op->kind == WUI_TK_OP_TEXT_RUN && (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
-        /* Hash contents rather than buffer offsets, so a run whose style and text are unchanged
-         * hashes equally after an earlier run changes length. */
-        const struct wui_tk_scene_text_run *r = px_text_run_record(s, op);
-        if (r) {
-            h = px_hash_u64(h, (uint64_t)r->role | ((uint64_t)r->weight << 8) |
-                                   ((uint64_t)(r->italic ? 1u : 0u) << 24));
-            h = px_hash_bytes(h, &r->size_px, sizeof(r->size_px));
-            h = px_hash_bytes(h, &r->line_height_px, sizeof(r->line_height_px));
-            h = px_hash_bytes(h, &r->wrap_width_px, sizeof(r->wrap_width_px));
-            h = px_hash_bytes(h, &r->center_y_offset_px, sizeof(r->center_y_offset_px));
-            h = px_hash_bytes(h, &r->color, sizeof(r->color));
-            h = px_hash_u64(h, (uint64_t)r->family_len);
-            if (r->family_len > 0u && s->text_buf) {
-                h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
-            }
-            h = px_hash_u64(h, (uint64_t)r->text_len);
-            if (r->text_len > 0u && s->text_buf) {
-                h = px_hash_bytes(h, s->text_buf + r->text_offset, r->text_len);
-            }
-        }
-    }
     if (op->kind == WUI_TK_OP_GRID_SLOT) {
         h = px_hash_u64(h, (uint64_t)op->data_offset);
     }
@@ -1804,8 +1803,10 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
         struct wui_tk_scene_text_run *r = &s->text_runs[op->data_offset];
         r->op_index = s->op_count - 1u;
         r->paint_key = px_hash_u64(h, (uint64_t)sc->children);
+        h = px_hash_text_run(h, s, op, r);
+    } else {
+        h = px_hash_op(h, s, op);
     }
-    h = px_hash_op(h, s, op);
     if (op->kind == WUI_TK_OP_PUSH_CLIP) {
         /* Descendants inherit the complete shape, including rounded corners
          * that the rectangular intersection alone cannot describe. */
@@ -2585,11 +2586,23 @@ wui_tk_status wui_tk_scene_add_text_run_px_aligned(
         return WUI_TK_OK;
     }
     size_t family_len = st->family ? strlen(st->family) : 0u;
-    if (utf8.len > (size_t)UINT32_MAX || family_len > (size_t)UINT32_MAX - utf8.len ||
-        utf8.len + family_len > (size_t)(UINT32_MAX - scene->text_len) ||
-        scene->text_run_count == UINT32_MAX ||
-        !WUI_TK_GROW(scene->text_buf, scene->text_cap,
-                     scene->text_len + (uint32_t)(utf8.len + family_len)) ||
+    if (scene->text_run_count == UINT32_MAX || utf8.len > (size_t)UINT32_MAX) {
+        scene->overflow = 1u;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    uint32_t family_offset = scene->text_len;
+    size_t extra = family_len;
+    if (family_len && scene->text_run_count > 0u) {
+        const struct wui_tk_scene_text_run *prev = &scene->text_runs[scene->text_run_count - 1u];
+        if (family_len == prev->family_len &&
+            memcmp(scene->text_buf + prev->family_offset, st->family, family_len) == 0) {
+            family_offset = prev->family_offset;
+            extra = 0u;
+        }
+    }
+    if (extra > (size_t)UINT32_MAX - utf8.len ||
+        utf8.len + extra > (size_t)(UINT32_MAX - scene->text_len) ||
+        !WUI_TK_GROW(scene->text_buf, scene->text_cap, scene->text_len + (uint32_t)(utf8.len + extra)) ||
         !WUI_TK_GROW(scene->text_runs, scene->text_run_cap, scene->text_run_count + 1u)) {
         scene->overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -2600,10 +2613,10 @@ wui_tk_status wui_tk_scene_add_text_run_px_aligned(
     }
     struct wui_tk_scene_text_run *r = &scene->text_runs[scene->text_run_count];
     *r = (struct wui_tk_scene_text_run){
-        .family_offset = scene->text_len,
+        .family_offset = family_offset,
         .family_len = (uint32_t)family_len,
         .role = (uint32_t)st->role,
-        .weight = st->weight,
+        .weight = (uint16_t)st->weight,
         .size_px = st->size_px,
         .line_height_px = st->line_height_px,
         .wrap_width_px = st->wrap_width_px,
@@ -2611,13 +2624,13 @@ wui_tk_status wui_tk_scene_add_text_run_px_aligned(
         .color = st->color,
         .italic = st->italic,
     };
-    if (family_len > 0u) {
-        memcpy(scene->text_buf + scene->text_len, st->family, family_len);
+    if (extra) {
+        memcpy(scene->text_buf + scene->text_len, st->family, extra);
     }
-    r->text_offset = scene->text_len + (uint32_t)family_len;
+    r->text_offset = scene->text_len + (uint32_t)extra;
     r->text_len = (uint32_t)utf8.len;
     memcpy(scene->text_buf + r->text_offset, utf8.data, utf8.len);
-    scene->text_len += (uint32_t)(utf8.len + family_len);
+    scene->text_len = r->text_offset + r->text_len;
 
     op->color0 = st->color;
     op->color1 = st->color;

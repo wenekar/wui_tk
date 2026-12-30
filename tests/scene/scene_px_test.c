@@ -674,6 +674,19 @@ static void scene_text_run_test(void) {
     assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
     assert(copy.op_count == 1u && copy.text_run_count == 1u);
     assert(wui_tk_str_eq(wui_tk_scene_op_text(&copy, &copy.ops[0]), WUI_TK_LIT("Hello")));
+    /* Equal family names can share the owned bytes across runs. A caller
+     * can also change the bytes of a previously supplied name in place. */
+    const wui_tk_rect2i bounds = r_at(4, 6, 50, 20);
+    memcpy(family, base.family, sizeof(family));
+    assert(wui_tk_scene_add_text_run_px(&copy, bounds, WUI_TK_LIT("Hello"), &style) == WUI_TK_OK);
+    assert(copy.text_len == 10u + sizeof(family) - 1u);
+    assert(copy.op_keys[0].hash == copy.op_keys[1].hash);
+    family[0] = 'X';
+    assert(wui_tk_scene_add_text_run_px(&copy, bounds, WUI_TK_LIT("Hello"), &style) == WUI_TK_OK);
+    assert(copy.op_keys[1].hash != copy.op_keys[2].hash);
+    assert(wui_tk_scene_add_text_run_px(&copy, bounds, WUI_TK_LIT("Hello"), &base) == WUI_TK_OK);
+    assert(copy.op_keys[0].hash == copy.op_keys[3].hash);
+    assert(wui_tk_str_eq(wui_tk_scene_op_text(&copy, &copy.ops[1]), WUI_TK_LIT("Hello")));
     wui_tk_scene_destroy(&copy);
 
     /* Empty text, empty bounds, and zero alpha record nothing. */
