@@ -1050,7 +1050,7 @@ static void test_caret_helpers_multibyte(void) {
 
     /* A new complete line should fit just as it does after its metrics
      * are cached. A smaller limit must still stop at a grapheme boundary. */
-    const char *lines[] = { "Ln 55, Col 101", "office", "a\xCC\x81" "bc", "x\tX" };
+    const char *lines[] = { "Ln 55, Col 101", "office", "a\xCC\x81xy", "x\tX" };
     for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
         wui_tk_str sample = wui_tk_cstr(lines[i]);
         size_t n;
