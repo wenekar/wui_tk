@@ -3,7 +3,7 @@
 #include "wui_tk/anim.h"
 #include "base/spi/compiler.h"
 #include "font/spi/cell.h"
-#include "font/spi/text.h"
+#include "font/spi/scene_text.h"
 #include "wui_tk/font.h"
 #include "wui_tk/render.h"
 #include "wui_tk/unicode.h"
@@ -15,7 +15,6 @@
 #include "render/cpu/kernels.h"
 #include "render/cpu/pair_lut.h"
 #include "scene/spi/shape_math.h"
-#include "scene/spi/text_run.h"
 
 #include <limits.h>
 #include <math.h>
@@ -3963,18 +3962,8 @@ static void px_paint_text_run(
     if (!wui_tk_scene_text_run_get(s, op, &info) || info.color.a == 0u) {
         return;
     }
-    const wui_tk_font_text_run_desc desc = {
-        .family = info.family,
-        .role = info.role,
-        .weight = info.weight,
-        .italic = info.italic,
-        .size_px = info.size_px,
-        .line_height_px = info.line_height_px,
-        .wrap_width_px = info.wrap_width_px,
-        .center_y_offset_px = info.center_y_offset_px,
-    };
     wui_tk_font_text_run_layout layout;
-    if (wui_tk_font_shape_text_run_px(fonts, &desc, info.text, &layout) != WUI_TK_OK ||
+    if (wui_tk_font_shape_scene_text(fonts, &info, &layout) != WUI_TK_OK ||
         !layout.atlas.r8_pixels) {
         return;
     }

@@ -113,6 +113,9 @@ wui_tk_status wui_tk_font_get_layout_epoch(const wui_tk_font_session *session, u
  * the glyphs of common scripts fit the largest glyph atlas (4096 pixels square). */
 #define WUI_TK_FONT_TEXT_RUN_MAX_SIZE_PX 2048.0f
 
+/* Maximum UTF-8 byte length that the session caches across shaping calls. */
+#define WUI_TK_RUN_CACHE_MAX_KEY_LEN 256u
+
 /* Pixel-space proportional text run that a renderer lays out with
  * wui_tk_font_shape_text_run_px(). Every length is in physical pixels. Zero-initialized {0}
  * selects the faces of WUI_TK_FONT_REGULAR at weight 400, upright, without wrapping, and is

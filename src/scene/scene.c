@@ -17,23 +17,6 @@ struct wui_tk_scene_pixel_clip {
     uint64_t hash;
 };
 
-/* Style record of a pixel-space text run. The text and the family list live in the scene's
- * text buffer. */
-struct wui_tk_scene_text_run {
-    uint32_t text_offset;
-    uint32_t text_len;
-    uint32_t family_offset;
-    uint32_t family_len;
-    uint32_t role;
-    uint32_t weight;
-    float size_px;
-    float line_height_px;
-    float wrap_width_px;
-    float center_y_offset_px;
-    wui_tk_color color;
-    bool italic;
-};
-
 typedef struct wui_tk_stream_ref {
     wui_tk_rect2f default_bounds;
     wui_tk_scene_op **ops;
@@ -1816,6 +1799,11 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
         const struct wui_tk_scene_pixel_clip *clip = &s->pixel_clips[s->pixel_clip_depth - 1u];
         h = clip->hash;
         ink = wui_tk_rect2i_intersect(ink, clip->bounds);
+    }
+    if (op->kind == WUI_TK_OP_TEXT_RUN) {
+        struct wui_tk_scene_text_run *r = &s->text_runs[op->data_offset];
+        r->op_index = s->op_count - 1u;
+        r->paint_key = px_hash_u64(h, (uint64_t)sc->children);
     }
     h = px_hash_op(h, s, op);
     if (op->kind == WUI_TK_OP_PUSH_CLIP) {

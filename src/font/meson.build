@@ -4,6 +4,7 @@ font_sources = files(
     'cell_draw.c',
     'cell_font.c',
     'cell_resolver.c',
+    'damage.c',
     'fc_dl.c',
     'font.c',
     'glyph/cache.c',

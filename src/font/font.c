@@ -1877,7 +1877,6 @@ static inline uint32_t plru4_victim(uint8_t bits) {
 #define WUI_TK_RUN_CACHE_SLOTS (WUI_TK_RUN_CACHE_SETS * WUI_TK_RUN_CACHE_WAYS)
 #define WUI_TK_RUN_CACHE_KEY_POOL 262144u
 #define WUI_TK_RUN_CACHE_GLYPH_POOL 131072u
-#define WUI_TK_RUN_CACHE_MAX_KEY_LEN 256u
 #define WUI_TK_RUN_CACHE_MAX_GLYPHS 256u
 
 typedef struct wui_tk_run_cache_slot {

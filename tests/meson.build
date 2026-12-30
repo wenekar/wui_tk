@@ -482,7 +482,7 @@ if has_cpu_render
         override_options: ['werror=true'],
     )
     text_run_cases = [
-        'cpu-pixels', 'clip', 'layout', 'dpr', 'color-lcd', 'atlas-churn', 'atlas-saturation',
+        'cpu-pixels', 'clip', 'damage', 'layout', 'dpr', 'color-lcd', 'atlas-churn', 'atlas-saturation',
         'atlas-partial-repaint', 'epoch-repaint', 'gpu-build', 'vulkan-parity',
     ]
     foreach text_run_case : text_run_cases

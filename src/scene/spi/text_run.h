@@ -10,6 +10,30 @@
 extern "C" {
 #endif
 
+/* Style record of a pixel-space text run. The text and the family list live in the scene's
+ * text buffer. */
+struct wui_tk_scene_text_run {
+    uint32_t text_offset;
+    uint32_t text_len;
+    uint32_t family_offset;
+    uint32_t family_len;
+    uint32_t role;
+    uint32_t weight;
+    float size_px;
+    float line_height_px;
+    float wrap_width_px;
+    float center_y_offset_px;
+    wui_tk_color color;
+    bool italic;
+    /* The operation and its position among clip shapes and child scopes. */
+    uint32_t op_index;
+    uint64_t paint_key;
+    /* If nonzero, change covers all differences from this previous op hash.
+     * The general ink bounds remain valid for other frames and renderers. */
+    uint64_t change_from;
+    wui_tk_rect2i change;
+};
+
 /* Style and text of a pixel-space text run. text and family borrow the scene's text buffer
  * until the next call that records into or resets the scene. Every length is in physical
  * pixels, and size_px is positive. */

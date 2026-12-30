@@ -86,6 +86,7 @@ void wui_tk_font_done_session(wui_tk_font_session *session) {
     wui_tk_font_shared_system_destroy(session);
     wui_tk_font_backend_shutdown(session);
 
+    free(session->text_damage);
     free(session->configured_family);
     session->configured_family = NULL;
     wui_tk_font_mutex_destroy(&session->intern.mu);

@@ -13,6 +13,7 @@
 /* The CPU kernels come first: on Windows, the font internals include <windows.h>, whose
  * "far" macro would break the kernel declarations. */
 #include "render/cpu/kernels.h"
+#include "font/spi/scene_text.h"
 
 #include "font/internal.h"
 #include "font/internal/session.h"
@@ -311,6 +312,60 @@ static int case_clip(void) {
     wui_tk_scene_destroy(&scene);
     wui_tk_font_done_session(s);
     puts("PASS: text runs honor pixel clips, paint clips, and their ink box");
+    return 0;
+}
+
+/* Replay only the damage. Changes to clips, color, wrap, and bounds can
+ * affect glyphs whose text and positions remain unchanged. */
+static int case_damage(void) {
+    static uint32_t px[CANVAS_W * CANVAS_H], ref[CANVAS_W * CANVAS_H];
+    static const char *const words[] = {
+        "alphabet", "alphabeti", "alphabetic", "alphabet", "alpha bet",
+        "     ", "two lines of text", "one line", "repaint", "repaint",
+    };
+    wui_tk_font_session *s = new_session(2.0f, WUI_TK_FONT_AA_GRAYSCALE);
+    wui_tk_scene scene = {0};
+    wui_tk_damage_tracker tracker = {0};
+    wui_tk_damage damage;
+    for (unsigned i = 0; i < 240; ++i) {
+        const char *text = words[i % (sizeof(words) / sizeof(words[0]))];
+        wui_tk_scene_text_style style = run_style(i < 10 ? 20.0f : 12.0f + (float)(i / 15));
+        style.wrap_width_px = i % 10 == 6 ? 68.0f : 0.0f;
+        if (i % 10 == 9) style.color = argb(0x80CCBBAAu);
+        int x = i < 20 ? 12 : (int)(i / 5 % 7) * 20 - 25;
+        int width = i < 20 ? (int)strlen(text) * 12 : (int)(i / 8 % 6) * 39 + 1;
+        const wui_tk_rect2i box = wui_tk_rect2i_make(x, 24, width, 48);
+        const wui_tk_rect2i clip = wui_tk_rect2i_make(15, 26, 196, 64);
+        assert(wui_tk_scene_reset(&scene, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&scene, whole_canvas(), argb(BG)) == WUI_TK_OK);
+        int radius = i < 10 ? 0 : (int)(i / 3 % 4) * 6;
+        assert(wui_tk_scene_push_rounded_clip_px(&scene, clip, radius) == WUI_TK_OK);
+        assert(wui_tk_scene_add_text_run_px(&scene, box, wui_tk_str_from(text, strlen(text)),
+                                            &style) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        wui_tk_font_prepare_text_damage(s, &scene);
+        wui_tk_damage_track(&tracker, &scene, &damage);
+        render_cpu(s, &scene, ref);
+        if (i == 0) {
+            assert(wui_tk_damage_is_all(&damage));
+            memcpy(px, ref, sizeof(px));
+            continue;
+        }
+        assert(!wui_tk_damage_is_all(&damage));
+        if (i == 2) {
+            assert(damage.count == 1 && damage.rects[0].height <= 20);
+            assert(damage.rects[0].x >= x + 9 * 12 && damage.rects[0].width <= 12);
+        }
+        for (int j = 0; j < damage.count; ++j) {
+            wui_tk_render_scene_cpu_clipped(&scene, s, NULL, px, CANVAS_W, CANVAS_H,
+                                            CANVAS_W, damage.rects[j]);
+        }
+        assert(memcmp(px, ref, sizeof(px)) == 0);
+    }
+    wui_tk_damage_tracker_destroy(&tracker);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_font_done_session(s);
+    puts("PASS: glyph damage preserves the pixels of a full repaint");
     return 0;
 }
 
@@ -1602,6 +1657,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(name, "clip") == 0) {
         return case_clip();
+    }
+    if (strcmp(name, "damage") == 0) {
+        return case_damage();
     }
     if (strcmp(name, "layout") == 0) {
         return case_layout();

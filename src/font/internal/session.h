@@ -58,6 +58,7 @@ struct wui_tk_font_session {
 
     /* Role-based font system facade (api.c). */
     wui_tk_font_system *role_system;
+    struct wui_tk_text_damage_cache *text_damage;
     _Atomic(wui_tk_font_wake_fn) wake_fn;
     uint64_t retired_epoch;
     wui_tk_font_hint_style applied_hinting;

@@ -1,6 +1,7 @@
 /* Retained UI surface: overlays, modal focus stack, DND hover, key capture, tick, and scene build. */
 
 #include "ui_internal.h"
+#include "font/spi/scene_text.h"
 #include "wui_tk/css.h"
 #include "wui_tk/input.h"
 #include "wui_tk/scene.h"
@@ -1875,6 +1876,9 @@ wui_tk_status wui_tk_surface_build_scene(wui_tk_surface *surface, wui_tk_scene *
         valid = wui_tk_widget_append_scene(tooltip, scene);
     }
     valid = valid && wui_tk_scene_is_valid(scene);
+    if (valid && surface->impl.fonts && scene->text_run_count) {
+        wui_tk_font_prepare_text_damage(surface->impl.fonts, scene);
+    }
     wui_tk_surface_end_work(surface);
     return valid ? WUI_TK_OK : WUI_TK_ERR_OVERFLOW;
 }

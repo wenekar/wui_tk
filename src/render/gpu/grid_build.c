@@ -8,9 +8,8 @@
 #endif
 #include "base/spi/compiler.h"
 #include "font/spi/cell.h"
-#include "font/spi/text.h"
+#include "font/spi/scene_text.h"
 #include "scene/spi/shape_math.h"
-#include "scene/spi/text_run.h"
 #include "wui_tk/str.h"
 #include "wui_tk/scene.h"
 #include "wui_tk/unicode.h"
@@ -2752,18 +2751,8 @@ static void scene_text_run(
     if (!wui_tk_rect2i_clip(&eff_clip, canvas_size)) {
         return;
     }
-    const wui_tk_font_text_run_desc desc = {
-        .family = info.family,
-        .role = info.role,
-        .weight = info.weight,
-        .italic = info.italic,
-        .size_px = info.size_px,
-        .line_height_px = info.line_height_px,
-        .wrap_width_px = info.wrap_width_px,
-        .center_y_offset_px = info.center_y_offset_px,
-    };
     wui_tk_font_text_run_layout layout;
-    wui_tk_status st = wui_tk_font_shape_text_run_px(fonts, &desc, info.text, &layout);
+    wui_tk_status st = wui_tk_font_shape_scene_text(fonts, &info, &layout);
     if (st != WUI_TK_OK) {
         if (st == WUI_TK_ERR_OUT_OF_MEMORY) {
             b->failed = true;
