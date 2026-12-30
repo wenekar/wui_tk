@@ -37,6 +37,10 @@ typedef struct wui_tk_framebuffer {
      * Paced targets can drop a busy frame without taking a drawable. */
     bool unpaced;
     uint8_t reserved[1];
+    /* Restores the previous CPU frame before drawing, except for pixels the
+     * renderer will overwrite completely. Receives acquire_pixels_ud and a
+     * borrowed list of those regions, or NULL to restore the whole frame. */
+    void (*restore_pixels)(void *ud, const wui_tk_damage *overwrite);
 } wui_tk_framebuffer;
 
 /* Releases the opaque per-surface renderer history state (row history and GPU

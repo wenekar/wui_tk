@@ -250,6 +250,10 @@ typedef struct wui_tk_yasl_open_spec {
     /* Requests a window without a system frame. Check YASL_STATE_CSD before
      * drawing controls: the compositor decides which decoration mode applies. */
     bool client_decorations;
+    /* Allows the main CPU surface to defer restoring pixels until the renderer
+     * has planned the frame. Enable only when the compose callback passes the
+     * main target directly to wui_tk_renderer_draw_grid() before presenting. */
+    bool defer_cpu_restore;
 } wui_tk_yasl_open_spec;
 
 typedef struct wui_tk_yasl_drag_target {

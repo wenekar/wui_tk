@@ -350,6 +350,7 @@ struct fake_fb_ctx {
     uint32_t *pixels;
     int32_t w;
     int32_t h;
+    int restores;
 };
 
 static uint32_t *acquire_fake_fb(void *ud, wui_tk_vec2i size) {
@@ -775,8 +776,19 @@ static void test_ink_overlap(void) {
     }
 }
 
-/* A UI-only color change repaints through overlay windows and leaves the same
- * pixels as a full repaint. */
+static void restore_small_region(void *ud, const wui_tk_damage *overwrite) {
+    struct fake_fb_ctx *ctx = ud;
+    assert(overwrite && !wui_tk_damage_is_all(overwrite) && overwrite->count == 1);
+    wui_tk_rect2i q = overwrite->rects[0];
+    assert(wui_tk_rect2i_eq(q, wui_tk_rect2i_make(12, 8, 28, 25)));
+    for (int y = q.y; y < q.y + q.height; ++y) {
+        fill_px(ctx->pixels + y * ctx->w + q.x, (size_t)q.width, 0u);
+    }
+    ++ctx->restores;
+}
+
+/* The renderer must replace even the skipped pixels under translucent and
+ * rounded overlays, with the same result as a full repaint. */
 static void test_clipped_backgrounds(void) {
     enum { W = 152, H = 96 };
     wui_tk_renderer *r = create_cpu_renderer(1);
@@ -813,16 +825,22 @@ static void test_clipped_backgrounds(void) {
         assert(!memcmp(gfb.fb.pixels, reference, sizeof(reference)));
         gfb.fb.fresh = false;
         frame.repaint = false;
-        for (int y = small.y; y < small.y + small.height; ++y) {
-            fill_px(gfb.fb.pixels + y * W + small.x, (size_t)small.width, 0u);
-        }
+        gfb.fb.restore_pixels = restore_small_region;
         wui_tk_grid_result res = wui_tk_renderer_draw_grid(r, &gfb.fb, &frame);
+        gfb.fb.restore_pixels = NULL;
+        assert(gfb.ctx.restores == pass + 1);
         assert(!wui_tk_damage_is_all(&res.damage) && res.damage.count == 1);
         assert(!memcmp(gfb.fb.pixels, reference, sizeof(reference)));
     }
     wui_tk_scene_destroy(&s);
     grid_fb_destroy(&gfb);
     wui_tk_renderer_destroy(r);
+}
+
+static void restore_entire_grid(void *ud, const wui_tk_damage *overwrite) {
+    struct fake_fb_ctx *ctx = ud;
+    assert(!overwrite);
+    ++ctx->restores;
 }
 
 static void test_overlay_only_color_change(void) {
@@ -875,7 +893,9 @@ static void test_overlay_only_color_change(void) {
     frame_b.ui = &ui_b;
     frame_b.ui_damage = &dmg_b;
     frame_b.repaint = false;
+    gfb.fb.restore_pixels = restore_entire_grid;
     wui_tk_grid_result res_b = wui_tk_renderer_draw_grid(r, &gfb.fb, &frame_b);
+    assert(gfb.ctx.restores == 1);
     assert(!wui_tk_damage_is_empty(&res_b.damage));
     assert(!wui_tk_damage_is_all(&res_b.damage));
 

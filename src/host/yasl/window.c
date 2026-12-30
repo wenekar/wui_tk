@@ -785,6 +785,38 @@ static void gpu_compose(const wui_tk_yasl_gpu_frame *f, void *ud)
     });
 }
 
+static int yasl_damage_rects(const wui_tk_damage *damage, struct yasl_damage *out)
+{
+    if (!damage || (unsigned)damage->count > WUI_TK_DAMAGE_MAX_RECTS) return 0;
+    for (int i = 0; i < damage->count; i++) {
+        wui_tk_rect2i r = damage->rects[i];
+        out[i] = (struct yasl_damage){ r.x, r.y, r.width, r.height };
+    }
+    return damage->count;
+}
+
+#ifdef YASL_HAS_DEFER_CPU_RESTORE
+struct cpu_restore {
+    yasl_surface *surface;
+    const struct yasl_cpu_frame *frame;
+};
+
+static void restore_pixels(void *ud, const wui_tk_damage *overwrite)
+{
+    const struct cpu_restore *ctx = ud;
+    const struct yasl_cpu_frame *f = ctx->frame;
+    struct yasl_damage rects[WUI_TK_DAMAGE_MAX_RECTS];
+    int count;
+    if (overwrite && wui_tk_damage_is_all(overwrite)) {
+        rects[0] = (struct yasl_damage){ 0, 0, f->pixel_width, f->pixel_height };
+        count = 1;
+    } else {
+        count = yasl_damage_rects(overwrite, rects);
+    }
+    f->restore(ctx->surface, rects, count);
+}
+#endif
+
 void wui_tk_yasl_window_native_draw(
     wui_tk_yasl_window *w,
     struct yasl_surface *s)
@@ -850,11 +882,19 @@ void wui_tk_yasl_window_native_draw(
         } else {
             n->cpu_direct = true;
             n->cpu_committed = false;
-            wui_tk_yasl_window_native_compose_ptr(w, n, (wui_tk_framebuffer){
+            wui_tk_framebuffer target = {
                 .pixels = cf.pixels,
                 .size = wui_tk_vec2i_make(cf.pixel_width, cf.pixel_height),
                 .fresh = !cf.preserved,
-            });
+            };
+#ifdef YASL_HAS_DEFER_CPU_RESTORE
+            struct cpu_restore restore = { s, &cf };
+            if (cf.restore) {
+                target.restore_pixels = restore_pixels;
+                target.acquire_pixels_ud = &restore;
+            }
+#endif
+            wui_tk_yasl_window_native_compose_ptr(w, n, target);
             struct wui_tk_yasl_native *cur = native_find(w, s);
             if (cur) {
                 if (cur->cpu_direct && !cur->cpu_committed) {
@@ -1108,6 +1148,9 @@ wui_tk_yasl_window *wui_tk_yasl_window_open(
         .tearing = config->tearing,
         .titlebar_overlay = spec && spec->titlebar_overlay,
         .undecorated = spec && spec->client_decorations,
+#ifdef YASL_HAS_DEFER_CPU_RESTORE
+        .defer_cpu_restore = spec && spec->defer_cpu_restore,
+#endif
     };
     w->surface = window_surface_create(&options);
     w->unpaced = config->tearing;
@@ -1377,16 +1420,6 @@ void wui_tk_yasl_window_compose_frame(
     }
 }
 
-static struct yasl_damage yasl_damage_of(wui_tk_rect2i r)
-{
-    return (struct yasl_damage){
-        .x = r.x,
-        .y = r.y,
-        .width = r.width,
-        .height = r.height,
-    };
-}
-
 bool wui_tk_yasl_window_present(
     wui_tk_yasl_window *w,
     wui_tk_yasl_frame *frame,
@@ -1416,12 +1449,10 @@ bool wui_tk_yasl_window_present(
     const struct yasl_damage *yd_ptr = NULL;
     int yd_count = 0;
     struct yasl_damage yd[WUI_TK_DAMAGE_MAX_RECTS];
-    if (damage && !wui_tk_damage_is_all(damage)) {
-        for (int i = 0; i < damage->count; i++) {
-            yd[i] = yasl_damage_of(damage->rects[i]);
-        }
+    if (damage && !wui_tk_damage_is_all(damage) &&
+        (unsigned)damage->count <= WUI_TK_DAMAGE_MAX_RECTS) {
         yd_ptr = yd;
-        yd_count = damage->count;
+        yd_count = yasl_damage_rects(damage, yd);
         if (yd_count == 0) {
             /* A compositor can leave a commit without damage unreported, and
              * the next frame waits for that report. One pixel is enough. */

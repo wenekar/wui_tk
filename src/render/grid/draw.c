@@ -2273,6 +2273,13 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         wui_tk_grid_surface_invalidate(s);
         return result_all(canvas);
     }
+    if (fb->restore_pixels) {
+        /* A grid can scroll from the previous frame. A UI-only plan fills
+         * each damaged region or starts at an opaque operation covering it. */
+        const wui_tk_damage *overwrite = has_grid || frame->grid_slot_count || graphics_ok
+                                            ? NULL : &out.ui;
+        fb->restore_pixels(fb->acquire_pixels_ud, overwrite);
+    }
     if (!has_grid && frame->grid_slots && frame->grid_slot_count > 0u && scene_draws) {
         wui_tk_grid_result res = grid_draw_exec_slots(gr, images, fb, gh, frame, ufont_version);
         if (fb->drawable || fb->acquire) {
