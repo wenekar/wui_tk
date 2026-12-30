@@ -193,12 +193,57 @@ static void damage_add_ink(wui_tk_damage *out, wui_tk_rect2i ink) {
     wui_tk_damage_add(out, ink);
 }
 
+/* Most edits replace just a few operations in place. Check for a short
+ * list of replacements before allocating scratch space for a sequence diff. */
+static bool damage_replacements(
+    const wui_tk_damage_tracker *t, const wui_tk_damage_record *rec,
+    const wui_tk_scene *scene, const wui_tk_scene_scope *sc, wui_tk_damage *out) {
+    if (rec->key_count != sc->key_count || (uint32_t)rec->key_count > DAMAGE_DIFF_MAX_OPS) {
+        return false;
+    }
+    struct { int32_t before, after; } pair[8];
+    size_t n = 0;
+    int32_t old = rec->first_key, now = sc->first_key;
+    for (int32_t k = 0; k < rec->key_count; ++k) {
+        const wui_tk_scene_op_key *a = &t->op_keys[old];
+        const wui_tk_scene_op_key *b = &scene->op_keys[now];
+        if (!damage_op_eq(a, b)) {
+            if (n == sizeof(pair) / sizeof(pair[0])) return false;
+            /* A matching neighbor indicates a shift. The sequence diff can
+             * preserve it even when the overall operation count is stable. */
+            for (size_t j = 0; j < n; ++j) {
+                if (a->hash == scene->op_keys[pair[j].after].hash ||
+                    b->hash == t->op_keys[pair[j].before].hash) {
+                    return false;
+                }
+            }
+            pair[n].before = old;
+            pair[n].after = now;
+            ++n;
+        }
+        old = a->next;
+        now = b->next;
+    }
+    for (size_t k = 0; k < n; ++k) {
+        const wui_tk_scene_op_key *a = &t->op_keys[pair[k].before];
+        uint32_t index = (uint32_t)pair[k].after;
+        damage_add_ink(out, a->ink);
+        if (!wui_tk_rect2i_eq(a->ink, scene->op_keys[index].ink)) {
+            damage_add_ink(out, scene->op_keys[index].ink);
+        }
+    }
+    return true;
+}
+
 /* Within a stable tree each scope can compare its own operations. When
  * a child appears or disappears, a parent's operations can cross surviving
  * children, so compare both complete paint sequences in that case. */
 static WUI_TK_DT_COLD void damage_diff_ops(
     wui_tk_damage_tracker *t, const wui_tk_damage_record *rec,
     const wui_tk_scene *scene, const wui_tk_scene_scope *sc, struct wui_tk_damage *out) {
+    if (rec && damage_replacements(t, rec, scene, sc, out)) {
+        return;
+    }
     const wui_tk_scene_op_key *was = t->op_keys;
     const wui_tk_scene_op_key *now = scene->op_keys;
     int32_t m = 0, n = 0;

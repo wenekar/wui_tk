@@ -1117,6 +1117,25 @@ static void scene_damage_columns_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+static void scene_damage_shifted_rows_test(void) {
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    wui_tk_damage d = {0};
+    for (int start = 0; start < 2; start++) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        for (int i = start; i < start + 6; ++i) {
+            assert(wui_tk_scene_add_rect_px(&s, r_at(0, i * 40, 32, 12),
+                                             argb(0xFF112233u)) == WUI_TK_OK);
+        }
+        wui_tk_damage_track(&t, &s, &d);
+    }
+    assert(d.count == 2 && damage_covers(&d, r_at(0, 0, 32, 12)));
+    assert(damage_covers(&d, r_at(0, 240, 32, 12)));
+    assert(!damage_touches(&d, r_at(0, 40, 32, 172)));
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 static void scene_damage_op_diff_test(void) {
     const wui_tk_rect2i caret = r_at(300, 100, 2, 16);
     const wui_tk_rect2i moved = r_at(320, 100, 2, 16);
@@ -1165,6 +1184,7 @@ int main(void) {
     scene_damage_reordered_groups_test();
     scene_damage_many_scopes_test();
     scene_damage_columns_test();
+    scene_damage_shifted_rows_test();
     scene_damage_op_diff_test();
     scene_damage_op_diff_random_test();
     scene_px_misc_ops_test();
