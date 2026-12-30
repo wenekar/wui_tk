@@ -9,6 +9,7 @@
 #include "wui_tk/unicode.h"
 #include "render/cpu/blend.h"
 #include "render/cpu/image_source.h"
+#include "render/cpu/ink.h"
 #include "render/gpu/grid_build.h"
 #include "render/internal/instance_image.h"
 #include "render/cpu/isa.h"
@@ -4890,7 +4891,8 @@ static void render_scene_cpu_clipped_images(
     const wui_tk_scene_op_key *keys = scene->op_key_count == scene->op_count
         ? scene->op_keys : NULL;
     for (uint32_t i = 0u; i < scene->op_count; i++) {
-        if (keys && keys[i].ink.width > 0 && !wui_tk_rect2i_overlaps(keys[i].ink, target)) {
+        if (keys && keys[i].ink.width > 0 &&
+            (keys[i].ink.height <= 0 || wui_tk_cpu_ink_outside(keys[i].ink, target))) {
             continue;
         }
         const wui_tk_scene_op *op = &scene->ops[i];

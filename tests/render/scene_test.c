@@ -2,6 +2,7 @@
 #include "font/internal/cell_resolver.h"
 #include "render/cpu/cell_cache.h"
 #include "render/cpu/decor.h"
+#include "render/cpu/ink.h"
 #include "render/cpu/kernels.h"
 #include "render/cpu/raster.h"
 #include "render/internal/grid_walk.h"
@@ -731,6 +732,23 @@ static void test_draw_grid_cpu_and_cold_warm_raster(void) {
     wui_tk_scene_destroy(&ui);
     grid_fb_destroy(&gfb);
     wui_tk_renderer_destroy(r);
+}
+
+static void test_ink_overlap(void) {
+    wui_tk_rect2i small = wui_tk_rect2i_make(12, 8, 28, 25);
+    const int32_t edges[] = {
+        INT32_MIN, -32, -1, 0, 7, 8, 11, 12, 32, 33, 39, 40, INT32_MAX - 1, INT32_MAX,
+    };
+    const int32_t sizes[] = { 1, 2, 3, INT32_MAX };
+    const size_t n = sizeof(edges) / sizeof(edges[0]);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
+                wui_tk_rect2i ink = wui_tk_rect2i_make(edges[i], edges[j], sizes[k], sizes[k]);
+                assert(wui_tk_cpu_ink_outside(ink, small) == !wui_tk_rect2i_overlaps(ink, small));
+            }
+        }
+    }
 }
 
 /* A UI-only color change repaints through overlay windows and leaves the same
@@ -2353,6 +2371,7 @@ int main(void) {
     test_grapheme_rendering();
     test_configured_size_metrics_and_paint();
     test_draw_grid_cpu_and_cold_warm_raster();
+    test_ink_overlap();
     test_clipped_backgrounds();
     test_overlay_only_color_change();
     test_zero_row_keys_repaint();

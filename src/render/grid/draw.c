@@ -18,6 +18,7 @@
 #include "render/cpu/cell_cache.h"
 #include "render/cpu/decor.h"
 #include "render/cpu/image_source.h"
+#include "render/cpu/ink.h"
 #include "render/cpu/isa.h"
 #include "render/cpu/kernels.h"
 #include "render/cpu/pool.h"
@@ -1437,7 +1438,7 @@ static uint32_t ui_opaque_start(const wui_tk_scene *scene, wui_tk_rect2i clip) {
             }
             continue;
         }
-        if (!wui_tk_rect2i_overlaps(ink, clip)) {
+        if (wui_tk_cpu_ink_outside(ink, clip)) {
             continue;
         }
         if (op->kind != WUI_TK_OP_RECT || op->blend != WUI_TK_BLEND_PREMUL ||
