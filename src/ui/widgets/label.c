@@ -13,11 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static char *label_dup(const char *s) {
-    if (!s) {
-        return NULL;
-    }
-    size_t len = strlen(s);
+static char *label_dup(const char *s, size_t len) {
     char *out = (char *)malloc(len + 1u);
     if (out) {
         memcpy(out, s, len + 1u);
@@ -897,6 +893,20 @@ wui_tk_label *wui_tk_label_new(wui_tk_widget *parent, const char *text) {
     return wui_tk_widget_finish_new(&label->widget, parent, initialized) ? label : NULL;
 }
 
+/* A counter often changes without changing its measured size. Require a
+ * complete, unwrapped line at the actual content width. The same number of
+ * characters can have different advances in a proportional font. */
+static bool label_fits_line(const wui_tk_label *label, size_t len) {
+    const wui_tk_label_lines *lines = &label->state.lines;
+    if (!len || len > 256 || lines->count != 1 || lines->text_gen != label->state.text_gen ||
+        lines->wrap != label->state.wrap || lines->items[0].len != label->state.len ||
+        lines->items[0].width > lines->width || !label->widget.impl.surface ||
+        wui_tk_widget_needs_layout(&label->widget)) {
+        return false;
+    }
+    return lines->width == content_rect(label, wui_tk_rect2i_size(label->widget.bounds)).width;
+}
+
 wui_tk_status wui_tk_label_set_text(wui_tk_label *label, const char *text) {
     if (!label || label->widget.impl.destroyed) {
         return WUI_TK_ERR_INVALID_ARG;
@@ -912,18 +922,37 @@ wui_tk_status wui_tk_label_set_text(wui_tk_label *label, const char *text) {
     if (len == label->state.len && memcmp(wui_tk_label_text(label), text, len) == 0) {
         return WUI_TK_OK;
     }
-    char *copy = len > 0u ? label_dup(text) : NULL;
-    if (len > 0u && !copy) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
+    bool same_line = label_fits_line(label, len);
+    if (len && len == label->state.len) {
+        memcpy(label->state.text, text, len);
+    } else {
+        char *copy = len > 0u ? label_dup(text, len) : NULL;
+        if (len > 0u && !copy) {
+            return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        free(label->state.text);
+        label->state.text = copy;
+        label->state.len = len;
     }
-    free(label->state.text);
-    label->state.text = copy;
-    label->state.len = len;
     label->state.text_gen++;
     label->state.link_hovered = false;
     wui_tk_text_select_clear(&label->state.select);
     wui_tk_widget_release_pointer(&label->widget);
     update_pseudo(label);
+    if (same_line) {
+        const wui_tk_label_lines *lines = &label->state.lines;
+        wui_tk_ui_font font = label_font(label);
+        if (lines->font_key == font.key) {
+            int32_t width = lines->items[0].width;
+            lines_for(label, &font, lines->width);
+            if (lines->count == 1 && lines->items[0].len == len && lines->items[0].width == width) {
+                /* A future narrower layout can break the new text differently. */
+                wui_tk_widget_forget_measurements(&label->widget);
+                wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+                return WUI_TK_OK;
+            }
+        }
+    }
     wui_tk_widget_invalidate(&label->widget);
     return WUI_TK_OK;
 }
@@ -1051,7 +1080,7 @@ wui_tk_status wui_tk_label_set_link(wui_tk_label *label, const char *target) {
     if (strcmp(wui_tk_label_link(label), target) == 0) {
         return WUI_TK_OK;
     }
-    char *copy = target[0] ? label_dup(target) : NULL;
+    char *copy = target[0] ? label_dup(target, strlen(target)) : NULL;
     if (target[0] && !copy) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }

@@ -203,6 +203,27 @@ static void dynamic_storage_test(void) {
     free(text);
 }
 
+static void changing_counter_test(void) {
+    struct fixture f;
+    init(&f, "Ln 5, Col 12", wui_tk_vec2i_make(160, 32));
+    build(&f);
+    assert(!wui_tk_widget_needs_layout(&f.label.widget));
+    assert(wui_tk_label_set_text(&f.label, "Ln 5, Col 13") == WUI_TK_OK);
+    assert(!wui_tk_widget_needs_layout(&f.label.widget));
+    build(&f);
+    expect_text(&f, 0, "Ln 5, Col 13");
+    assert(wui_tk_label_set_text(&f.label, "Ln 5, Col 100") == WUI_TK_OK);
+    assert(wui_tk_widget_needs_measure(&f.label.widget));
+    build(&f);
+    expect_text(&f, 0, "Ln 5, Col 100");
+    assert(wui_tk_label_set_text(&f.label, "Ln 5, Col 100\n") == WUI_TK_OK);
+    assert(wui_tk_widget_needs_measure(&f.label.widget));
+    build(&f);
+    assert(wui_tk_label_set_text(&f.label, wui_tk_label_text(&f.label) + 6) == WUI_TK_OK);
+    assert(!strcmp(wui_tk_label_text(&f.label), "Col 100\n"));
+    destroy(&f);
+}
+
 static void wrapping_and_blank_lines_test(void) {
     struct fixture f;
     init(&f, "alpha beta\n\n\xE4\xB8\xAD\xC3\xA9\r\n", wui_tk_vec2i_make(48, 96));
@@ -663,6 +684,7 @@ static void border_and_opacity_test(void) {
 
 int main(void) {
     dynamic_storage_test();
+    changing_counter_test();
     wrapping_and_blank_lines_test();
     word_wrap_at_unicode_spaces_test();
     lines_follow_their_inputs_test();
