@@ -104,22 +104,33 @@ static void test_blend_modes_and_blend_rect(void) {
 }
 
 static void test_blend_span_backgrounds(void) {
-    enum { W = 259 };
+    enum { W = 259, H = 3 };
     const uint32_t bg = 0xFF102030u, other = 0xFF304050u, fg = 0xFFCC8833u;
     const int widths[] = { 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257 };
     wui_tk_scene scene = {0};
-    assert(wui_tk_scene_add_blend_rect_px(&scene, wui_tk_rect2i_make(0, 0, W, 1),
-                                         from_argb(fg), 107) == WUI_TK_OK);
-    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
-        wui_tk_rect2i clip = wui_tk_rect2i_make(1, 0, widths[i], 1);
-        for (int mark = 0; mark <= widths[i]; ++mark) {
-            uint32_t out[W];
-            fill_px(out, W, bg);
-            if (mark) out[mark] = other;
-            wui_tk_render_scene_cpu_clipped(&scene, NULL, NULL, out, W, 1, W, clip);
-            assert(out[0] == bg && out[widths[i] + 1] == bg);
-            for (int x = 1; x <= widths[i]; ++x) {
-                assert(out[x] == wui_tk_blend_px(fg, x == mark ? other : bg, 107));
+    const wui_tk_rect2i rect = wui_tk_rect2i_make(0, 0, W, H);
+    for (int layer = 0; layer < 2; ++layer) {
+        assert(wui_tk_scene_add_blend_rect_px(&scene, rect, from_argb(layer ? other : fg),
+                                             layer ? 51 : 107) == WUI_TK_OK);
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            wui_tk_rect2i clip = wui_tk_rect2i_make(1, 0, widths[i], H);
+            for (int mark = 0; mark <= widths[i]; ++mark) {
+                uint32_t out[W * H];
+                fill_px(out, W * 2, bg);
+                fill_px(out + W * 2, W, fg);
+                if (mark) out[W + mark] = other;
+                wui_tk_render_scene_cpu_clipped(&scene, NULL, NULL, out, W, H, W, clip);
+                for (int y = 0; y < H; ++y) {
+                    uint32_t base = y == 2 ? fg : bg;
+                    const uint32_t *row = out + y * W;
+                    assert(row[0] == base && row[widths[i] + 1] == base);
+                    for (int x = 1; x <= widths[i]; ++x) {
+                        uint32_t pixel = y == 1 && x == mark ? other : base;
+                        pixel = wui_tk_blend_px(fg, pixel, 107);
+                        if (layer) pixel = wui_tk_blend_px(other, pixel, 51);
+                        assert(row[x] == pixel);
+                    }
+                }
             }
         }
     }

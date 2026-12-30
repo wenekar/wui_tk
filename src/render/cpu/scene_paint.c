@@ -2382,7 +2382,6 @@ struct px_multi_blend_cache {
     uint32_t bg[16];
     uint32_t out[16];
     uint16_t valid_mask;
-    bool have_last;
 };
 
 static WUI_TK_NOINLINE uint32_t px_multi_lookup_miss(
@@ -2453,17 +2452,16 @@ static void px_multi_apply_span_2d(
     const struct px_batch_rect *rects, const int *idx, int cnt) {
     struct px_multi_blend_cache mc;
     mc.valid_mask = 0u;
-    mc.have_last = false;
-    uint32_t last_bg = 0u, last_out = 0u;
+    uint32_t last_bg = px[(size_t)y0 * (size_t)stride + x0];
+    uint32_t last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, last_bg);
 #if defined(WUI_TK_KERNEL_NEON)
     if (k->isa == WUI_TK_ISA_NEON) {
         for (int32_t y = y0; y < y1; y++) {
             uint32_t *dst = px + (size_t)y * (size_t)stride + x0;
             uint32_t first_bg = dst[0];
-            if (!mc.have_last || first_bg != last_bg) {
+            if (first_bg != last_bg) {
                 last_bg = first_bg;
                 last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, first_bg);
-                mc.have_last = true;
             }
             int32_t i = 0;
             while (i + 16 <= w) {
@@ -2539,15 +2537,23 @@ static void px_multi_apply_span_2d(
         return;
     }
 #endif
-    (void)k;
     for (int32_t y = y0; y < y1; y++) {
         uint32_t *dst = px + (size_t)y * (size_t)stride + x0;
+        if (w > 8 && px_uniform(dst, w)) {
+            if (dst[0] != last_bg) {
+                last_bg = dst[0];
+                last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, last_bg);
+            }
+            if (last_out != last_bg) {
+                k->fill(dst, w, last_out);
+            }
+            continue;
+        }
         for (int32_t i = 0; i < w; i++) {
             uint32_t bg = dst[i];
-            if (!mc.have_last || bg != last_bg) {
+            if (bg != last_bg) {
                 last_bg = bg;
                 last_out = px_multi_lookup_fast(&mc, rects, idx, cnt, bg);
-                mc.have_last = true;
             }
             if (last_out != bg) {
                 dst[i] = last_out;
