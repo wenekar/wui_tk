@@ -1645,11 +1645,11 @@ static int case_vulkan_parity(void) {
         }
         int model_diff = 0;
         int cpu_diff = 0;
-        int ink = 0;
+        int ink_pixels = 0;
         for (size_t i = 0u; i < (size_t)CANVAS_W * CANVAS_H; i++) {
             uint32_t g = gpu[i] | 0xFF000000u;
             uint32_t c = cpu[i] | 0xFF000000u;
-            ink += (model[i] != mid_bg);
+            ink_pixels += (model[i] != mid_bg);
             for (int sh = 0; sh <= 16; sh += 8) {
                 int dm = abs((int)((g >> sh) & 0xFFu) - (int)((model[i] >> sh) & 0xFFu));
                 int dc = abs((int)((g >> sh) & 0xFFu) - (int)((c >> sh) & 0xFFu));
@@ -1658,8 +1658,8 @@ static int case_vulkan_parity(void) {
             }
         }
         printf("%s partial coverage: %d ink pixels, max channel difference %d to the model, "
-               "%d to the CPU\n", k == 0 ? "color" : "subpixel", ink, model_diff, cpu_diff);
-        assert(ink >= GW * GH && model_diff <= 2);
+               "%d to the CPU\n", k == 0 ? "color" : "subpixel", ink_pixels, model_diff, cpu_diff);
+        assert(ink_pixels >= GW * GH && model_diff <= 2);
         assert(cpu_diff <= (k == 0 ? 48 : 2));
         wui_tk_scene_destroy(&one);
     }

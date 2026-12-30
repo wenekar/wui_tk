@@ -898,6 +898,9 @@ static void setup_target(wui_tk_gpu_context *ctx, wui_tk_gpu_target *target,
     target->surface = (VkSurfaceKHR)(uintptr_t)0x4u;
     target->next_chain_gen = 1u;
     assert(wui_tk_vk_timing_init(target));
+    /* The stub returns host timestamps in nanoseconds, including on a QPC host.
+     * The QPC conversion test supplies a different counter frequency explicitly. */
+    target->timing.test_qpc_freq = UINT64_C(1000000000);
 
     wui_tk_vk_swapchain *sc = &target->sc;
     sc->swapchain = (VkSwapchainKHR)(uintptr_t)0x10u;
@@ -1124,12 +1127,15 @@ static void test_partial_out_of_order_and_duplicate(void) {
     assert(log_count(&log) == 5u);
     assert(target.sc.outstanding_timed == 0u);
     wui_tk_gpu_present_report r3, r4;
-    assert(log_get(&log, 3u, &r3) && log_get(&log, 4u, &r4));
+    assert(log_get(&log, 3u, &r3));
+    assert(log_get(&log, 4u, &r4));
     assert(r3.info.token == 4u && r3.info.presented_ns == base + UINT64_C(4000000));
     assert(r4.info.token == 5u && r4.info.presented_ns == base + UINT64_C(5000000));
 
     wui_tk_gpu_present_report r0, r1, r2;
-    assert(log_get(&log, 0u, &r0) && log_get(&log, 1u, &r1) && log_get(&log, 2u, &r2));
+    assert(log_get(&log, 0u, &r0));
+    assert(log_get(&log, 1u, &r1));
+    assert(log_get(&log, 2u, &r2));
     assert(r0.info.token == 3u && !r0.info.discarded);
     assert(r0.info.presented_ns == base + UINT64_C(3000000));
     assert((r0.info.flags & (WUI_TK_HOST_PRESENT_VSYNC | WUI_TK_HOST_PRESENT_FIXED_RATE)) ==
@@ -1392,7 +1398,8 @@ static void test_present_and_wait_error_rows(void) {
     assert(atomic_load_explicit(&ctx.device_lost, memory_order_acquire));
     assert(log_count(&log) == 7u);
     wui_tk_gpu_present_report r5, r6;
-    assert(log_get(&log, 5u, &r5) && log_get(&log, 6u, &r6));
+    assert(log_get(&log, 5u, &r5));
+    assert(log_get(&log, 6u, &r6));
     assert(r5.info.discarded && (r5.info.flags & WUI_TK_HOST_PRESENT_UNTRACKED) != 0u);
     assert(r6.info.discarded && (r6.info.flags & WUI_TK_HOST_PRESENT_UNTRACKED) != 0u);
     wui_tk_vk_timing_destroy(&target);

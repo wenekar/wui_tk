@@ -56,7 +56,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='wui_tk_renderer_options_') as tmp:
         root = Path(tmp)
         build = root / 'build'
-        out = ok(program, 'setup', str(build), *BASE)
+        setup_args = BASE.copy()
+        if sys.platform == 'win32':
+            # The system python3.exe alias can point at the Microsoft Store.
+            native = root / 'python.ini'
+            native.write_text(f"[binaries]\npython3 = '{Path(sys.executable).as_posix()}'\n", encoding='utf-8')
+            setup_args += ['--native-file', str(native)]
+        out = ok(program, 'setup', str(build), *setup_args)
         vulkan_available = not MAC and summary(out, 'Vulkan') == 'YES'
         check(out, 'auto', True, MAC, vulkan_available)
         steps = [
@@ -84,7 +90,7 @@ def main():
             cases.append(('vulkan', None))
         for option, needle in cases:
             shutil.rmtree(bad, ignore_errors=True)
-            rc, out = meson(program, 'setup', str(bad), *BASE, f'-Denabled_renderers={option}')
+            rc, out = meson(program, 'setup', str(bad), *setup_args, f'-Denabled_renderers={option}')
             assert rc != 0 and (needle is None or needle in out), f'{option!r}: expected {needle!r}\n{out}'
     print('renderer_options_test: all configurations passed')
     return 0

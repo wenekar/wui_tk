@@ -411,7 +411,7 @@ bool wui_tk_vk_timing_encode_target(const wui_tk_gpu_target *target,
     if (sc->timing_abs) {
         uint64_t domain_time = 0u;
         if (sc->target_domain == WUI_TK_VK_HOST_TIME_DOMAIN) {
-            if (WUI_TK_VK_HOST_TIME_DOMAIN == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+            if (sc->target_domain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
                 domain_time = wui_tk_vk_ns_to_qpc(req->target_ns, host_qpc_freq(target));
             } else {
                 domain_time = req->target_ns;
@@ -598,8 +598,8 @@ static bool calibrate_swapchain_domain(
     bool have_best = false;
     int64_t best_offset = 0;
     uint64_t best_dev = UINT64_MAX;
-    uint64_t qpc_freq = (WUI_TK_VK_HOST_TIME_DOMAIN == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR)
-        ? host_qpc_freq(target) : 0u;
+    const bool host_is_qpc = infos[1].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+    uint64_t qpc_freq = host_is_qpc ? host_qpc_freq(target) : 0u;
 
     for (unsigned sample = 0u; sample < VK_TIMING_CAL_MAX_SAMPLES; sample++) {
         uint64_t ts[2] = { 0u, 0u };
@@ -612,7 +612,7 @@ static bool calibrate_swapchain_domain(
             break;
         }
         uint64_t host_ns = ts[1];
-        if (WUI_TK_VK_HOST_TIME_DOMAIN == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+        if (host_is_qpc) {
             host_ns = wui_tk_vk_qpc_to_ns(ts[1], qpc_freq);
             if (host_ns == 0u && ts[1] != 0u) {
                 break;
