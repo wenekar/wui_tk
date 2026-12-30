@@ -545,7 +545,7 @@ static void clipboard_transfer_order_test(void)
     wui_tk_widget_focus(&f.pane.widget);
     /* The headless window has no native surface to start a transfer. */
     assert(wui_tk_surface_paste_text(surface));
-    assert(surface->impl.paste_count == 0);
+    assert(surface->impl.paste_count == 0 && !wui_tk_widget_paste_pending(&f.pane.widget));
 
     surface->impl.host.paste_text = mock_paste_request;
     assert(wui_tk_surface_paste_text(surface));

@@ -162,14 +162,18 @@ static void ordered_clipboard_delivery_test(void) {
     wui_tk_widget_focus(a);
     assert(wui_tk_surface_paste_text(&surface));
     wui_tk_widget_focus(b);
+    assert(wui_tk_widget_paste_pending(a) && !wui_tk_widget_paste_pending(b));
     assert(wui_tk_surface_paste_primary(&surface));
     assert(wui_tk_surface_dispatch(&surface, &x));
+    assert(!wui_tk_widget_paste_pending(a) && wui_tk_widget_paste_pending(b));
     assert(wui_tk_surface_dispatch(&surface, &y));
+    assert(!wui_tk_widget_paste_pending(b) && !wui_tk_widget_paste_pending(NULL));
     assert(!strcmp(wui_tk_input_text(&first), "x") && !strcmp(wui_tk_input_text(&second), "y"));
 
     wui_tk_widget_focus(a);
     assert(wui_tk_surface_paste_text(&surface));
     wui_tk_widget_cancel_paste(&root);
+    assert(!wui_tk_widget_paste_pending(a));
     assert(wui_tk_surface_paste_primary(&surface));
     assert(!wui_tk_surface_dispatch(&surface, &x));
     assert(wui_tk_surface_dispatch(&surface, &y));
@@ -200,7 +204,9 @@ static void ordered_clipboard_delivery_test(void) {
     assert(wui_tk_surface_paste_text(&surface));
     assert(!wui_tk_surface_dispatch(&surface, &x));
     assert(!wui_tk_surface_dispatch(&surface, &failed));
+    assert(wui_tk_widget_paste_pending(b));
     assert(wui_tk_surface_dispatch(&surface, &x));
+    assert(!wui_tk_widget_paste_pending(b));
     assert(!strcmp(wui_tk_input_text(&second), "yx"));
 
     assert(wui_tk_surface_paste_text(&surface));

@@ -2046,6 +2046,11 @@ WUI_TK_EXPORT bool wui_tk_surface_paste_primary(struct wui_tk_surface *surface);
  * wui_tk_widget_cancel_paste() when a live widget changes its editing target.
  * Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_widget_cancel_paste(struct wui_tk_widget *widget);
+/* Returns true while a paste that widget requested can still arrive. Returns
+ * false after the reply, and when no reply will come because the host
+ * rejected the request, the transfer failed, or the request was canceled.
+ * Returns false for NULL. */
+WUI_TK_EXPORT bool wui_tk_widget_paste_pending(const struct wui_tk_widget *widget);
 /* Reports input through the set-text-input host callback of surface. Returns false when
  * surface or the set-text-input callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_set_text_input(struct wui_tk_surface *surface, const wui_tk_text_input *input);

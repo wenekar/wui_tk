@@ -97,6 +97,16 @@ void wui_tk_widget_cancel_paste(wui_tk_widget *widget) {
     }
 }
 
+bool wui_tk_widget_paste_pending(const wui_tk_widget *widget) {
+    const wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    for (size_t i = 0; surface && i < surface->impl.paste_count; ++i) {
+        if (surface->impl.paste_targets[i] == widget) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool wui_tk_surface_paste_text(wui_tk_surface *surface) {
     return surface && surface->impl.focused && request_paste(surface, surface->impl.host.paste_text);
 }
