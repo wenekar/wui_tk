@@ -2782,19 +2782,15 @@ static void scene_text(
 }
 
 /* Shapes the pixel-space text run op with the role-based font system of fonts and emits a
- * glyph instance per visible glyph, clipped to the op's ink box. Shaping can grow or reclaim
- * the role-based atlas, so glyph texels are copied from the snapshot that the shaping call
- * returns before the next op shapes. */
+ * glyph instance per visible glyph. Use paint to reject glyphs outside the repaint and clip
+ * for the scissor. The caller restricts drawing to the actual damage rectangles. Copy glyph
+ * texels before the next shaping call can grow or reclaim the role-based atlas. */
 static void scene_text_run(
     struct wui_tk_gpu_build *b, wui_tk_font_session *fonts, const wui_tk_scene *s,
-    const wui_tk_scene_op *op, wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
+    const wui_tk_scene_op *op, wui_tk_rect2i clip, wui_tk_rect2i paint,
+    wui_tk_rect2i canvas_rect) {
     wui_tk_scene_text_run_info info;
     if (!fonts || !wui_tk_scene_text_run_get(s, op, &info) || info.color.a == 0u) {
-        return;
-    }
-    wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, wui_tk_scene_text_run_ink(op));
-    wui_tk_vec2i canvas_size = { canvas_rect.width, canvas_rect.height };
-    if (!wui_tk_rect2i_clip(&eff_clip, canvas_size)) {
         return;
     }
     wui_tk_font_text_run_layout layout;
@@ -2809,10 +2805,10 @@ static void scene_text_run(
         return;
     }
 
-    const int64_t eff_x0 = eff_clip.x;
-    const int64_t eff_y0 = eff_clip.y;
-    const int64_t eff_x1 = (int64_t)eff_clip.x + eff_clip.width;
-    const int64_t eff_y1 = (int64_t)eff_clip.y + eff_clip.height;
+    const int64_t eff_x0 = paint.x;
+    const int64_t eff_y0 = paint.y;
+    const int64_t eff_x1 = (int64_t)paint.x + paint.width;
+    const int64_t eff_y1 = (int64_t)paint.y + paint.height;
     const int64_t ox = op->bounds_px.x;
     const int64_t oy = op->bounds_px.y;
     const uint32_t atlas_w = layout.atlas.width;
@@ -2851,7 +2847,7 @@ static void scene_text_run(
         wui_tk_sat_i32(min_x), wui_tk_sat_i32(min_y),
         wui_tk_sat_i32(max_x - min_x), wui_tk_sat_i32(max_y - min_y)
     };
-    const wui_tk_rect2i scissor = choose_scissor(b, run_bounds, eff_clip, canvas_rect);
+    const wui_tk_rect2i scissor = choose_scissor(b, run_bounds, clip, canvas_rect);
     float color[4];
     gpu_color_lut(wui_tk_color_to_argb32(info.color), 1.0f, color);
 
@@ -3418,13 +3414,14 @@ static int16_t gpu_rclip_resolve(
 }
 
 /* The swapchain and offscreen paths clip each repaint to the canvas. */
-static inline bool region_touches_ink(const wui_tk_damage *region, wui_tk_rect2i ink) {
-    for (int32_t i = 0; i < region->count; ++i) {
+static inline int32_t first_ink_hit(
+    const wui_tk_damage *region, wui_tk_rect2i ink, int32_t first) {
+    for (int32_t i = first; i < region->count; ++i) {
         if (!wui_tk_render_ink_outside(ink, region->rects[i])) {
-            return true;
+            return i;
         }
     }
-    return false;
+    return -1;
 }
 
 static wui_tk_rect2i gpu_op_vis(
@@ -3821,8 +3818,15 @@ static bool build_scene(
         ? scene->op_keys : NULL;
     for (uint32_t i = 0u; i < scene->op_count && !b->failed && !b->atlas.full; i++) {
         bool tracked = keys && keys[i].ink.width > 0;
-        if (tracked && (keys[i].ink.height <= 0 || !region_touches_ink(region, keys[i].ink))) {
-            continue;
+        int32_t hit = -1;
+        if (tracked) {
+            if (keys[i].ink.height <= 0) {
+                continue;
+            }
+            hit = first_ink_hit(region, keys[i].ink, 0);
+            if (hit < 0) {
+                continue;
+            }
         }
         const wui_tk_scene_op *op = &scene->ops[i];
         if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
@@ -4064,13 +4068,24 @@ static bool build_scene(
                 scene_text(b, ufont, scene, op, clip, canvas_rect);
             }
             break;
-        case WUI_TK_OP_TEXT_RUN:
-            if (!op_outside_clip(scene, op, clip)) {
-                b->active_rclip = gpu_rclip_resolve(
-                    b, rclip_stack, rclip_count, gpu_op_vis(scene, op, clip, canvas_rect));
-                scene_text_run(b, fonts, scene, op, clip, canvas_rect);
+        case WUI_TK_OP_TEXT_RUN: {
+            wui_tk_rect2i vis = tracked
+                ? wui_tk_rect2i_intersect(keys[i].ink, canvas_rect)
+                : gpu_op_vis(scene, op, clip, canvas_rect);
+            if (!wui_tk_rect2i_is_empty(vis)) {
+                b->active_rclip = gpu_rclip_resolve(b, rclip_stack, rclip_count, vis);
+                wui_tk_rect2i paint = vis;
+                if (hit >= 0) {
+                    wui_tk_rect2i dirty = region->rects[hit];
+                    while ((hit = first_ink_hit(region, vis, hit + 1)) >= 0) {
+                        dirty = wui_tk_rect2i_union(dirty, region->rects[hit]);
+                    }
+                    paint = wui_tk_rect2i_intersect(vis, dirty);
+                }
+                scene_text_run(b, fonts, scene, op, vis, paint, canvas_rect);
             }
             break;
+        }
         case WUI_TK_OP_IMAGE:
             if (!op_outside_clip(scene, op, clip)) {
                 b->active_rclip = gpu_rclip_resolve(

@@ -1269,12 +1269,35 @@ static int case_gpu_build(void) {
         assert(in[i].rect[2] == (float)layout.glyphs[i].width);
         assert(in[i].color[3] == 1.0f);
     }
+    const int first = (int)in[1].rect[0], last = (int)in[3].rect[0];
     wui_tk_gpu_build_commit(&b);
 
     /* An unchanged scene reuses the GPU atlas entries. */
     assert(wui_tk_gpu_build_frame(&b, &frame, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
     assert(b.atlas.n_uploads == 0u && b.streams[WUI_TK_GPU_ST_UI].n == 4u);
     wui_tk_gpu_build_commit(&b);
+
+    /* The first rectangle misses the run. The second clips just one glyph.
+     * A second hit at the other end must keep both ends of the run. */
+    const wui_tk_vec2i size = wui_tk_vec2i_make(CANVAS_W, CANVAS_H);
+    wui_tk_damage repaint = {
+        .rects = { { CANVAS_W - 1, 0, 1, 1 }, { first, 0, 1, 80 }, { last, 0, 1, 80 } },
+        .count = 2
+    };
+    b.region = &repaint;
+    assert(wui_tk_gpu_build_frame(&b, &frame, size));
+    assert(b.streams[WUI_TK_GPU_ST_UI].n == 1u);
+    in = (const struct wui_tk_gpu_glyph_inst *)(const void *)b.streams[WUI_TK_GPU_ST_UI].data;
+    assert(in[0].rect[0] == (float)first);
+    wui_tk_gpu_build_commit(&b);
+    repaint.count = 3;
+    assert(wui_tk_gpu_build_frame(&b, &frame, size));
+    uint32_t n = b.streams[WUI_TK_GPU_ST_UI].n;
+    assert(n >= 2u);
+    in = (const struct wui_tk_gpu_glyph_inst *)(const void *)b.streams[WUI_TK_GPU_ST_UI].data;
+    assert(in[0].rect[0] == (float)first && in[n - 1u].rect[0] == (float)last);
+    wui_tk_gpu_build_commit(&b);
+    b.region = NULL;
 
     /* A font epoch change stages the glyph again. */
     const wui_tk_font_attach_args args = {
