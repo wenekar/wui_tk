@@ -169,7 +169,7 @@ if has_yasl or has_sdl3
             if renderer == 'cpu'
                 presented = surface == 'yasl' and system != 'darwin' ? 'shown' : 'none'
             elif renderer == 'vulkan' and system != 'darwin'
-                presented = 'shown'
+                presented = system == 'windows' ? 'if-supported' : 'shown'
             endif
             app_test_env = {
                 'WUI_TK_SURFACE': surface,

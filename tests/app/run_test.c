@@ -432,11 +432,13 @@ static wui_tk_status run_presented(void) {
     assert(reports == test.begins);
     /* A Vulkan driver without VK_EXT_present_timing can submit every frame
      * but cannot give the observer a presentation timestamp. */
-    if (test.rendered_vulkan && !test.feedback) {
+    bool optional = expect && !strcmp(expect, "if-supported");
+    if (optional) assert(test.rendered_vulkan);
+    if (optional && !test.feedback) {
         assert(test.frames == PRESENTED_FRAMES && !test.begins && !reports && !shown);
     } else if (expect && !strcmp(expect, "none")) {
         assert(test.begins == 0u);
-    } else if (expect && !strcmp(expect, "shown")) {
+    } else if (optional || (expect && !strcmp(expect, "shown"))) {
         assert(test.begins > 0u);
         if (test.wayland) {
             assert(shown > 0u);
