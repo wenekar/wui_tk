@@ -222,6 +222,25 @@ static void changing_counter_test(void) {
     assert(wui_tk_label_set_text(&f.label, wui_tk_label_text(&f.label) + 6) == WUI_TK_OK);
     assert(!strcmp(wui_tk_label_text(&f.label), "Col 100\n"));
     destroy(&f);
+
+    init(&f, "99", wui_tk_vec2i_make(40, 32));
+    assert(wui_tk_css_parse(&f.sheet, WUI_TK_LIT(
+        ".label { min-width: 5ch; padding: 0 4px; }")) == WUI_TK_OK);
+    wui_tk_surface_set_sheet(&f.surface, &f.sheet);
+    wui_tk_label_set_align(&f.label, WUI_TK_LABEL_RIGHT);
+    build(&f);
+    assert(wui_tk_label_set_text(&f.label, "100") == WUI_TK_OK);
+    assert(!wui_tk_widget_needs_layout(&f.label.widget));
+    build(&f);
+    expect_text(&f, 0, "100");
+    assert(text_op(&f, 0)->bounds_px.x == 12);
+    assert(wui_tk_label_set_text(&f.label, "99") == WUI_TK_OK);
+    assert(!wui_tk_widget_needs_layout(&f.label.widget));
+    build(&f);
+    assert(text_op(&f, 0)->bounds_px.x == 20);
+    assert(wui_tk_label_set_text(&f.label, "10000") == WUI_TK_OK);
+    assert(wui_tk_widget_needs_measure(&f.label.widget));
+    destroy(&f);
 }
 
 static void wrapping_and_blank_lines_test(void) {

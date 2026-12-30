@@ -907,6 +907,22 @@ static bool label_fits_line(const wui_tk_label *label, size_t len) {
     return lines->width == content_rect(label, wui_tk_rect2i_size(label->widget.bounds)).width;
 }
 
+static bool same_line_size(const wui_tk_label *label, int32_t old_width) {
+    const wui_tk_label_lines *lines = &label->state.lines;
+    if (lines->count != 1 || lines->items[0].len != label->state.len) {
+        return false;
+    }
+    int32_t width = lines->items[0].width;
+    if (width == old_width) {
+        return true;
+    }
+    /* A definite minimum can reserve space for a changing counter. A zero
+     * basis excludes percentages, which depend on the parent's width. */
+    const wui_tk_widget *widget = &label->widget;
+    return width <= lines->width && widget->bounds.width <= wui_tk_css_value_resolve(
+        widget->style.min_width, 0.0f, 0.0f, &widget->style_scale);
+}
+
 wui_tk_status wui_tk_label_set_text(wui_tk_label *label, const char *text) {
     if (!label || label->widget.impl.destroyed) {
         return WUI_TK_ERR_INVALID_ARG;
@@ -945,7 +961,7 @@ wui_tk_status wui_tk_label_set_text(wui_tk_label *label, const char *text) {
         if (lines->font_key == font.key) {
             int32_t width = lines->items[0].width;
             lines_for(label, &font, lines->width);
-            if (lines->count == 1 && lines->items[0].len == len && lines->items[0].width == width) {
+            if (same_line_size(label, width)) {
                 /* A future narrower layout can break the new text differently. */
                 wui_tk_widget_forget_measurements(&label->widget);
                 wui_tk_widget_invalidate_flags(&label->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
