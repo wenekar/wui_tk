@@ -9,7 +9,14 @@ _Static_assert(sizeof(wui_tk_pacer_state) <= sizeof(wui_tk_host_pacer),
                "the pacer state fits the public storage");
 _Static_assert(_Alignof(wui_tk_pacer_state) <= _Alignof(wui_tk_host_pacer),
                "the public storage aligns the pacer state");
+#if defined(_MSC_VER) && defined(_M_X64) && ATOMIC_INT_LOCK_FREE == 1
+/* MSVC reports "sometimes" for every width. Its x64 atomic_is_lock_free checks
+ * the object size at runtime. The ring uses naturally aligned 32-bit counters. */
+_Static_assert(sizeof(atomic_uint) == 4 && _Alignof(atomic_uint) >= 4,
+               "the pacer uses lock-free 32-bit counters");
+#else
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "noting a sample never blocks");
+#endif
 _Static_assert((WUI_TK_PACER_RING & (WUI_TK_PACER_RING - 1u)) == 0u,
                "the ring size is a power of two");
 
