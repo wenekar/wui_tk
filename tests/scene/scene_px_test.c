@@ -271,6 +271,41 @@ static void scene_damage_shifted_scope_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+/* A tab gains a dirty indicator while the caret moves inside the editor. */
+static void scene_damage_changed_sibling_test(void) {
+    static int dot, editor;
+    const wui_tk_rect2i marker = r_at(4, 4, 8, 8);
+    const wui_tk_rect2i body = r_at(0, 32, 5120, 2800);
+    const wui_tk_rect2i caret = r_at(100, 120, 2, 24);
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    wui_tk_damage d = {0};
+    for (int pass = 0; pass < 3; pass++) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        if (pass == 1) {
+            assert(wui_tk_scene_begin_node(&s, &dot, (wui_tk_vec2i){0}) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(&s, marker, argb(0xFF112233u)) == WUI_TK_OK);
+            assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        }
+        assert(wui_tk_scene_begin_node(&s, &editor, (wui_tk_vec2i){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, body, argb(0xFF445566u)) == WUI_TK_OK);
+        wui_tk_rect2i now = caret;
+        now.x += pass * 12;
+        assert(wui_tk_scene_add_rect_px(&s, now, argb(0xFFFFFFFFu)) == WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        wui_tk_damage_track(&t, &s, &d);
+        if (pass) {
+            assert(damage_covers(&d, marker));
+            assert(damage_covers(&d, now));
+            now.x -= 12;
+            assert(damage_covers(&d, now));
+            assert(!damage_touches(&d, r_at(300, 100, 4000, 2600)));
+        }
+    }
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 static void scene_damage_reordered_groups_test(void) {
     int group[2], child[2];
     wui_tk_scene s = {0};
@@ -348,7 +383,9 @@ static void scene_damage_many_scopes_test(void) {
     emit_row(&s, owners, MANY_SCOPES, 10, -1);
     wui_tk_damage_track(&t, &s, &d);
     assert(damage_covers(&d, r_at(10 * 4, 0, 4, 4)));
-    assert(damage_covers(&d, r_at((MANY_SCOPES - 1) * 4, 0, 4, 4)));
+    assert(damage_covers(&d, r_at(7 * 4, 0, 4, 4)));
+    assert(damage_covers(&d, r_at(7 * 4, 40, 4, 4)));
+    assert(!damage_touches(&d, r_at(11 * 4, 0, (MANY_SCOPES - 11) * 4, 4)));
     assert(!damage_touches(&d, r_at(0, 0, 4, 4)));
     assert(!damage_touches(&d, r_at(9 * 4, 0, 4, 4)));
     wui_tk_damage_tracker_destroy(&t);
@@ -868,14 +905,20 @@ struct diff_scene {
     struct diff_op ops[DIFF_MAX];
     int count;
     int child_at; /* The child scope starts before this op. */
+    bool extra;
     wui_tk_rect2i child;
 };
 
 static void diff_emit(wui_tk_scene *s, const struct diff_scene *in) {
-    static int parent, child;
+    static int parent, child, extra;
     assert(wui_tk_scene_reset(s, (wui_tk_rect2f){0}) == WUI_TK_OK);
     assert(wui_tk_scene_begin_node(s, &parent, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
     for (int i = 0; i <= in->count; i++) {
+        if (in->extra && i == in->count / 2) {
+            assert(wui_tk_scene_begin_node(s, &extra, (wui_tk_vec2i){0}) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(s, r_at(10, 10, 20, 20), argb(0xFFCC8844u)) == WUI_TK_OK);
+            assert(wui_tk_scene_end_scope(s) == WUI_TK_OK);
+        }
         if (i == in->child_at) {
             assert(wui_tk_scene_begin_node(s, &child, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
             assert(wui_tk_scene_add_rect_px(s, in->child, argb(0xFFFFFFFFu)) == WUI_TK_OK);
@@ -971,6 +1014,7 @@ static void scene_damage_op_diff_random_test(void) {
                 in.child_at = in.count;
             }
         }
+        in.extra = (round & 4) && in.child_at >= in.count / 2;
         diff_emit(&s, &in);
         wui_tk_damage d;
         wui_tk_damage_track(&t, &s, &d);
@@ -1045,6 +1089,7 @@ int main(void) {
     scene_clip_damage_test();
     scene_damage_empty_scene_test();
     scene_damage_shifted_scope_test();
+    scene_damage_changed_sibling_test();
     scene_damage_reordered_groups_test();
     scene_damage_many_scopes_test();
     scene_damage_op_diff_test();

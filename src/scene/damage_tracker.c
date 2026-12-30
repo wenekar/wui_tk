@@ -141,6 +141,11 @@ static bool damage_op_eq(const wui_tk_scene_op_key *a, const wui_tk_scene_op_key
 }
 
 static void damage_gather_ops(const wui_tk_scene_op_key *keys, int32_t key, int32_t n, int32_t *ids) {
+    if (key < 0) {
+        /* The whole frame already has consecutive keys in paint order. */
+        for (int32_t i = 0; i < n; i++) ids[i] = i;
+        return;
+    }
     for (int32_t i = 0; i < n; i++, key = keys[key].next) {
         ids[i] = key;
     }
@@ -157,22 +162,35 @@ static uint32_t damage_op_slot(
     return s;
 }
 
-/* Damages the ops that differ between the recorded scope rec and its new state sc. Both lists
- * are in paint order, so the longest common subsequence of equal ops paints the same pixels
- * outside the ink of all other ops. */
+/* Within a stable tree each scope can compare its own operations. When
+ * a child appears or disappears, a parent's operations can cross surviving
+ * children, so compare both complete paint sequences in that case. */
 static WUI_TK_DT_COLD void damage_diff_ops(
     wui_tk_damage_tracker *t, const wui_tk_damage_record *rec,
     const wui_tk_scene *scene, const wui_tk_scene_scope *sc, struct wui_tk_damage *out) {
-    int32_t m = rec->key_count;
-    int32_t n = sc->key_count;
-    if (m < 0 || n < 0 || m > DAMAGE_DIFF_MAX_OPS || n > DAMAGE_DIFF_MAX_OPS ||
-        !WUI_TK_GROW_I32(t->scratch, t->scratch_cap, 6 * m + 4 * n + 4)) {
-        wui_tk_damage_add(out, rec->ink);
-        wui_tk_damage_add(out, sc->ink);
-        return;
-    }
     const wui_tk_scene_op_key *was = t->op_keys;
     const wui_tk_scene_op_key *now = scene->op_keys;
+    int32_t m = 0, n = 0;
+    if (rec) {
+        m = rec->key_count;
+        n = sc->key_count;
+    } else {
+        for (int32_t i = 0; i < t->count; ++i) {
+            m += t->records[i].key_count;
+        }
+        n = (int32_t)scene->op_key_count;
+    }
+    if ((rec && m <= 1 && n <= 1) || m < 0 || n < 0 ||
+        m > DAMAGE_DIFF_MAX_OPS || n > DAMAGE_DIFF_MAX_OPS ||
+        !WUI_TK_GROW_I32(t->scratch, t->scratch_cap, 6 * m + 4 * n + 4)) {
+        if (!rec) {
+            wui_tk_damage_add_all(out);
+        } else {
+            wui_tk_damage_add(out, rec->ink);
+            wui_tk_damage_add(out, sc->ink);
+        }
+        return;
+    }
     int32_t *old_ids = t->scratch;
     int32_t *new_ids = old_ids + m;
     int32_t *match = new_ids + n;  /* Per new op: the equal old op, or -1. */
@@ -180,8 +198,8 @@ static WUI_TK_DT_COLD void damage_diff_ops(
     int32_t *tails = prev + n;     /* Per length: the last op of the best subsequence. */
     int32_t *next = tails + n;     /* Per old op: the next op with that hash, -1, or -2. */
     int32_t *slots = next + m;
-    damage_gather_ops(was, rec->first_key, m, old_ids);
-    damage_gather_ops(now, sc->first_key, n, new_ids);
+    damage_gather_ops(was, rec ? rec->first_key : -1, m, old_ids);
+    damage_gather_ops(now, sc ? sc->first_key : -1, n, new_ids);
     while (m > 0 && n > 0 && damage_op_eq(&was[old_ids[0]], &now[new_ids[0]])) {
         old_ids++;
         new_ids++;
@@ -192,7 +210,14 @@ static WUI_TK_DT_COLD void damage_diff_ops(
         m--;
         n--;
     }
+    if (m <= 1 && n <= 1) {
+        if (m) wui_tk_damage_add(out, was[old_ids[0]].ink);
+        if (n) wui_tk_damage_add(out, now[new_ids[0]].ink);
+        return;
+    }
 
+    /* Find a common subsequence of equal ops. They paint the same pixels
+     * outside the ink of all other ops. */
     uint32_t cap = 4u;
     while (cap < 2u * (uint32_t)m) {
         cap *= 2u;
@@ -306,7 +331,6 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
         const wui_tk_scene_scope *sc = &scene->scopes[i];
         int32_t j = damage_find_record(tracker, sc->key, last_match + 1);
         if (j < 0) {
-            wui_tk_damage_add(out, sc->ink);
             continue;
         }
         if (j < last_match) {
@@ -319,16 +343,8 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
         }
         last_match = j;
         tracker->records[j].used = true;
-        if (tracker->records[j].ops_hash != sc->ops_hash) {
-            wui_tk_damage_add(out, tracker->records[j].ink);
-            wui_tk_damage_add(out, sc->ink);
-        }
     }
-    for (int32_t j = 0; j < tracker->count; j++) {
-        if (!tracker->records[j].used) {
-            wui_tk_damage_add(out, tracker->records[j].ink);
-        }
-    }
+    damage_diff_ops(tracker, NULL, scene, NULL, out);
     damage_remember(tracker, scene);
 }
 

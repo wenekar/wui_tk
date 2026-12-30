@@ -918,8 +918,8 @@ typedef struct wui_tk_damage_tracker {
 } wui_tk_damage_tracker;
 
 /* Computes incremental damage rectangles between the previous tracked frame and scene into out.
- * A changed scope damages only the ops that differ while the sequence of scopes is unchanged,
- * and its whole ink otherwise.
+ * Compares the operations of changed scopes and uses the complete paint order when a scope
+ * appears or disappears. Falls back to the whole scope or frame if scratch space runs out.
  * Reports full damage when scopes present in both frames change relative paint order. */
 WUI_TK_EXPORT void wui_tk_damage_track(
     wui_tk_damage_tracker *tracker,
