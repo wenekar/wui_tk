@@ -888,18 +888,25 @@ static void diff_emit(wui_tk_scene *s, const struct diff_scene *in) {
     assert(wui_tk_scene_end_scope(s) == WUI_TK_OK);
 }
 
-/* Paints the ops of s in order, limited to the pixels inside damage d, or all pixels for NULL. */
 static void diff_paint(uint32_t *px, const wui_tk_scene *s, const wui_tk_damage *d) {
+    /* Keep the per-pixel damage check independent of the rectangle rasterization.
+     * Scanning every op for every pixel exceeds the timeout under ASan. */
+    bool repaint[DIFF_SIDE * DIFF_SIDE];
     for (int i = 0; i < DIFF_SIDE * DIFF_SIDE; i++) {
-        int x = i % DIFF_SIDE, y = i / DIFF_SIDE;
-        if (d && !wui_tk_damage_intersects(d, r_at(x, y, 1, 1))) {
-            continue;
+        repaint[i] = !d || wui_tk_damage_intersects(d, r_at(i % DIFF_SIDE, i / DIFF_SIDE, 1, 1));
+        if (repaint[i]) {
+            px[i] = 0u;
         }
-        px[i] = 0u;
-        for (uint32_t k = 0u; k < s->op_count; k++) {
-            if (wui_tk_rect2i_overlaps(s->ops[k].bounds_px, r_at(x, y, 1, 1))) {
-                px[i] = (uint32_t)s->ops[k].color0.r << 16 | (uint32_t)s->ops[k].color0.g << 8 |
-                        s->ops[k].color0.b;
+    }
+    for (uint32_t k = 0u; k < s->op_count; k++) {
+        wui_tk_rect2i r = wui_tk_rect2i_intersect(s->ops[k].bounds_px, r_at(0, 0, DIFF_SIDE, DIFF_SIDE));
+        uint32_t rgb = wui_tk_color_to_argb32(s->ops[k].color0) & 0x00FFFFFFu;
+        for (int y = r.y; y < r.y + r.height; y++) {
+            for (int x = r.x; x < r.x + r.width; x++) {
+                int i = y * DIFF_SIDE + x;
+                if (repaint[i]) {
+                    px[i] = rgb;
+                }
             }
         }
     }

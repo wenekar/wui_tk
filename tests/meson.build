@@ -1,6 +1,15 @@
 test_assert_args = is_msvc_syntax ? ['/UNDEBUG'] : ['-UNDEBUG']
 has_c_threads = system != 'windows' or cc.has_header('threads.h')
-lsan_supp_opt = 'suppressions=' + (meson.project_source_root() / 'tests' / 'sanitizers' / 'lsan.supp')
+render_test_env = {}
+if get_option('b_sanitize').contains('address')
+    render_test_env += {'LSAN_OPTIONS': 'suppressions=' + (meson.project_source_root() / 'tests' / 'sanitizers' / 'lsan.supp')}
+endif
+linux_tsan = system == 'linux' and get_option('b_sanitize').contains('thread')
+if linux_tsan
+    # TSan cannot see the synchronization in Mesa's disk cache or llvmpipe's worker pool.
+    # Keep the driver calls visible so it can track Wayland locks across callbacks.
+    render_test_env += {'MESA_SHADER_CACHE_DISABLE': 'true', 'LP_NUM_THREADS': '0'}
+endif
 
 dirgraph_script = meson.project_source_root() / 'tools' / 'dev' / 'dirgraph.py'
 test('wui_tk_dirgraph_self_test', python, args: ['-I', dirgraph_script, '--self-test'])
@@ -161,13 +170,17 @@ if has_yasl or has_sdl3
             elif renderer == 'vulkan' and system != 'darwin'
                 presented = 'shown'
             endif
-            app_test_env = environment({
+            app_test_env = {
                 'WUI_TK_SURFACE': surface,
                 'WUI_TK_RENDERER': renderer,
                 'WUI_TK_TEST_PRESENTED': presented,
-            })
-            if renderer == 'vulkan' and get_option('b_sanitize').contains('address')
-                app_test_env.set('LSAN_OPTIONS', lsan_supp_opt)
+            }
+            if renderer == 'vulkan'
+                app_test_env += render_test_env
+            elif linux_tsan and has_vulkan and surface == 'sdl3' and renderer == 'cpu'
+                # SDL uploads the CPU framebuffer through Gallium by default. Its GL
+                # worker synchronization is invisible to TSan on Wayland.
+                app_test_env += render_test_env + {'SDL_FRAMEBUFFER_ACCELERATION': 'vulkan'}
             endif
             test(
                 'wui_tk_app_' + surface + '_' + renderer,
@@ -410,11 +423,6 @@ test_font_cache = executable(
 )
 test('wui_tk_font_cache', test_font_cache)
 
-render_test_env = environment()
-if get_option('b_sanitize').contains('address')
-    render_test_env.set('LSAN_OPTIONS', lsan_supp_opt)
-endif
-
 if has_c_threads
     test_render = executable(
         'wui_tk_test_render',
@@ -564,7 +572,8 @@ if has_vulkan and has_yasl and system == 'linux'
         dependencies: [wui_tk_render_dep, wui_tk_host_common_dep, yasl_dep, thread_dep] + vulkan_headers,
         override_options: ['werror=true'],
     )
-    test('wui_tk_vk_present_live', test_vk_present_live, env: render_test_env, timeout: 60)
+    # Other GPU tests can delay presentation past the frame deadline this test measures.
+    test('wui_tk_vk_present_live', test_vk_present_live, env: render_test_env, timeout: 60, is_parallel: false)
 
     test_vk_pixel_capture_live = executable(
         'wui_tk_test_vk_pixel_capture_live',
@@ -613,10 +622,7 @@ if has_metal
     )
     # The runtime then reports objects autoreleased with no pool in place, which
     # the test's frame loop without a pool checks for.
-    metal_external_env = environment({'OBJC_DEBUG_MISSING_POOLS': 'YES'})
-    if get_option('b_sanitize').contains('address')
-        metal_external_env.set('LSAN_OPTIONS', lsan_supp_opt)
-    endif
+    metal_external_env = render_test_env + {'OBJC_DEBUG_MISSING_POOLS': 'YES'}
     test('wui_tk_metal_external', test_metal_external, env: metal_external_env)
 endif
 

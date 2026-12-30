@@ -120,8 +120,9 @@ int main(void) {
         return SKIP;
     }
 
+    PFN_vkGetInstanceProcAddr get_proc = (PFN_vkGetInstanceProcAddr)nh.vk_get_instance_proc_addr;
     struct yasl_vulkan_requirements reqs = {0};
-    if (yasl_vulkan_init((PFN_vkGetInstanceProcAddr)nh.vk_get_instance_proc_addr, &reqs) != 0) {
+    if (yasl_vulkan_init(get_proc, &reqs) != 0) {
         assert(errno == EBUSY);
     }
     VkSurfaceKHR vk_surface = VK_NULL_HANDLE;
@@ -250,6 +251,10 @@ int main(void) {
     free(rgba);
     wui_tk_renderer_retire_image(r, img);
     wui_tk_scene_destroy(&scene);
+    /* The validation layer processes presentation on a worker. Drain the queue before
+     * releasing the swapchain objects that the worker tracks. */
+    PFN_vkQueueWaitIdle wait_idle = (PFN_vkQueueWaitIdle)get_proc(nh.vk_instance, "vkQueueWaitIdle");
+    assert(wait_idle && wait_idle(nh.vk_graphics_queue) == VK_SUCCESS);
     wui_tk_gpu_target_destroy(target);
     yasl_vulkan_destroy_surface(win);
     wui_tk_renderer_destroy(r);
