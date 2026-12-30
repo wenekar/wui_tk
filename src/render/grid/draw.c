@@ -1129,27 +1129,6 @@ static bool slot_geom_of(
     return true;
 }
 
-static wui_tk_grid_surface_key slot_surface_key_make(
-    wui_tk_vec2i canvas, const wui_tk_grid_view *gv, wui_tk_rect2i clip,
-    wui_tk_font_instance *gfont, int32_t cw, int32_t ch, uint32_t base) {
-    return (wui_tk_grid_surface_key){
-        .canvas = canvas,
-        .grid = clip,
-        .cells = gv->cells,
-        .cell = wui_tk_vec2i_make(cw, ch),
-        .font_version = wui_tk_font_instance_cache_key(gfont),
-        .palette_gen = gv->palette_gen,
-        .default_fg = gv->default_fg,
-        .default_bg = gv->default_bg,
-        .cursor_color = gv->cursor_color,
-        .selection_fg = gv->selection_fg,
-        .selection_bg = gv->selection_bg,
-        .base = base,
-        .reverse_video = gv->reverse_video,
-        .blink_on = gv->blink_on,
-    };
-}
-
 static void slot_fill_margins(
     const struct wui_tk_grid_renderer *gr, uint32_t *px, int32_t stride,
     const wui_tk_grid_view *gv, wui_tk_rect2i fill, int32_t cw, int32_t ch, int32_t cols) {
@@ -1489,7 +1468,7 @@ static bool slot_update_incremental(
     }
     wui_tk_rect2i aligned_grid = wui_tk_rect2i_make(
         gv->rect.x, (int32_t)ag_y, gv->rect.width, (int32_t)ag_h);
-    wui_tk_grid_surface_key key = slot_surface_key_make(
+    wui_tk_grid_surface_key key = wui_tk_grid_surface_key_make(
         canvas, gv, entry->slot_clip, gfont, cw, ch, frame->base);
     bool key_ok = sh && sh->has_meta && sh->surface.valid &&
                   wui_tk_grid_surface_key_eq(&sh->surface.key, &key) &&
@@ -1949,7 +1928,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
             bool dirty = true;
             if (sh && sh->has_meta && sh->surface.valid &&
                 slot_geom_of(gr, gv, e->slot_clip, &gfont, &cw, &ch, &cols, &r0, &r1, &fill)) {
-                wui_tk_grid_surface_key key = slot_surface_key_make(
+                wui_tk_grid_surface_key key = wui_tk_grid_surface_key_make(
                     canvas, gv, e->slot_clip, gfont, cw, ch, frame->base);
                 if (wui_tk_grid_surface_key_eq(&sh->surface.key, &key) &&
                     wui_tk_rect2i_eq(sh->grid_rect, gv->rect) &&
@@ -2036,7 +2015,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
         }
         wui_tk_rect2i aligned_grid = wui_tk_rect2i_make(
             gv->rect.x, (int32_t)ag_y, gv->rect.width, (int32_t)ag_h);
-        wui_tk_grid_surface_key key = slot_surface_key_make(
+        wui_tk_grid_surface_key key = wui_tk_grid_surface_key_make(
             canvas, gv, e->slot_clip, gfont, cw, ch, frame->base);
         for (int32_t r = 0; r < vis_rows; r++) {
             gr->keys[r] = gv->ops->row_key(gv->source, r0 + r);
@@ -2194,21 +2173,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         ? gfont
         : wui_tk_grid_font_resolve(gr->fonts, &frame->ui_font);
 
-    wui_tk_grid_surface_key key = { .canvas = canvas, .base = frame->base };
-    if (has_grid) {
-        key.grid = grid;
-        key.cells = grid_view->cells;
-        key.cell = wui_tk_vec2i_make(cw, ch);
-        key.font_version = wui_tk_font_instance_cache_key(gfont);
-        key.palette_gen = grid_view->palette_gen;
-        key.default_fg = grid_view->default_fg;
-        key.default_bg = grid_view->default_bg;
-        key.cursor_color = grid_view->cursor_color;
-        key.selection_fg = grid_view->selection_fg;
-        key.selection_bg = grid_view->selection_bg;
-        key.reverse_video = grid_view->reverse_video;
-        key.blink_on = grid_view->blink_on;
-    }
+    wui_tk_grid_surface_key key = has_grid
+        ? wui_tk_grid_surface_key_make(canvas, grid_view, grid, gfont, cw, ch, frame->base)
+        : (wui_tk_grid_surface_key){ .canvas = canvas, .base = frame->base };
 
     if (!frame_reserve(gr, rows) || !wui_tk_grid_surface_reserve(s, rows)) {
         wui_tk_grid_surface_invalidate(s);

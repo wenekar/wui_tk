@@ -359,6 +359,93 @@ static void test_two_independent_slots_and_overlay_scroll(
     free(px);
 }
 
+#ifdef WUI_TK_ENABLE_VULKAN
+static void test_slot_damage(
+    wui_tk_gpu_context *ctx, wui_tk_gpu_grid_frame frame, wui_tk_vec2i size,
+    struct test_grid *g0, struct test_grid *g1, int32_t ch, uint32_t *kept, uint32_t *full) {
+    size_t bytes = (size_t)size.x * (size_t)size.y * sizeof(*kept);
+    wui_tk_grid_view views[2] = { frame.grid_slots[0], frame.grid_slots[1] };
+    frame.grid_slots = views;
+    struct wui_tk_gpu_slot_history history = {0};
+    wui_tk_damage d = {0};
+    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    assert(d.count == 2);
+    wui_tk_damage_reset(&d);
+    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    assert(!d.count && !wui_tk_damage_is_all(&d));
+
+    for (int step = 0; step < 12; step++) {
+        wui_tk_damage_reset(&d);
+        switch (step) {
+        case 0:
+            test_grid_set_row(g0, 1, 'P', 101u);
+            break;
+        case 1:
+            test_grid_scroll_up_1(g1, 4u);
+            break;
+        case 2:
+            /* A dropped frame updates the history while its damage is pending. */
+            test_grid_set_row(g0, 3, 'X', 103u);
+            wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+            test_grid_set_row(g1, 2, 'Y', 104u);
+            break;
+        case 3:
+            views[0].rect.y -= ch / 2;
+            break;
+        case 4:
+            views[1].default_bg = 0xFF778899u;
+            views[1].palette_gen++;
+            break;
+        case 5:
+        case 6:
+            test_grid_set_row(g1, 2, step == 5 ? 'A' : 'B', 0u);
+            break;
+        case 7:
+            views[0].ops = NULL;
+            break;
+        case 8:
+            views[0].ops = &TEST_OPS;
+            break;
+        case 9:
+            frame.grid_slot_count = 1u;
+            break;
+        case 10:
+            frame.grid_slot_count = 0u;
+            break;
+        case 11:
+            frame.grid_slot_count = 2u;
+            break;
+        }
+        wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+        assert(d.count > 0 && !wui_tk_damage_is_all(&d));
+        if (step == 0) {
+            assert(d.count == 1 && d.rects[0].y == views[0].rect.y + ch);
+            assert(d.rects[0].height <= ch + 1);
+            assert(!wui_tk_damage_intersects(&d, views[1].rect));
+        }
+        if (step == 2) {
+            assert(d.count == 2);
+        }
+        frame.repaint = false;
+        assert(wui_tk_gpu_grid_redraw_offscreen(ctx, &frame, &d, size, kept, bytes) == WUI_TK_OK);
+        frame.repaint = true;
+        assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, size, full, bytes) == WUI_TK_OK);
+        assert_buf_eq(kept, full, size.x, size.y);
+    }
+
+    /* Unknown history must also clear previously visible pixels on removal. */
+    frame.grid_slots = NULL;
+    wui_tk_damage_reset(&d);
+    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    assert(wui_tk_damage_is_all(&d));
+    frame.grid_slot_count = 0u;
+    wui_tk_damage_reset(&d);
+    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    assert(wui_tk_damage_is_all(&d));
+    wui_tk_gpu_slot_history_release(&history);
+}
+#endif
+
 static bool test_vulkan_slots(wui_tk_font_session *fonts, int32_t cw, int32_t ch) {
 #ifdef WUI_TK_ENABLE_VULKAN
     wui_tk_gpu_context *ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){
@@ -463,6 +550,7 @@ static bool test_vulkan_slots(wui_tk_font_session *fonts, int32_t cw, int32_t ch
     frame.repaint = true;
     assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, wui_tk_vec2i_make(W, H), ref_out, bytes) == WUI_TK_OK);
     assert_buf_eq(out, ref_out, W, H);
+    test_slot_damage(ctx, frame, wui_tk_vec2i_make(W, H), &g0, &g1, ch, out, ref_out);
     free(ref_out);
     wui_tk_scene_destroy(&single_scene);
 

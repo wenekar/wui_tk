@@ -224,6 +224,21 @@ struct wui_tk_gpu_build {
 };
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
+/* Per-surface grid rows from the preceding frame, including a dropped frame. */
+struct wui_tk_gpu_slot_history {
+    struct wui_tk_gpu_slot_rows *slots;
+    uint32_t count;
+};
+
+/* Adds embedded grid changes to damage and records the current slot state. On
+ * failure, marks this frame and the next frame for complete redraw. */
+void wui_tk_gpu_slot_damage(
+    struct wui_tk_gpu_slot_history *history, const wui_tk_gpu_grid_frame *frame,
+    wui_tk_vec2i canvas, wui_tk_damage *damage);
+
+/* Releases all saved row keys and resets history to an empty state. */
+void wui_tk_gpu_slot_history_release(struct wui_tk_gpu_slot_history *history);
+
 /* Builds frame for a canvas of size, draws it into an offscreen B8G8R8A8_UNORM image with the
  * pipelines that present grid frames, waits for the GPU, and copies the pixels to out_argb as
  * 0xAARRGGBB words, rows packed without padding. Tests compare GPU and CPU grid frames with it;
@@ -238,7 +253,7 @@ wui_tk_status wui_tk_gpu_grid_render_offscreen(
 
 /* Like wui_tk_gpu_grid_render_offscreen(), but argb holds the previous frame on entry and only
  * the rectangles of region are redrawn, as in a swapchain image that kept its pixels. region is
- * not NULL and lies inside size. frame must draw a scene alone, without grids. */
+ * not NULL and lies inside size. frame can include grid slots in the UI scene. */
 wui_tk_status wui_tk_gpu_grid_redraw_offscreen(
     wui_tk_gpu_context *ctx, const wui_tk_gpu_grid_frame *frame, const wui_tk_damage *region,
     wui_tk_vec2i size, uint32_t *argb, size_t bytes);

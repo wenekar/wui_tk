@@ -115,6 +115,7 @@ struct grid_image_damage {
     uint32_t base;
     /* Changes since the frame that the presentation engine showed last. */
     wui_tk_damage unshown;
+    struct wui_tk_gpu_slot_history slots;
     wui_tk_damage pending[WUI_TK_VK_SWAPCHAIN_IMAGES_MAX];
 };
 
@@ -839,6 +840,7 @@ static void grid_surface_release_internal(struct wui_tk_vk_grid_surface *gs) {
             }
         }
     }
+    wui_tk_gpu_slot_history_release(&gs->damage.slots);
     *gs = (struct wui_tk_vk_grid_surface){0};
 }
 #endif
@@ -1199,12 +1201,11 @@ static void damage_merge(wui_tk_damage *into, const wui_tk_damage *from) {
 }
 
 /* Returns the changes of frame since the previous frame of the surface, or NULL when they are not
- * known. Grids report no damage here, and wui_tk_gpu_update_image() changes the pixels of a GPU
- * image without changing the scene. */
+ * known. Embedded slots report changes separately. A GPU image can change without a scene edit. */
 static const wui_tk_damage *frame_damage(
     const wui_tk_framebuffer *fb, const wui_tk_gpu_grid_frame *frame) {
     if (fb->fresh || fb->transaction || frame->repaint || frame->grid || frame->graphics ||
-        frame->behind_text || frame->behind_cells || frame->grid_slot_count > 0u ||
+        frame->behind_text || frame->behind_cells ||
         !frame->ui || !wui_tk_scene_is_valid(frame->ui)) {
         return NULL;
     }
@@ -1232,6 +1233,15 @@ static void image_damage_add_frame(
         d->ui_font.size_pt != frame->ui_font.size_pt ||
         d->ui_font.scale_120 != frame->ui_font.scale_120) {
         changes = NULL;
+    }
+    wui_tk_damage combined;
+    if (frame->grid_slot_count || d->slots.count) {
+        wui_tk_damage_reset(&combined);
+        wui_tk_gpu_slot_damage(&d->slots, frame, fb->size, &combined);
+        if (changes) {
+            damage_merge(&combined, changes);
+            changes = &combined;
+        }
     }
     d->fonts = frame->fonts;
     d->font_epoch = epoch;

@@ -300,9 +300,9 @@ typedef struct wui_tk_grid_frame {
      * configured default family, size, and scale. */
     wui_tk_grid_font ui_font;
     /* Pixels of ui that differ from the frame passed before, as wui_tk_damage_track() reports
-     * them, or NULL when they are not known. The CPU renderer repaints only these pixels. Vulkan
-     * does so in a frame that has no grid and no GPU image. Set repaint after a frame that was
-     * not presented. */
+     * them, or NULL when they are unknown. CPU and Vulkan rendering can combine UI damage
+     * with changes to embedded grid rows. Vulkan redraws the full frame for a primary grid
+     * or GPU image. Set repaint after a frame that was not presented. */
     const wui_tk_damage *ui_damage;
     uint32_t base;
     bool repaint;

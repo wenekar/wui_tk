@@ -17,6 +17,28 @@
 #define WUI_TK_GLYPH_ID_BLANK ((uint64_t)' ')
 #define WUI_TK_GLYPH_EPOCH_MASK 0x7FFFu
 
+/* Returns the geometry, font, and paint state shared by the rows in clip. */
+static inline wui_tk_grid_surface_key wui_tk_grid_surface_key_make(
+    wui_tk_vec2i canvas, const wui_tk_grid_view *gv, wui_tk_rect2i clip,
+    wui_tk_font_instance *gfont, int32_t cw, int32_t ch, uint32_t base) {
+    return (wui_tk_grid_surface_key){
+        .canvas = canvas,
+        .grid = clip,
+        .cells = gv->cells,
+        .cell = wui_tk_vec2i_make(cw, ch),
+        .font_version = wui_tk_font_instance_cache_key(gfont),
+        .palette_gen = gv->palette_gen,
+        .default_fg = gv->default_fg,
+        .default_bg = gv->default_bg,
+        .cursor_color = gv->cursor_color,
+        .selection_fg = gv->selection_fg,
+        .selection_bg = gv->selection_bg,
+        .base = base,
+        .reverse_video = gv->reverse_video,
+        .blink_on = gv->blink_on,
+    };
+}
+
 /* Computes a stable cell-cache glyph identifier for an unshaped cell. */
 static inline uint64_t wui_tk_grid_glyph_id_unshaped(
     uint32_t text, uint16_t style, uint32_t epoch) {
