@@ -10,6 +10,9 @@
 static const struct yasl_backend_ops *backend_ops(enum yasl_private_backend backend)
 {
     switch (backend) {
+#if YASL_HAS_WIN32
+    case YASL_PRIVATE_BACKEND_WIN32: return &yasl_win32_backend;
+#endif
 #if YASL_HAS_WAYLAND
     case YASL_PRIVATE_BACKEND_WAYLAND: return &yasl_wayland_backend;
 #endif
@@ -104,7 +107,7 @@ struct yasl_private_display *yasl_private_display_open(struct yasl_loop *loop,
         const struct yasl_private_display_spec *spec)
 {
     enum yasl_private_backend backend = spec ? spec->backend : YASL_PRIVATE_BACKEND_AUTO;
-    if (backend < YASL_PRIVATE_BACKEND_AUTO || backend > YASL_PRIVATE_BACKEND_COCOA) {
+    if (backend < YASL_PRIVATE_BACKEND_AUTO || backend > YASL_PRIVATE_BACKEND_WIN32) {
         errno = EINVAL;
         return NULL;
     }
@@ -112,6 +115,8 @@ struct yasl_private_display *yasl_private_display_open(struct yasl_loop *loop,
         return open_backend(backend, loop, spec);
 #if YASL_HAS_COCOA
     return open_backend(YASL_PRIVATE_BACKEND_COCOA, loop, spec);
+#elif YASL_HAS_WIN32
+    return open_backend(YASL_PRIVATE_BACKEND_WIN32, loop, spec);
 #else
     const char *session = getenv("XDG_SESSION_TYPE");
     bool wayland = getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET") ||

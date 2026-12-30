@@ -14,7 +14,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "yasl/keycodes.h"
-#if defined(__GNUC__)
+/* The Universal CRT omits ESTALE. Keep stale-frame retries distinct from
+ * invalid arguments and I/O failures. */
+#if defined(_WIN32) && !defined(ESTALE)
+#define ESTALE 1168
+#endif
+#if defined(_WIN32) && defined(YASL_BUILD_DLL)
+#define YASL_API __declspec(dllexport)
+#elif defined(__GNUC__)
 #define YASL_API __attribute__((visibility("default")))
 #else
 #define YASL_API
@@ -30,7 +37,8 @@ typedef struct yasl_event yasl_event;
 typedef struct yasl_loop yasl_loop;
 
 /* Lifecycle */
-enum yasl_backend { YASL_BACKEND_AUTO, YASL_BACKEND_WAYLAND, YASL_BACKEND_X11, YASL_BACKEND_COCOA };
+enum yasl_backend { YASL_BACKEND_AUTO, YASL_BACKEND_WAYLAND, YASL_BACKEND_X11,
+                    YASL_BACKEND_COCOA, YASL_BACKEND_WIN32 };
 enum yasl_feature {
     YASL_FEATURE_POPUPS = 1, YASL_FEATURE_DRAG = 2, YASL_FEATURE_DRAG_CARRY = 4,
     YASL_FEATURE_PLACE_WINDOW = 8, YASL_FEATURE_PRIMARY_SELECTION = 16, YASL_FEATURE_TABLET = 32,
@@ -546,8 +554,15 @@ YASL_API int yasl_loop_post(yasl_loop *loop, void (*callback)(void *userdata),
 /* Interrupts a waiting loop step without allocating or enqueueing a callback. Call from
  * any thread while loop is alive. Accepts NULL. */
 YASL_API void yasl_loop_wake(yasl_loop *loop);
+#ifdef _WIN32
+/** Reports a signaled Windows manual-reset event or process handle. */
+#define YASL_WAIT_READY 1
+#endif
 /** Calls callback with the poll(2) revents, errors and hangup included; it
- * must consume them or change the watch. Returns an ID above zero. */
+ * must consume them or change the watch. Returns an ID above zero.
+ * On Windows, pass HandleToLong(handle) for a manual-reset event or a
+ * process handle and YASL_WAIT_READY. Zero events pauses the watch. The
+ * loop accepts up to 62 simultaneous watches. */
 YASL_API int yasl_loop_add_fd(yasl_loop *loop, int fd, short events,
                               void (*callback)(void *userdata, int fd, short revents),
                               void *userdata);
@@ -653,6 +668,9 @@ struct yasl_native {
     struct _XDisplay *x11_display;
     unsigned long x11_window;
     void *ns_window, *ns_view; /**< NSWindow *, NSView * */
+#ifdef _WIN32
+    void *hwnd; /**< Borrowed HWND, valid until surface destruction. */
+#endif
 };
 YASL_API int yasl_surface_get_native(const yasl_surface *surface, struct yasl_native *out);
 /** NATIVE surfaces on macOS: the view's CAMetalLayer, reserving the surface for

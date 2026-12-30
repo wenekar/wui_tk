@@ -5,16 +5,24 @@
 #include "platform/sync.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <poll.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <signal.h>
+#else
+struct pollfd {
+    int fd;
+    short events, revents;
+};
+#endif
+
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
 #endif
@@ -46,6 +54,7 @@ struct post {
     struct post *next;
 };
 
+#ifndef _WIN32
 /* Signals this loop watches, with the slot each one holds in the
  * process-wide table below. */
 struct signal_entry {
@@ -59,14 +68,14 @@ struct signal_watch {
     int count;
     struct signal_entry entries[NSIG];
 };
+#endif
 
 struct yasl_loop {
     struct fd_source *fds;
     struct pollfd *pollfds;
     struct timer_source *timers;
     uint64_t next_timer_id;
-    pthread_t owner;
-    struct signal_watch *signals;
+    yasl_private_thread owner;
     struct post *post_head;
     struct post *post_tail;
 
@@ -76,9 +85,13 @@ struct yasl_loop {
     int count;
     int capacity;
     int next_id;
+#ifdef _WIN32
+    HANDLE wake;
+#else
+    struct signal_watch *signals;
     int wake_rfd;
     int wake_wfd;
-    int wake_watch;
+#endif
     int timer_count;
     int timer_capacity;
     int timer_firing_depth;
@@ -97,6 +110,7 @@ struct yasl_loop {
     bool has_driver;
 };
 
+#ifndef _WIN32
 /* A signal can wake several loops, so the handler walks the fixed slot table
  * for its signal without taking a lock; every slot field is atomic.
  * signal_mutex serializes the process-wide sigaction state and slot changes. */
@@ -119,6 +133,17 @@ uint64_t yasl_private_loop_now_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
+#else
+uint64_t yasl_private_loop_now_ns(void)
+{
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t hz = (uint64_t)frequency.QuadPart;
+    return (ticks / hz) * 1000000000ull + (ticks % hz) * 1000000000ull / hz;
+}
+#endif
 
 static void run_posts(struct yasl_loop *l)
 {
@@ -134,6 +159,7 @@ static void run_posts(struct yasl_loop *l)
     }
 }
 
+#ifndef _WIN32
 static void run_signals(struct yasl_loop *l)
 {
     struct signal_watch *w = l->signals;
@@ -180,6 +206,7 @@ static bool open_wake_pipe(int p[2])
     return true;
 #endif
 }
+#endif
 
 yasl_loop *yasl_loop_create(void)
 {
@@ -188,13 +215,23 @@ yasl_loop *yasl_loop_create(void)
     l->capacity = YASL_PRIVATE_LOOP_INIT_CAP;
     l->fds = malloc((size_t)l->capacity * sizeof(*l->fds));
     l->pollfds = malloc((size_t)l->capacity * sizeof(*l->pollfds));
-    int p[2];
     int err = 0;
     if (!l->fds || !l->pollfds)
         err = ENOMEM;
-    else if ((err = yasl_private_mutex_init(&l->post_mutex)) == 0 && !open_wake_pipe(p)) {
-        err = errno;
-        yasl_private_mutex_destroy(&l->post_mutex);
+    else if ((err = yasl_private_mutex_init(&l->post_mutex)) == 0) {
+#ifdef _WIN32
+        l->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!l->wake) err = ENOMEM;
+#else
+        int p[2];
+        if (!open_wake_pipe(p)) {
+            err = errno;
+        } else {
+            l->wake_rfd = p[0];
+            l->wake_wfd = p[1];
+        }
+#endif
+        if (err) yasl_private_mutex_destroy(&l->post_mutex);
     }
     if (err) {
         free(l->fds);
@@ -203,16 +240,16 @@ yasl_loop *yasl_loop_create(void)
         errno = err;
         return NULL;
     }
-    l->owner = pthread_self();
+    l->owner = yasl_private_thread_current();
     l->next_id = 1;
     l->next_timer_id = 1;
 #if defined(__linux__)
     l->epoll_fd = -1;
 #endif
-    l->wake_rfd = p[0];
-    l->wake_wfd = p[1];
+#ifndef _WIN32
     /* The wake watch fits the initial capacity, so this call cannot fail. */
-    l->wake_watch = yasl_loop_add_fd(l, l->wake_rfd, POLLIN, loop_wake_cb, l);
+    yasl_loop_add_fd(l, l->wake_rfd, POLLIN, loop_wake_cb, l);
+#endif
     return l;
 }
 
@@ -227,8 +264,12 @@ int yasl_loop_destroy(yasl_loop *l)
         p = next;
     }
     yasl_private_mutex_destroy(&l->post_mutex);
+#ifdef _WIN32
+    CloseHandle(l->wake);
+#else
     close(l->wake_rfd);
     close(l->wake_wfd);
+#endif
 #if defined(__linux__)
     if (l->epoll_fd >= 0)
         close(l->epoll_fd);
@@ -322,6 +363,10 @@ int yasl_loop_add_fd(yasl_loop *l, int fd, short events,
                      void (*fn)(void *ud, int fd, short revents), void *ud)
 {
     if (!l || fd < 0 || !fn) return -EINVAL;
+#ifdef _WIN32
+    if (fd == 0 || (events & ~YASL_WAIT_READY)) return -EINVAL;
+    if (l->count >= MAXIMUM_WAIT_OBJECTS - 2) return -ENOSPC;
+#endif
     if (l->count >= l->capacity) {
         int new_cap = l->capacity * 2;
         if (new_cap <= l->capacity) return -ENOMEM;
@@ -395,6 +440,9 @@ int yasl_loop_set_fd_events(yasl_loop *l, int id, short events)
 {
     int i = fd_index(l, id);
     if (i < 0) return -ENOENT;
+#ifdef _WIN32
+    if (events & ~YASL_WAIT_READY) return -EINVAL;
+#endif
     l->fds[i].events = events;
     l->pollfds[i].events = events;
 #if defined(__linux__)
@@ -416,6 +464,7 @@ short yasl_private_loop_revents(const yasl_loop *l, int id)
     return i < 0 ? 0 : l->pollfds[i].revents;
 }
 
+#ifndef _WIN32
 static void wake_write(int fd)
 {
     /* A full pipe already wakes the loop, so EAGAIN needs no retry. errno is
@@ -428,6 +477,7 @@ static void wake_write(int fd)
     } while (n < 0 && errno == EINTR);
     errno = saved;
 }
+#endif
 
 void yasl_private_loop_kick(yasl_loop *l)
 {
@@ -436,13 +486,18 @@ void yasl_private_loop_kick(yasl_loop *l)
 
 void yasl_loop_wake(yasl_loop *l)
 {
-    if (l) wake_write(l->wake_wfd);
+    if (!l) return;
+#ifdef _WIN32
+    SetEvent(l->wake);
+#else
+    wake_write(l->wake_wfd);
+#endif
 }
 
 void yasl_private_loop_wake(yasl_loop *l)
 {
-    if (l && !pthread_equal(l->owner, pthread_self()))
-        wake_write(l->wake_wfd);
+    if (l && !yasl_private_thread_is_current(l->owner))
+        yasl_loop_wake(l);
 }
 
 bool yasl_private_loop_post(yasl_loop *l, void (*fn)(void *ud), void *ud)
@@ -458,7 +513,7 @@ bool yasl_private_loop_post(yasl_loop *l, void (*fn)(void *ud), void *ud)
         l->post_head = p;
     l->post_tail = p;
     yasl_private_mutex_unlock(&l->post_mutex);
-    wake_write(l->wake_wfd);
+    yasl_loop_wake(l);
     return true;
 }
 
@@ -475,6 +530,7 @@ int yasl_loop_post(yasl_loop *l, void (*callback)(void *userdata), void *userdat
     return 0;
 }
 
+#ifndef _WIN32
 static void signal_handler(int signo)
 {
     for (int i = 0; i < SIGNAL_SLOTS; i++) {
@@ -569,6 +625,23 @@ void yasl_loop_unwatch_signals(yasl_loop *l)
     pthread_mutex_unlock(&signal_mutex);
     free(w);
 }
+#else
+int yasl_loop_watch_signals(yasl_loop *l, const int *signals, int n,
+                            void (*cb)(void *ud, int signo), void *ud)
+{
+    (void)l;
+    (void)signals;
+    (void)n;
+    (void)cb;
+    (void)ud;
+    return -ENOTSUP;
+}
+
+void yasl_loop_unwatch_signals(yasl_loop *l)
+{
+    (void)l;
+}
+#endif
 
 static void timer_cleanup_deleted(struct yasl_loop *l)
 {
@@ -674,7 +747,7 @@ bool yasl_private_loop_set_driver(yasl_loop *l, const struct yasl_private_loop_d
 
 bool yasl_private_loop_owned(const yasl_loop *l)
 {
-    return l && pthread_equal(l->owner, pthread_self());
+    return l && yasl_private_thread_is_current(l->owner);
 }
 
 bool yasl_private_loop_stepping(const yasl_loop *l)
@@ -709,6 +782,7 @@ static int epoll_all(struct yasl_loop *l, int timeout_ms)
 #endif
 
 /* Waits with poll(2), retrying after EINTR without extending the deadline. */
+#ifndef _WIN32
 static int poll_all(struct yasl_loop *l, int timeout_ms)
 {
 #if defined(__linux__)
@@ -725,6 +799,32 @@ static int poll_all(struct yasl_loop *l, int timeout_ms)
         }
     }
 }
+#else
+static int poll_all(struct yasl_loop *l, int timeout_ms)
+{
+    HANDLE handles[MAXIMUM_WAIT_OBJECTS - 1] = {l->wake};
+    DWORD count = 1;
+    for (int i = 0; i < l->count; i++) {
+        struct pollfd *p = &l->pollfds[i];
+        p->revents = 0;
+        if (p->events) handles[count++] = LongToHandle(p->fd);
+    }
+    DWORD timeout = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+    DWORD result = l->has_driver
+        ? MsgWaitForMultipleObjectsEx(count, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        : WaitForMultipleObjects(count, handles, FALSE, timeout);
+    if (result == WAIT_FAILED) return -EBADF;
+    if (result == WAIT_TIMEOUT) return 0;
+    /* Snapshot every ready source before invoking callbacks. Multiple watches
+     * can refer to the same manual-reset event. */
+    for (int i = 0; i < l->count; i++) {
+        struct pollfd *p = &l->pollfds[i];
+        if (p->events && WaitForSingleObject(LongToHandle(p->fd), 0) == WAIT_OBJECT_0)
+            p->revents = YASL_WAIT_READY;
+    }
+    return 0;
+}
+#endif
 
 static int dispatch_fds(struct yasl_loop *l)
 {
@@ -827,7 +927,9 @@ static int step(struct yasl_loop *l, int timeout_ms)
      * sees what came with it: a child's final output is read before its exit
      * is handled. */
     run_posts(l);
+#ifndef _WIN32
     run_signals(l);
+#endif
     return handled;
 }
 
@@ -846,7 +948,7 @@ bool yasl_private_loop_service(yasl_loop *l, int *timeout_ms)
 int yasl_loop_step(yasl_loop *l, int timeout_ms)
 {
     if (!l) return -EINVAL;
-    if (!pthread_equal(l->owner, pthread_self())) return -EPERM;
+    if (!yasl_private_thread_is_current(l->owner)) return -EPERM;
     if (l->stepping) return -EBUSY;
     l->stepping = true;
     int r = step(l, timeout_ms);
@@ -857,7 +959,7 @@ int yasl_loop_step(yasl_loop *l, int timeout_ms)
 int yasl_loop_run(yasl_loop *l)
 {
     if (!l) return -EINVAL;
-    if (!pthread_equal(l->owner, pthread_self())) return -EPERM;
+    if (!yasl_private_thread_is_current(l->owner)) return -EPERM;
     /* A nested run would clear the quit of the run that contains it. */
     if (l->stepping) return -EBUSY;
     int r = 0;

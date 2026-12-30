@@ -5,12 +5,17 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
+#include "platform/sync.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#define strcasecmp _stricmp
+#else
 #include <strings.h>
+#endif
 
 _Static_assert(YASL_DROP_MIME_MAX == YASL_PRIVATE_DROP_MIME_MAX, "drop MIME buffers differ");
 
@@ -24,7 +29,7 @@ static void drop_types_clear(yasl_surface *s)
 }
 
 static struct yasl_private_display *display;
-static pthread_t owner;
+static yasl_private_thread owner;
 static unsigned refresh_depth;
 static bool quit_ready;
 static char *delivered_text; /* Text of the last returned event; freed by the next wait. */
@@ -55,7 +60,7 @@ bool yasl_public_owner(void)
 {
     if (!display)
         return yasl_public_fail(ENODEV);
-    if (!pthread_equal(owner, pthread_self()))
+    if (!yasl_private_thread_is_current(owner))
         return yasl_public_fail(EPERM);
     return true;
 }
@@ -124,7 +129,7 @@ int yasl_init(const struct yasl_options *options)
             return -errno;
         return yasl_public_error(same_options(&o) ? EALREADY : EBUSY);
     }
-    if ((unsigned)o.backend > YASL_BACKEND_COCOA || !o.loop != !o.on_event)
+    if ((unsigned)o.backend > YASL_BACKEND_WIN32 || !o.loop != !o.on_event)
         return yasl_public_error(EINVAL);
     if (o.loop && !yasl_private_loop_owned(o.loop))
         return yasl_public_error(EPERM);
@@ -147,7 +152,7 @@ int yasl_init(const struct yasl_options *options)
     active.app_id = NULL;
     active_app_id = app_id;
     queue_failure_reported = false;
-    owner = pthread_self();
+    owner = yasl_private_thread_current();
     display = d;
     return 0;
 }
@@ -209,6 +214,7 @@ static const char *vulkan_surface_extension(enum yasl_private_backend backend)
     case YASL_PRIVATE_BACKEND_WAYLAND: return "VK_KHR_wayland_surface";
     case YASL_PRIVATE_BACKEND_X11: return "VK_KHR_xlib_surface";
     case YASL_PRIVATE_BACKEND_COCOA: return "VK_EXT_metal_surface";
+    case YASL_PRIVATE_BACKEND_WIN32: return "VK_KHR_win32_surface";
     default: return NULL;
     }
 }
@@ -307,7 +313,7 @@ static void register_surface(yasl_surface *s, unsigned flags, yasl_surface *pare
     yasl_private_surface_notify_configure(s, yasl_private_surface_geometry(s));
 }
 /* Translates zero-means-default GL options into the private attribute list. */
-static bool gl_attributes(const struct yasl_gl_options *gl, int attrs[static 31])
+static bool gl_attributes(const struct yasl_gl_options *gl, int attrs[31])
 {
     int major = gl->major, minor = gl->minor;
     if (!major && !minor) {

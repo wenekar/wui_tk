@@ -4,6 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef __GNUC__
+#define likely(x)   (!!(x))
+#define unlikely(x) (!!(x))
+#endif
 #ifndef likely
 #define likely(x)   __builtin_expect(!!(x), 1)
 #endif

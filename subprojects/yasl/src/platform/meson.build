@@ -1,5 +1,8 @@
 # OS support: the loop and the sync primitives that the windowing backends use.
-if system == 'linux' or system == 'darwin'
+sources += files('loop.c')
+if has_win32
+    subdir('win32')
+else
     subdir('posix')
 endif
 # Desktop services and helpers shared by the Linux backends.

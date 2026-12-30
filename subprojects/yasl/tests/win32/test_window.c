@@ -1,0 +1,72 @@
+#include <yasl/yasl.h>
+#include <assert.h>
+#include <string.h>
+#include <windows.h>
+
+static bool next(yasl_surface *s, enum yasl_event_type type, yasl_event *e)
+{
+    uint64_t start = yasl_time_ns();
+    while (yasl_time_ns() - start < 3000000000ull) {
+        int rc = yasl_wait_event(e, 100);
+        assert(rc >= 0);
+        if (rc && e->surface == s && e->type == type) return true;
+    }
+    return false;
+}
+
+int main(void)
+{
+    assert(yasl_init(&(struct yasl_options){.backend = YASL_BACKEND_WIN32}) == 0);
+    assert(yasl_get_backend() == YASL_BACKEND_WIN32);
+    struct yasl_monitor_info monitor;
+    assert(yasl_get_primary_monitor(&monitor) == 0 && monitor.scale > 0.0);
+
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "YASL – İstanbul", .width = 360, .height = 240, .undecorated = true});
+    assert(s && (yasl_surface_get_info(s).state & YASL_STATE_CSD));
+    struct yasl_native native;
+    assert(yasl_surface_get_native(s, &native) == 0 && IsWindow(native.hwnd));
+    WCHAR title[64];
+    assert(GetWindowTextW(native.hwnd, title, 64) > 0 && !wcscmp(title, L"YASL – İstanbul"));
+    yasl_event e;
+    assert(next(s, YASL_EVENT_REFRESH, &e));
+
+    struct yasl_cpu_frame f;
+    assert(yasl_cpu_acquire(s, &f) == 0 && !f.preserved);
+    assert(f.pixel_width > 0 && f.pixel_height > 0 && f.stride_bytes == f.pixel_width * 4);
+    for (int i = 0; i < f.pixel_width * f.pixel_height; i++) f.pixels[i] = 0xff453020u;
+    assert(yasl_cpu_commit(s, NULL, 0, 1) == 0);
+    assert(yasl_cpu_acquire(s, &f) == 0 && f.preserved && f.pixels[0] == 0xff453020u);
+    f.pixels[0] = 0xff00ff00u;
+    assert(yasl_cpu_commit(s, &(struct yasl_damage){.width = 1, .height = 1}, 1, 0) == 0);
+    assert(yasl_cpu_acquire(s, &f) == 0 && f.preserved);
+    assert(yasl_surface_request_size(s, 400, 300) == 0);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == -ESTALE);
+    assert(yasl_cpu_acquire(s, &f) == 0 && !f.preserved);
+    yasl_cpu_discard(s);
+
+    assert(PostMessageW(native.hwnd, WM_CHAR, 0xd83d, 0));
+    assert(PostMessageW(native.hwnd, WM_CHAR, 0xde00, 0));
+    assert(next(s, YASL_EVENT_TEXT, &e));
+    assert(e.length == 4 && !memcmp(e.text, "\xf0\x9f\x98\x80", 4));
+    assert(PostMessageW(native.hwnd, WM_KEYDOWN, VK_LEFT, 0x014b0001));
+    assert(next(s, YASL_EVENT_KEY, &e));
+    assert(e.key.key == YASL_KEY_LEFT && e.action == YASL_KEY_PRESS);
+    assert(PostMessageW(native.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 60)));
+    assert(next(s, YASL_EVENT_POINTER, &e) && e.action == YASL_POINTER_DOWN);
+    assert(PostMessageW(native.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(40, 60)));
+    assert(next(s, YASL_EVENT_POINTER, &e) && e.action == YASL_POINTER_UP);
+
+    const char *cursor = "file:///C:/a%20b/%23name\r\n";
+    char path[64];
+    assert(yasl_drop_next_path(&cursor, path, sizeof(path)) == strlen("C:/a b/#name"));
+    assert(!strcmp(path, "C:/a b/#name"));
+    yasl_surface *popup = yasl_popup_create(s, &(struct yasl_popup_options){
+        .width = 90, .height = 70, .x = 20, .y = 25});
+    assert(popup && yasl_surface_destroy(popup) == 0);
+    assert(PostMessageW(native.hwnd, WM_CLOSE, 0, 0));
+    assert(next(s, YASL_EVENT_CLOSE, &e) && IsWindow(native.hwnd));
+    assert(yasl_surface_destroy(s) == 0 && !IsWindow(native.hwnd));
+    assert(yasl_shutdown() == 0);
+    return 0;
+}

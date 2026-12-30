@@ -2,6 +2,19 @@
 #define YASL_PRIVATE_POSIX_SYNC_H
 
 #include <pthread.h>
+#include <stdbool.h>
+
+typedef pthread_t yasl_private_thread;
+
+static inline yasl_private_thread yasl_private_thread_current(void)
+{
+    return pthread_self();
+}
+
+static inline bool yasl_private_thread_is_current(yasl_private_thread thread)
+{
+    return pthread_equal(thread, pthread_self()) != 0;
+}
 
 typedef pthread_mutex_t yasl_private_mutex;
 

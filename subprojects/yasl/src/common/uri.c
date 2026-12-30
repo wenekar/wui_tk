@@ -2,8 +2,13 @@
 #include "common/types.h"
 
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#define strncasecmp _strnicmp
+#else
 #include <strings.h>
 #include <unistd.h>
+#endif
 
 /* decode_path() result for a line that is not a local file URI. */
 #define NOT_LOCAL SIZE_MAX
@@ -20,7 +25,12 @@ static bool local_host(const char *host, size_t len)
 {
     if (len == 9 && strncasecmp(host, "localhost", 9) == 0) return true;
     char name[256];
+#ifdef _WIN32
+    DWORD capacity = sizeof(name);
+    if (!GetComputerNameA(name, &capacity)) return false;
+#else
     if (gethostname(name, sizeof(name)) != 0) return false;
+#endif
     name[sizeof(name) - 1] = '\0';
     return strlen(name) == len && strncasecmp(host, name, len) == 0;
 }
@@ -39,6 +49,11 @@ static size_t decode_path(const char *line, size_t len, char *out)
         if (p > host && !local_host(host, (size_t)(p - host))) return NOT_LOCAL;
     }
     if (p == end || *p != '/') return NOT_LOCAL;
+#ifdef _WIN32
+    /* file:///C:/path has a URI separator before the drive letter. */
+    if (end - p >= 4 && p[2] == ':' && p[3] == '/' &&
+        ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z'))) p++;
+#endif
     size_t n = 0;
     while (p < end && *p != '?' && *p != '#') {
         char c = *p++;

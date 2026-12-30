@@ -58,6 +58,11 @@ int yasl_surface_get_native(const yasl_surface *cs, struct yasl_native *out)
         return -errno;
     void *window = yasl_private_surface_get_native_handle(s);
     switch (s->display->ops->type) {
+#if YASL_HAS_WIN32
+    case YASL_PRIVATE_BACKEND_WIN32:
+        out->hwnd = window;
+        break;
+#endif
     case YASL_PRIVATE_BACKEND_WAYLAND:
         out->wl_display = yasl_private_display_get_native_handle(s->display);
         out->wl_surface = window;

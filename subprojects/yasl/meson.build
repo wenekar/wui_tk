@@ -27,6 +27,7 @@ has_egl = false
 has_wayland_egl = false
 has_vulkan = false
 has_cocoa = system == 'darwin'
+has_win32 = system == 'windows'
 
 if system == 'linux'
     wl_client = dependency('wayland-client', required: get_option('wayland'))
@@ -98,17 +99,29 @@ elif system == 'darwin'
     deps += [
         dependency('appleframeworks', modules: ['AppKit', 'Carbon', 'IOSurface', 'Metal', 'QuartzCore']),
     ]
+elif has_win32
+    foreach lib : ['user32', 'gdi32', 'shell32', 'imm32', 'advapi32', 'dwmapi', 'shcore']
+        deps += [cc.find_library(lib)]
+    endforeach
+    add_project_arguments('-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_WIN32_WINNT=0x0A00',
+                          '-DUNICODE', '-D_UNICODE', language: 'c')
+    if cc.get_argument_syntax() == 'msvc'
+        add_project_arguments('/utf-8', '-D_CRT_SECURE_NO_WARNINGS', '-D_CRT_NONSTDC_NO_WARNINGS', language: 'c')
+        if cc.get_id() == 'msvc'
+            add_project_arguments('/experimental:c11atomics', language: 'c')
+        endif
+    endif
 else
-    error('YASL supports Linux and macOS.')
+    error('YASL supports Linux, macOS, and Windows.')
 endif
 
-if has_cocoa
+if has_cocoa or has_win32
     vulkan_dep = dependency('vulkan', required: false)
     has_vulkan = vulkan_dep.found()
     vulkan_headers = has_vulkan ? [vulkan_dep.partial_dependency(compile_args: true, includes: true)] : []
 endif
 
-if not has_wayland and not has_x11 and not has_cocoa
+if not has_wayland and not has_x11 and not has_cocoa and not has_win32
     error('Enable at least one window backend.')
 endif
 
@@ -116,7 +129,8 @@ endif
 has_gl_surfaces = has_egl and (not has_wayland or has_wayland_egl)
 
 add_project_arguments(
-    '-Werror=deprecated-declarations',
+    cc.get_supported_arguments('-Werror=deprecated-declarations'),
+    '-DYASL_HAS_WIN32=' + (has_win32 ? '1' : '0'),
     '-DYASL_HAS_EGL=' + (has_egl ? '1' : '0'),
     '-DYASL_HAS_WAYLAND_EGL=' + (has_wayland_egl ? '1' : '0'),
     '-DYASL_HAS_VULKAN=' + (has_vulkan ? '1' : '0'),
@@ -132,10 +146,13 @@ endif
 
 subdir('src')
 
-if get_option('examples')
+# Unit tests call private functions that the Windows DLL does not export.
+dll_args = has_win32 and (get_option('examples') or get_option('default_library') != 'static') ? ['-DYASL_BUILD_DLL=1'] : []
+if get_option('examples') or (has_win32 and get_option('tests') and get_option('default_library') != 'static')
     yasl_lib = both_libraries(
         'yasl',
         sources,
+        c_args: dll_args,
         version: meson.project_version(),
         # Until 1.0, every minor release may break the ABI.
         soversion: '0.2',
@@ -149,6 +166,7 @@ else
     yasl_lib = library(
         'yasl',
         sources,
+        c_args: dll_args,
         version: meson.project_version(),
         # Until 1.0, every minor release may break the ABI.
         soversion: '0.2',
@@ -213,11 +231,13 @@ if get_option('examples')
         dependencies: yasl_dep,
     )
 
-    notepad_example = executable(
-        'yasl-notepad',
-        'examples/notepad.c',
-        dependencies: yasl_dep,
-    )
+    if not has_win32
+        notepad_example = executable(
+            'yasl-notepad',
+            'examples/notepad.c',
+            dependencies: yasl_dep,
+        )
+    endif
 
     if has_gl_surfaces
         game_example = executable(
@@ -272,5 +292,9 @@ add_test_setup(
 )
 
 if get_option('tests')
-    subdir('tests')
+    if has_win32
+        subdir('tests/win32')
+    else
+        subdir('tests')
+    endif
 endif

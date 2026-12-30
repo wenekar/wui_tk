@@ -5,6 +5,10 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
+#ifdef _MSC_VER
+#define flockfile _lock_file
+#define funlockfile _unlock_file
+#endif
 
 void yasl_private_move_trace(const struct yasl_private_display *d,
                              const struct yasl_surface *s, const char *stage,
@@ -15,6 +19,7 @@ void yasl_private_move_trace(const struct yasl_private_display *d,
     const char *backend = "unknown";
     switch (yasl_private_display_backend(d)) {
     case YASL_PRIVATE_BACKEND_COCOA: backend = "cocoa"; break;
+    case YASL_PRIVATE_BACKEND_WIN32: backend = "win32"; break;
     case YASL_PRIVATE_BACKEND_X11: backend = "x11"; break;
     case YASL_PRIVATE_BACKEND_WAYLAND: backend = "wayland"; break;
     default: break;

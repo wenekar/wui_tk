@@ -570,6 +570,7 @@ enum yasl_private_backend {
     YASL_PRIVATE_BACKEND_WAYLAND, /**< Require Wayland. */
     YASL_PRIVATE_BACKEND_X11, /**< Require X11. */
     YASL_PRIVATE_BACKEND_COCOA, /**< Require Cocoa. */
+    YASL_PRIVATE_BACKEND_WIN32, /**< Require a Win32 desktop. */
 };
 
 /** Display options. Zero-initialize for automatic backend selection. */

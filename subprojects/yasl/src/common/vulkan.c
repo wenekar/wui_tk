@@ -7,6 +7,9 @@
 #if YASL_HAS_COCOA
 #define VK_USE_PLATFORM_METAL_EXT
 #endif
+#if YASL_HAS_WIN32
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include "yasl/vulkan.h"
 #include "public_internal.h"
 #include <errno.h>
@@ -30,6 +33,7 @@ static bool backend_requirements(struct yasl_vulkan_requirements *out)
 {
     static const char *const wayland[] = {"VK_KHR_surface", "VK_KHR_wayland_surface"};
     static const char *const x11[] = {"VK_KHR_surface", "VK_KHR_xlib_surface"};
+    static const char *const win32[] = {"VK_KHR_surface", "VK_KHR_win32_surface"};
     static const char *const metal[] = {"VK_KHR_surface", "VK_EXT_metal_surface",
                                         "VK_KHR_portability_enumeration"};
     switch (yasl_public_display()->ops->type) {
@@ -38,6 +42,9 @@ static bool backend_requirements(struct yasl_vulkan_requirements *out)
         return true;
     case YASL_PRIVATE_BACKEND_X11:
         *out = (struct yasl_vulkan_requirements){x11, 2, 0};
+        return true;
+    case YASL_PRIVATE_BACKEND_WIN32:
+        *out = (struct yasl_vulkan_requirements){win32, 2, 0};
         return true;
     case YASL_PRIVATE_BACKEND_COCOA:
         *out = (struct yasl_vulkan_requirements){
@@ -142,6 +149,23 @@ VkResult yasl_vulkan_create_surface(yasl_surface *s, VkInstance instance,
     }
     VkResult result = VK_ERROR_EXTENSION_NOT_PRESENT;
     switch (s->display->ops->type) {
+#if YASL_HAS_WIN32
+    case YASL_PRIVATE_BACKEND_WIN32: {
+        struct yasl_native native;
+        if (yasl_surface_get_native(s, &native) < 0)
+            break;
+        PFN_vkCreateWin32SurfaceKHR create =
+            (PFN_vkCreateWin32SurfaceKHR)get_proc(instance, "vkCreateWin32SurfaceKHR");
+        if (create) {
+            VkWin32SurfaceCreateInfoKHR info = {
+                .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+                .hinstance = GetModuleHandleW(NULL),
+                .hwnd = native.hwnd};
+            result = create(instance, &info, allocator, out);
+        }
+        break;
+    }
+#endif
 #if YASL_HAS_WAYLAND
     case YASL_PRIVATE_BACKEND_WAYLAND: {
         struct yasl_native native;

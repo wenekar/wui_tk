@@ -17,7 +17,10 @@ struct yasl_private_event_state;
 void yasl_private_move_trace(const struct yasl_private_display *d,
                              const struct yasl_surface *s, const char *stage,
                              const char *format, ...)
-    __attribute__((format(printf, 4, 5)));
+#if defined(__GNUC__)
+    __attribute__((format(printf, 4, 5)))
+#endif
+    ;
 
 struct yasl_private_display {
     /* Cache line 0: hot dispatch pointers. */
@@ -429,6 +432,9 @@ extern const struct yasl_backend_ops yasl_wayland_backend;
 #endif
 #if YASL_HAS_X11
 extern const struct yasl_backend_ops yasl_x11_backend;
+#endif
+#if YASL_HAS_WIN32
+extern const struct yasl_backend_ops yasl_win32_backend;
 #endif
 #if YASL_HAS_COCOA
 extern const struct yasl_backend_ops yasl_cocoa_backend;
