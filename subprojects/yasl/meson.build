@@ -25,7 +25,6 @@ has_x11 = false
 has_dbus = false
 has_egl = false
 has_wayland_egl = false
-has_vulkan = false
 has_cocoa = system == 'darwin'
 has_win32 = system == 'windows'
 
@@ -72,9 +71,6 @@ if system == 'linux'
             deps += wayland_egl_dep.partial_dependency(compile_args: true, includes: true)
         endif
     endif
-    vulkan_dep = dependency('vulkan', required: false)
-    has_vulkan = vulkan_dep.found()
-    vulkan_headers = has_vulkan ? [vulkan_dep.partial_dependency(compile_args: true, includes: true)] : []
     m_dep = cc.find_library('m', required: false)
     rt_dep = cc.find_library('rt', required: false)
     dl_dep = cc.find_library('dl', required: false)
@@ -115,11 +111,15 @@ else
     error('YASL supports Linux, macOS, and Windows.')
 endif
 
-if has_cocoa or has_win32
-    vulkan_dep = dependency('vulkan', required: false)
-    has_vulkan = vulkan_dep.found()
-    vulkan_headers = has_vulkan ? [vulkan_dep.partial_dependency(compile_args: true, includes: true)] : []
+# Applications supply the loader. A headers-only SDK also supports Vulkan surfaces.
+vulkan_loader = dependency('vulkan', required: false)
+vulkan_dep = vulkan_loader
+if not vulkan_loader.found()
+    vulkan_dep = dependency('VulkanHeaders', method: 'cmake', modules: 'Vulkan::Headers', required: false)
 endif
+has_vulkan = vulkan_dep.found()
+vulkan_headers = has_vulkan ? [vulkan_dep.partial_dependency(compile_args: true, includes: true)] : []
+deps += vulkan_headers
 
 if not has_wayland and not has_x11 and not has_cocoa and not has_win32
     error('Enable at least one window backend.')
@@ -178,11 +178,6 @@ else
     yasl_dep_lib = yasl_lib
 endif
 
-# An uninstalled subproject consumer gets the Vulkan headers too. A
-# pkg-config consumer gets them from the private requirement below.
-if has_vulkan
-    deps += [vulkan_headers]
-endif
 yasl_dep = declare_dependency(
     link_with: yasl_dep_lib,
     include_directories: include_directories('include'),

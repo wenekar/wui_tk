@@ -5,8 +5,6 @@ repro_wayland = [
     'repro_concurrency_egl', 'repro_lifecycle', 'repro_buffers_scaling',
     'repro_input_pointer', 'repro_keyboard_ime', 'repro_clipboard_dnd',
 ]
-# yasl/vulkan.h includes <vulkan/vulkan.h>, so the header path must come with the library.
-vulkan_headers = has_vulkan ? [vulkan_dep.partial_dependency(compile_args: true, includes: true)] : []
 shared_dep = declare_dependency(link_with: yasl_lib.get_shared_lib(),
     include_directories: include_directories('../include'),
     dependencies: vulkan_headers)
@@ -160,10 +158,10 @@ if get_option('integration_tests')
             dependencies: yasl_dep)
     endif
     vulkan_integration = '-'
-    if has_vulkan
+    if vulkan_loader.found()
         # The test creates the VkInstance itself, so it links the loader.
         vulkan_integration = executable('yasl-vulkan-integration', 'common/test_vulkan.c',
-            dependencies: [yasl_dep, vulkan_dep])
+            dependencies: [yasl_dep, vulkan_loader])
     endif
     if system == 'linux'
         weston = find_program('weston')
@@ -173,8 +171,8 @@ if get_option('integration_tests')
             x11_input_args, timeout: 120)
         if has_wayland and has_egl
             reconnect = executable('yasl-reconnect-test', 'wayland/test_reconnect.c',
-                dependencies: has_vulkan ? [yasl_dep, vulkan_dep] : [yasl_dep],
-                c_args: ['-DTEST_VULKAN=' + (has_vulkan ? '1' : '0')])
+                dependencies: vulkan_loader.found() ? [yasl_dep, vulkan_loader] : [yasl_dep],
+                c_args: ['-DTEST_VULKAN=' + (vulkan_loader.found() ? '1' : '0')])
             test('reconnect-wayland', python, args: [files('helpers/run_reconnect.py'), weston, reconnect], timeout: 60)
         endif
     elif has_cocoa
