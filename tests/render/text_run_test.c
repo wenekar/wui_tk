@@ -1333,6 +1333,23 @@ static int case_gpu_build(void) {
     }
     wui_tk_gpu_build_commit(&b);
 
+    /* A run can grow the instance stream while the previous command is
+     * still open. Both runs must remain in order in that command. */
+    char long_run[600];
+    memset(long_run, 'H', sizeof(long_run));
+    assert(wui_tk_scene_add_text_run_px(&scene, wui_tk_rect2i_make(0, 80, 8192, 40),
+                                        wui_tk_str_from(long_run, sizeof(long_run)), &st) == WUI_TK_OK);
+    assert(wui_tk_gpu_build_frame(&b, &frame, wui_tk_vec2i_make(8192, CANVAS_H)));
+    assert(b.n_cmds == 1u && b.cmds[0].start == 0u && b.cmds[0].count == 604u);
+    assert(b.cmds[0].mode_mask == WUI_TK_GPU_CMD_MODE_ALPHA);
+    assert(b.streams[WUI_TK_GPU_ST_UI].n == b.cmds[0].count);
+    in = (const struct wui_tk_gpu_glyph_inst *)(const void *)b.streams[WUI_TK_GPU_ST_UI].data;
+    assert(in[3].rect[1] < in[4].rect[1]);
+    for (uint32_t i = 5; i < b.cmds[0].count; i++) {
+        assert(in[i - 1].rect[0] < in[i].rect[0]);
+    }
+    wui_tk_gpu_build_commit(&b);
+
     wui_tk_gpu_build_release(&b);
     wui_tk_scene_destroy(&narrow);
     wui_tk_scene_destroy(&clipped);

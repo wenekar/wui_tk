@@ -2781,6 +2781,24 @@ static void scene_text(
     }
 }
 
+/* The pending instances start at the stream cursor. Opening the command
+ * before advancing the cursor preserves batching with the preceding run. */
+static bool commit_run_glyphs(
+    struct wui_tk_gpu_build *b, uint8_t kind, wui_tk_rect2i scissor,
+    uint32_t end, uint16_t mask) {
+    struct wui_tk_gpu_cmd *cmd = cmd_open(
+        b, (enum wui_tk_gpu_cmd_kind)kind, WUI_TK_GPU_ST_UI, scissor, 0,
+        WUI_TK_GPU_BLEND_PREMUL);
+    if (!cmd) {
+        return false;
+    }
+    struct wui_tk_gpu_stream *stream = &b->streams[WUI_TK_GPU_ST_UI];
+    cmd->count += end - stream->n;
+    cmd->mode_mask |= mask;
+    stream->n = end;
+    return true;
+}
+
 /* Shapes the pixel-space text run op with the role-based font system of fonts and emits a
  * glyph instance per visible glyph. Use paint to reject glyphs outside the repaint and clip
  * for the scissor. The caller restricts drawing to the actual damage rectangles. Copy glyph
@@ -2814,40 +2832,6 @@ static void scene_text_run(
     const uint32_t atlas_w = layout.atlas.width;
     const uint32_t atlas_h = layout.atlas.height;
 
-    int64_t min_x = INT64_MAX, min_y = INT64_MAX;
-    int64_t max_x = INT64_MIN, max_y = INT64_MIN;
-    uint32_t vis_count = 0u;
-    for (uint32_t i = 0u; i < layout.glyph_count; i++) {
-        const wui_tk_font_run_glyph *g = &layout.glyphs[i];
-        if (g->width == 0u || g->height == 0u ||
-            (uint32_t)g->atlas_x + g->width > atlas_w ||
-            (uint32_t)g->atlas_y + g->height > atlas_h) {
-            continue;
-        }
-        int64_t gx = ox + g->x;
-        int64_t gy = oy + g->y;
-        int64_t gx1 = gx + g->width;
-        int64_t gy1 = gy + g->height;
-        if (gx >= eff_x1 || gy >= eff_y1 || gx1 <= eff_x0 || gy1 <= eff_y0) {
-            continue;
-        }
-        if (gx < min_x) min_x = gx;
-        if (gy < min_y) min_y = gy;
-        if (gx1 > max_x) max_x = gx1;
-        if (gy1 > max_y) max_y = gy1;
-        vis_count++;
-    }
-    if (vis_count == 0u) {
-        return;
-    }
-    if (!stream_reserve(b, WUI_TK_GPU_ST_UI, vis_count)) {
-        return;
-    }
-    wui_tk_rect2i run_bounds = {
-        wui_tk_sat_i32(min_x), wui_tk_sat_i32(min_y),
-        wui_tk_sat_i32(max_x - min_x), wui_tk_sat_i32(max_y - min_y)
-    };
-    const wui_tk_rect2i scissor = choose_scissor(b, run_bounds, clip, canvas_rect);
     float color[4];
     gpu_color_lut(wui_tk_color_to_argb32(info.color), 1.0f, color);
 
@@ -2856,11 +2840,11 @@ static void scene_text_run(
                              ((uint64_t)SPACE_PROP << 56) ^ UINT64_C(0xA5A5A5A5);
 
     struct wui_tk_gpu_stream *ui_s = &b->streams[WUI_TK_GPU_ST_UI];
-    struct wui_tk_gpu_glyph_inst *base = (struct wui_tk_gpu_glyph_inst *)(void *)ui_s->data;
-    struct wui_tk_gpu_glyph_inst *out = base + ui_s->n;
-    struct wui_tk_gpu_cmd *active_cmd = NULL;
-    uint8_t active_kind = 255u;
-    uint32_t pending_cnt = 0u;
+    wui_tk_rect2i scissor = canvas_rect;
+    const int32_t right = clip.x + clip.width;
+    const int32_t bottom = clip.y + clip.height;
+    uint8_t active_kind = WUI_TK_GPU_CMD_GLYPH;
+    uint32_t end = ui_s->n;
     uint16_t pending_mask = 0u;
 
     for (uint32_t i = 0u; i < layout.glyph_count; i++) {
@@ -2883,31 +2867,27 @@ static void scene_text_run(
         if (hit) {
             e = *hit;
         } else if (!atlas_add_prop_glyph(b, id, cache_key, &layout.atlas, g, &e)) {
-            if (active_cmd) {
-                active_cmd->count += pending_cnt;
-                active_cmd->mode_mask |= pending_mask;
-            }
-            ui_s->n = (uint32_t)(out - base);
             return;
         }
         bool subpx = (e.kind == KIND_SUBPX);
         uint8_t kind = (uint8_t)(subpx ? WUI_TK_GPU_CMD_SUBPX : WUI_TK_GPU_CMD_GLYPH);
         if (kind != active_kind) {
-            if (active_cmd) {
-                active_cmd->count += pending_cnt;
-                active_cmd->mode_mask |= pending_mask;
-                pending_cnt = 0u;
-                pending_mask = 0u;
-            }
-            ui_s->n = (uint32_t)(out - base);
-            active_cmd = cmd_open(
-                b, (enum wui_tk_gpu_cmd_kind)kind, WUI_TK_GPU_ST_UI, scissor, 0,
-                WUI_TK_GPU_BLEND_PREMUL);
-            if (!active_cmd) {
+            if (pending_mask && !commit_run_glyphs(b, active_kind, scissor, end, pending_mask)) {
                 return;
             }
             active_kind = kind;
+            pending_mask = 0;
+            scissor = canvas_rect;
         }
+        if (gx < clip.x || gy < clip.y || gx + g->width > right || gy + g->height > bottom) {
+            scissor = clip;
+        }
+        if (WUI_TK_EXPECT(end == ui_s->cap, 0) &&
+            !stream_reserve(b, WUI_TK_GPU_ST_UI, end - ui_s->n + 1u)) {
+            return;
+        }
+        struct wui_tk_gpu_glyph_inst *out =
+            (struct wui_tk_gpu_glyph_inst *)(void *)ui_s->data + end++;
         out->rect[0] = (float)gx;
         out->rect[1] = (float)gy;
         out->rect[2] = (float)e.w;
@@ -2920,32 +2900,18 @@ static void scene_text_run(
             white_of(color[3], out->color);
             out->mode = WUI_TK_GPU_MODE_COLOR;
             pending_mask |= WUI_TK_GPU_CMD_MODE_COLOR;
-        } else if (subpx) {
-            out->color[0] = color[0];
-            out->color[1] = color[1];
-            out->color[2] = color[2];
-            out->color[3] = color[3];
-            out->mode = WUI_TK_GPU_MODE_SUBPX;
-            pending_mask |= WUI_TK_GPU_CMD_MODE_SUBPX;
         } else {
-            out->color[0] = color[0];
-            out->color[1] = color[1];
-            out->color[2] = color[2];
-            out->color[3] = color[3];
-            out->mode = WUI_TK_GPU_MODE_ALPHA;
-            pending_mask |= WUI_TK_GPU_CMD_MODE_ALPHA;
+            memcpy(out->color, color, sizeof(out->color));
+            out->mode = subpx ? WUI_TK_GPU_MODE_SUBPX : WUI_TK_GPU_MODE_ALPHA;
+            pending_mask |= subpx ? WUI_TK_GPU_CMD_MODE_SUBPX : WUI_TK_GPU_CMD_MODE_ALPHA;
         }
         out->blend = WUI_TK_GPU_BLEND_PREMUL;
         out->pad[0] = 0u;
         out->pad[1] = 0u;
-        out++;
-        pending_cnt++;
     }
-    if (active_cmd) {
-        active_cmd->count += pending_cnt;
-        active_cmd->mode_mask |= pending_mask;
+    if (pending_mask) {
+        commit_run_glyphs(b, active_kind, scissor, end, pending_mask);
     }
-    ui_s->n = (uint32_t)(out - base);
 }
 
 static bool op_outside_clip(
