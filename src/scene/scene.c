@@ -1694,27 +1694,6 @@ static const struct wui_tk_scene_text_run *px_text_run_record(
     return r;
 }
 
-/* The builder has already validated this record. Hash the style and
- * contents once, independent of their offsets in the scene buffer. */
-static inline uint64_t px_hash_text_run(uint64_t h, const wui_tk_scene *s,
-                                        const wui_tk_scene_op *op,
-                                        const struct wui_tk_scene_text_run *r) {
-    uint64_t header = (uint64_t)op->kind | ((uint64_t)r->italic << 8) |
-                      ((uint64_t)r->weight << 16) | ((uint64_t)op->font_role << 32);
-    const float metrics[] = {
-        op->param0, op->param2, op->param1, r->center_y_offset_px,
-    };
-    h = px_hash_u64(h, header);
-    h = px_hash_bytes(h, &op->bounds_px, sizeof(op->bounds_px));
-    h = px_hash_bytes(h, &op->color0, sizeof(op->color0));
-    h = px_hash_bytes(h, metrics, sizeof(metrics));
-    h = px_hash_u64(h, (uint64_t)r->family_len << 32 | op->data_count);
-    if (r->family_len) {
-        h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
-    }
-    return px_hash_bytes(h, s->text_buf + r->text_offset, op->data_count);
-}
-
 static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene_op *op) {
     uint64_t hdr = (uint64_t)op->kind |
                    ((uint64_t)op->opacity << 8) |
@@ -1783,6 +1762,24 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
     return h;
 }
 
+/* Link a contiguous group after the scope's previous operation. Child scopes
+ * can occupy the intervening keys. */
+static inline void px_link_keys(wui_tk_scene *s, wui_tk_scene_scope *sc, int32_t first) {
+    wui_tk_scene_frame *frame = &s->scope_stack[s->scope_depth - 1u];
+    if (sc->key_count) {
+        s->op_keys[frame->last_key].next = first;
+    } else {
+        sc->first_key = first;
+    }
+    int32_t end = (int32_t)s->op_key_count;
+    frame->last_key = end - 1;
+    s->op_keys[end - 1].next = -1;
+    sc->key_count += end - first;
+    sc->end_op = (int32_t)s->op_count;
+    s->scopes[0].end_op = sc->end_op;
+    s->scene_flags |= WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
+}
+
 static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
     wui_tk_scene_scope *sc = px_scope_current(s);
     if (!sc || s->op_key_count >= (uint32_t)INT32_MAX ||
@@ -1791,7 +1788,6 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
     s->op_count++;
-    s->scene_flags |= WUI_TK_SCENE_FLAG_HAS_PIXEL_OPS | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
     wui_tk_rect2i ink = px_op_ink(s, op);
     uint64_t h = WUI_TK_FNV1A64_BASIS;
     if (s->pixel_clip_depth > 0u) {
@@ -1799,14 +1795,7 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
         h = clip->hash;
         ink = wui_tk_rect2i_intersect(ink, clip->bounds);
     }
-    if (op->kind == WUI_TK_OP_TEXT_RUN) {
-        struct wui_tk_scene_text_run *r = &s->text_runs[op->data_offset];
-        r->op_index = s->op_count - 1u;
-        r->paint_key = px_hash_u64(h, (uint64_t)sc->children);
-        h = px_hash_text_run(h, s, op, r);
-    } else {
-        h = px_hash_op(h, s, op);
-    }
+    h = px_hash_op(h, s, op);
     if (op->kind == WUI_TK_OP_PUSH_CLIP) {
         /* Descendants inherit the complete shape, including rounded corners
          * that the rectangular intersection alone cannot describe. */
@@ -1823,17 +1812,7 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
     sc->ink = wui_tk_rect2i_union(sc->ink, ink);
     int32_t key = (int32_t)s->op_key_count++;
     s->op_keys[key] = (wui_tk_scene_op_key){ .hash = h, .ink = ink, .next = -1 };
-    wui_tk_scene_frame *frame = &s->scope_stack[s->scope_depth - 1u];
-    if (sc->key_count++ > 0) {
-        s->op_keys[frame->last_key].next = key;
-    } else {
-        sc->first_key = key;
-    }
-    frame->last_key = key;
-    sc->end_op = (int32_t)s->op_count;
-    if (s->scope_count > 0u) {
-        s->scopes[0].end_op = (int32_t)s->op_count;
-    }
+    px_link_keys(s, sc, key);
     wui_tk_damage_add(&s->damage, ink);
     return WUI_TK_OK;
 }
@@ -2566,6 +2545,131 @@ static bool px_text_length_valid(float v, float max) {
     return isfinite(v) && v >= 0.0f && v <= max;
 }
 
+/* Both entry points validate before reserving scene storage. A scalar run
+ * can have a layout box taller than its line height and can wrap. */
+static wui_tk_status px_append_text(
+    wui_tk_scene *s, const wui_tk_scene_text_batch *batch,
+    float line_height, float wrap_width, float center_y_offset) {
+    size_t family_len = batch->family ? strlen(batch->family) : 0u;
+    uint32_t family_offset = s->text_len;
+    size_t extra = family_len;
+    if (family_len && s->text_run_count) {
+        const struct wui_tk_scene_text_run *prev = &s->text_runs[s->text_run_count - 1u];
+        if (family_len == prev->family_len &&
+            memcmp(s->text_buf + prev->family_offset, batch->family, family_len) == 0) {
+            family_offset = prev->family_offset;
+            extra = 0u;
+        }
+    }
+    uint32_t count = (uint32_t)batch->count;
+    size_t bytes = batch->text.len;
+    if (bytes > UINT32_MAX - s->text_len || extra > UINT32_MAX - s->text_len - bytes ||
+        count > UINT32_MAX - s->text_run_count || s->op_count > (uint32_t)INT32_MAX - count ||
+        s->op_key_count > (uint32_t)INT32_MAX - count ||
+        !WUI_TK_GROW(s->text_buf, s->text_cap, s->text_len + (uint32_t)(bytes + extra)) ||
+        !WUI_TK_GROW(s->text_runs, s->text_run_cap, s->text_run_count + count) ||
+        !WUI_TK_GROW(s->ops, s->op_cap, s->op_count + count) ||
+        !WUI_TK_GROW(s->op_keys, s->op_key_cap, s->op_key_count + count)) {
+        s->overflow = 1u;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    wui_tk_scene_scope *sc = px_scope_current(s);
+    if (!sc) {
+        s->overflow = 1u;
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+
+    if (extra) memcpy(s->text_buf + s->text_len, batch->family, extra);
+    uint32_t text_offset = s->text_len + (uint32_t)extra;
+    memcpy(s->text_buf + text_offset, batch->text.data, bytes);
+    s->text_len = text_offset + (uint32_t)bytes;
+
+    const struct wui_tk_scene_pixel_clip *clip =
+        s->pixel_clip_depth ? &s->pixel_clips[s->pixel_clip_depth - 1u] : NULL;
+    uint64_t seed = clip ? clip->hash : WUI_TK_FNV1A64_BASIS;
+    uint64_t paint_key = px_hash_u64(seed, (uint64_t)sc->children);
+    const float metrics[] = { batch->size_px, line_height, wrap_width, center_y_offset };
+    seed = px_hash_bytes(seed, metrics, sizeof(metrics));
+    seed = px_hash_u64(seed, family_len);
+    if (family_len) seed = px_hash_bytes(seed, s->text_buf + family_offset, family_len);
+
+    /* A background covering the clip already accounts for all the ink. */
+    bool covered = count > 1u && clip && s->damage.count > 0 &&
+        wui_tk_rect2i_eq(wui_tk_rect2i_intersect(s->damage.rects[0], clip->bounds), clip->bounds);
+    int32_t padding = (int32_t)ceilf(batch->size_px);
+    uint32_t op = s->op_count, run = s->text_run_count;
+    int32_t first = (int32_t)s->op_key_count, key = first;
+    uint64_t hash = sc->hash;
+    wui_tk_rect2i area = sc->ink;
+    for (uint32_t i = 0; i < count; ++i) {
+        const wui_tk_scene_text_span *span = &batch->spans[i];
+        if (!span->color.a || !span->text_len || span->width <= 0) continue;
+        wui_tk_rect2i bounds = { span->x, span->y, span->width, batch->line_height_px };
+        bounds = wui_tk_rect2i_translate(bounds, batch->offset);
+        bounds = wui_tk_rect2i_translate(bounds, s->scope_origin);
+        s->ops[op] = (wui_tk_scene_op){
+            .kind = WUI_TK_OP_TEXT_RUN, .blend = WUI_TK_BLEND_PREMUL,
+            .flags = WUI_TK_OP_FLAG_PIXEL_COORDS | (wrap_width > 0.0f ? WUI_TK_OP_FLAG_TEXT_WRAP : 0),
+            .bounds_px = bounds, .bounds = px_rect2i_to_rect2f(bounds),
+            .color0 = span->color, .color1 = span->color,
+            .opacity = span->color.a, .font_role = span->role,
+            .param0 = batch->size_px, .param1 = wrap_width, .param2 = line_height,
+            .data_offset = run, .data_count = span->text_len,
+        };
+        s->text_runs[run++] = (struct wui_tk_scene_text_run){
+            .family_offset = family_offset, .family_len = (uint32_t)family_len,
+            .text_offset = text_offset + span->text_offset, .op_index = op++,
+            .weight = span->weight, .italic = span->italic, .center_y_offset_px = center_y_offset,
+            .paint_key = paint_key,
+        };
+        wui_tk_rect2i ink = wui_tk_rect2i_inset(bounds, -padding);
+        if (clip) ink = wui_tk_rect2i_intersect(ink, clip->bounds);
+        uint64_t header = (uint64_t)WUI_TK_OP_TEXT_RUN | ((uint64_t)span->italic << 8) |
+                          ((uint64_t)span->weight << 16) | ((uint64_t)span->role << 32);
+        uint64_t h = px_hash_u64(seed, header);
+        h = px_hash_bytes(h, &bounds, sizeof(bounds));
+        h = px_hash_bytes(h, &span->color, sizeof(span->color));
+        h = px_hash_u64(h, span->text_len);
+        h = px_hash_bytes(h, batch->text.data + span->text_offset, span->text_len);
+        h = px_hash_u64(h, (uint64_t)sc->children);
+        hash = px_hash_u64(hash, h);
+        area = wui_tk_rect2i_union(area, ink);
+        s->op_keys[key] = (wui_tk_scene_op_key){ .hash = h, .ink = ink, .next = key + 1 };
+        ++key;
+        if (!covered) wui_tk_damage_add(&s->damage, ink);
+    }
+    s->op_count = op;
+    s->text_run_count = run;
+    s->op_key_count = (uint32_t)key;
+    sc->hash = hash;
+    sc->ink = area;
+    px_link_keys(s, sc, first);
+    return WUI_TK_OK;
+}
+
+wui_tk_status wui_tk_scene_add_text_spans_px(
+    wui_tk_scene *s, const wui_tk_scene_text_batch *batch) {
+    if (!s || !batch || (!batch->spans && batch->count) || batch->count > INT32_MAX ||
+        (!batch->text.data && batch->text.len) || batch->text.len > UINT32_MAX ||
+        !(batch->size_px > 0.0f && batch->size_px <= WUI_TK_SCENE_TEXT_MAX_SIZE_PX) ||
+        batch->line_height_px <= 0 || batch->line_height_px > 16 * (int)WUI_TK_SCENE_TEXT_MAX_SIZE_PX) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    if (s->overflow) return WUI_TK_ERR_OVERFLOW;
+    bool visible = false;
+    for (size_t i = 0; i < batch->count; ++i) {
+        const wui_tk_scene_text_span *span = &batch->spans[i];
+        if (span->role >= WUI_TK_FONT_ROLE_COUNT || span->weight > 1000u ||
+            span->text_offset > batch->text.len ||
+            span->text_len > batch->text.len - span->text_offset) {
+            return WUI_TK_ERR_INVALID_ARG;
+        }
+        visible |= span->color.a && span->text_len && span->width > 0;
+    }
+    if (!visible) return WUI_TK_OK;
+    return px_append_text(s, batch, (float)batch->line_height_px, 0.0f, 0.0f);
+}
+
 wui_tk_status wui_tk_scene_add_text_run_px_aligned(
     wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
     const wui_tk_scene_text_style *style, float center_y_offset_px) {
@@ -2585,60 +2689,20 @@ wui_tk_status wui_tk_scene_add_text_run_px_aligned(
     if (utf8.len == 0u || st->color.a == 0u || wui_tk_rect2i_is_empty(bounds)) {
         return WUI_TK_OK;
     }
-    size_t family_len = st->family ? strlen(st->family) : 0u;
-    if (scene->text_run_count == UINT32_MAX || utf8.len > (size_t)UINT32_MAX) {
+    if (utf8.len > UINT32_MAX) {
         scene->overflow = 1u;
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    uint32_t family_offset = scene->text_len;
-    size_t extra = family_len;
-    if (family_len && scene->text_run_count > 0u) {
-        const struct wui_tk_scene_text_run *prev = &scene->text_runs[scene->text_run_count - 1u];
-        if (family_len == prev->family_len &&
-            memcmp(scene->text_buf + prev->family_offset, st->family, family_len) == 0) {
-            family_offset = prev->family_offset;
-            extra = 0u;
-        }
-    }
-    if (extra > (size_t)UINT32_MAX - utf8.len ||
-        utf8.len + extra > (size_t)(UINT32_MAX - scene->text_len) ||
-        !WUI_TK_GROW(scene->text_buf, scene->text_cap, scene->text_len + (uint32_t)(utf8.len + extra)) ||
-        !WUI_TK_GROW(scene->text_runs, scene->text_run_cap, scene->text_run_count + 1u)) {
-        scene->overflow = 1u;
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    wui_tk_scene_op *op = px_alloc_op(scene, WUI_TK_OP_TEXT_RUN, bounds);
-    if (!op) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    struct wui_tk_scene_text_run *r = &scene->text_runs[scene->text_run_count];
-    *r = (struct wui_tk_scene_text_run){
-        .family_offset = family_offset,
-        .family_len = (uint32_t)family_len,
-        .weight = (uint16_t)st->weight,
-        .center_y_offset_px = center_y_offset_px,
-        .italic = st->italic,
+    wui_tk_scene_text_span span = {
+        .x = bounds.x, .y = bounds.y, .width = bounds.width,
+        .text_len = (uint32_t)utf8.len, .color = st->color,
+        .weight = (uint16_t)st->weight, .role = (uint8_t)st->role, .italic = st->italic,
     };
-    if (extra) {
-        memcpy(scene->text_buf + scene->text_len, st->family, extra);
-    }
-    r->text_offset = scene->text_len + (uint32_t)extra;
-    memcpy(scene->text_buf + r->text_offset, utf8.data, utf8.len);
-    scene->text_len = r->text_offset + (uint32_t)utf8.len;
-
-    op->color0 = st->color;
-    op->color1 = st->color;
-    op->opacity = st->color.a;
-    op->font_role = (uint8_t)st->role;
-    op->param0 = st->size_px;
-    op->param1 = st->wrap_width_px;
-    op->param2 = st->line_height_px;
-    if (st->wrap_width_px > 0.0f) {
-        op->flags |= WUI_TK_OP_FLAG_TEXT_WRAP;
-    }
-    op->data_offset = scene->text_run_count++;
-    op->data_count = (uint32_t)utf8.len;
-    return px_commit_op(scene, op);
+    wui_tk_scene_text_batch batch = {
+        .spans = &span, .count = 1u, .text = utf8,
+        .family = st->family, .size_px = st->size_px, .line_height_px = bounds.height,
+    };
+    return px_append_text(scene, &batch, st->line_height_px, st->wrap_width_px, center_y_offset_px);
 }
 
 wui_tk_status wui_tk_scene_add_text_run_px(

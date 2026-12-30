@@ -690,6 +690,80 @@ static uint64_t text_run_hash(wui_tk_scene *s, const char *text,
     return s->scopes[1].hash;
 }
 
+static void scene_text_batch_test(void) {
+    char bytes[] = "redblue";
+    char family[] = "monospace";
+    wui_tk_scene_text_span spans[] = {
+        { .width = 20, .text_offset = 3, .text_len = 4, .color = argb(0xff1010eeu),
+          .weight = 700, .role = WUI_TK_FONT_MONO_BOLD },
+        { .width = 20, .text_len = 3 },
+        { .x = 20, .y = 2, .width = 18, .text_len = 3, .color = argb(0xffee1010u),
+          .weight = 400, .role = WUI_TK_FONT_MONO, .italic = true },
+    };
+    wui_tk_scene_text_batch batch = {
+        .spans = spans, .count = 3, .text = wui_tk_cstr(bytes), .family = family,
+        .offset = { 8, -3 }, .size_px = 13.5f, .line_height_px = 19,
+    };
+    wui_tk_scene s = {0}, reference = {0};
+    spans[2].text_offset = UINT32_MAX;
+    assert(wui_tk_scene_add_text_spans_px(&s, &batch) == WUI_TK_ERR_INVALID_ARG);
+    assert(!s.op_count && !s.text_len && !s.scope_count && !s.overflow);
+    spans[2].text_offset = 0;
+    spans[2].weight = 1001;
+    assert(wui_tk_scene_add_text_spans_px(&s, &batch) == WUI_TK_ERR_INVALID_ARG);
+    spans[2].weight = 400;
+    batch.count = SIZE_MAX;
+    assert(wui_tk_scene_add_text_spans_px(&s, &batch) == WUI_TK_ERR_INVALID_ARG);
+    batch.count = 0;
+    assert(wui_tk_scene_add_text_spans_px(&s, &batch) == WUI_TK_OK && !s.scope_count);
+    batch.count = 3;
+    for (int pass = 0; pass < 2; ++pass) {
+        wui_tk_scene *dst = pass ? &reference : &s;
+        assert(wui_tk_scene_begin_node(dst, &s, (wui_tk_vec2i){ 5, 9 }) == WUI_TK_OK);
+        assert(wui_tk_scene_push_clip_px(dst, r_at(0, 0, 100, 28)) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_part(dst, 1u) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(dst, r_at(0, 0, 100, 28), argb(0xff010203u)) == WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(dst) == WUI_TK_OK);
+        if (!pass) {
+            assert(wui_tk_scene_add_text_spans_px(dst, &batch) == WUI_TK_OK);
+        } else {
+            for (size_t i = 0; i < batch.count; ++i) {
+                const wui_tk_scene_text_span *p = &spans[i];
+                wui_tk_scene_text_style style = {
+                    .family = family, .size_px = batch.size_px, .line_height_px = 19,
+                    .role = (wui_tk_font_role)p->role, .weight = p->weight,
+                    .color = p->color, .italic = p->italic,
+                };
+                assert(wui_tk_scene_add_text_run_px(dst, r_at(p->x + 8, p->y - 3, p->width, 19),
+                    wui_tk_str_from(bytes + p->text_offset, p->text_len), &style) == WUI_TK_OK);
+            }
+        }
+        assert(wui_tk_scene_pop_clip_px(dst) == WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(dst) == WUI_TK_OK);
+        assert(wui_tk_scene_is_valid(dst));
+    }
+    memset(bytes, 0, sizeof(bytes));
+    memset(family, 0, sizeof(family));
+    assert(s.text_run_count == 2 && s.op_count == 5);
+    assert(wui_tk_str_eq(wui_tk_scene_op_text(&s, &s.ops[2]), WUI_TK_LIT("blue")));
+    assert(wui_tk_str_eq(wui_tk_scene_op_text(&s, &s.ops[3]), WUI_TK_LIT("red")));
+    assert(s.op_key_count == reference.op_key_count && s.scope_count == reference.scope_count);
+    assert(s.damage.count == reference.damage.count && s.damage.flags == reference.damage.flags);
+    for (int i = 0; i < s.damage.count; ++i)
+        assert(wui_tk_rect2i_eq(s.damage.rects[i], reference.damage.rects[i]));
+    for (uint32_t i = 0; i < s.op_key_count; ++i) {
+        assert(s.op_keys[i].hash == reference.op_keys[i].hash);
+        assert(s.op_keys[i].next == reference.op_keys[i].next);
+        assert(wui_tk_rect2i_eq(s.op_keys[i].ink, reference.op_keys[i].ink));
+    }
+    for (uint32_t i = 0; i < s.scope_count; ++i) {
+        assert(s.scopes[i].hash == reference.scopes[i].hash);
+        assert(s.scopes[i].key_count == reference.scopes[i].key_count);
+    }
+    wui_tk_scene_destroy(&reference);
+    wui_tk_scene_destroy(&s);
+}
+
 static void scene_text_run_test(void) {
     wui_tk_scene s = {0};
     const wui_tk_scene_text_style base = {
@@ -1292,6 +1366,7 @@ int main(void) {
     scene_px_misc_ops_test();
     scene_px_circle_and_ripple_test();
     scene_text_run_test();
+    scene_text_batch_test();
     scene_gpu_image_px_test();
     printf("PASS: scene_px tests\n");
     return 0;

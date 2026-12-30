@@ -226,6 +226,31 @@ typedef struct wui_tk_scene_text_style {
     wui_tk_color color;
 } wui_tk_scene_text_style;
 
+/* One unwrapped run in a batch. The byte range addresses the batch's UTF-8
+ * string. The font role, weight, italic flag, and color follow the rules of
+ * wui_tk_scene_text_style. */
+typedef struct wui_tk_scene_text_span {
+    int32_t x, y, width;
+    uint32_t text_offset, text_len;
+    wui_tk_color color;
+    uint16_t weight;
+    uint8_t role;
+    bool italic;
+} wui_tk_scene_text_span;
+
+/* Positioned text spans with a common family and metrics in physical pixels.
+ * Each span starts at offset + (x, y) in the current node. The line height
+ * also sets the height of every span's layout box. */
+typedef struct wui_tk_scene_text_batch {
+    const wui_tk_scene_text_span *spans;
+    size_t count;
+    wui_tk_str text;
+    const char *family;
+    wui_tk_vec2i offset;
+    float size_px;
+    int32_t line_height_px;
+} wui_tk_scene_text_batch;
+
 /* Monospace cell-grid text run flags for WUI_TK_OP_GRID_TEXT. */
 typedef enum wui_tk_grid_text_flag {
     WUI_TK_GRID_TEXT_PLAIN = 0,
@@ -857,6 +882,18 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_grid_slot_px(
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_text_run_px(
     wui_tk_scene *scene, wui_tk_rect2i bounds, wui_tk_str utf8,
     const wui_tk_scene_text_style *style);
+
+/* Appends the spans in order, copying the text and family once. Empty
+ * ranges, nonpositive widths, and transparent colors record nothing. Byte
+ * ranges can overlap. The batch can include up to INT32_MAX spans and
+ * UINT32_MAX text bytes. Inputs must remain valid throughout the call.
+ * Returns WUI_TK_ERR_INVALID_ARG without recording any spans for an invalid
+ * pointer, range, font role, weight, size, or line height. The size has the
+ * same limits as wui_tk_scene_add_text_run_px(). Line height must be in
+ * [1, 32768]. Returns WUI_TK_ERR_OVERFLOW for an overflowed scene. Storage
+ * failure marks the scene overflowed and returns WUI_TK_ERR_OUT_OF_MEMORY. */
+WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_text_spans_px(
+    wui_tk_scene *scene, const wui_tk_scene_text_batch *batch);
 
 /* Appends a pixel-space draw of image into dst (in current scope coordinates), sampled
  * bilinearly when linear_filter is true and with the nearest texel otherwise. uv is the
