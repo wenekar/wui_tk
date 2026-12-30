@@ -265,6 +265,7 @@ static inline bool px_uniform(const uint32_t *dst, int32_t n) {
     if (n <= 1) {
         return true;
     }
+#if defined(WUI_TK_KERNEL_NEON)
     uint32_t c = dst[0];
     if (n <= 8) {
         uint64_t c64 = ((uint64_t)c << 32) | c;
@@ -280,10 +281,9 @@ static inline bool px_uniform(const uint32_t *dst, int32_t n) {
         }
         return diff == 0u;
     }
-#if defined(WUI_TK_KERNEL_NEON)
     int32_t i = 0;
     uint32x4_t ref = vdupq_n_u32(c);
-    for (; i + 16 <= n; i += 16) {
+    for (; i <= n - 16; i += 16) {
         uint32x4_t d0 = vorrq_u32(
             veorq_u32(vld1q_u32(dst + i), ref), veorq_u32(vld1q_u32(dst + i + 4), ref));
         uint32x4_t d1 = vorrq_u32(
@@ -292,7 +292,7 @@ static inline bool px_uniform(const uint32_t *dst, int32_t n) {
             return false;
         }
     }
-    for (; i + 4 <= n; i += 4) {
+    for (; i <= n - 4; i += 4) {
         if (vmaxvq_u32(veorq_u32(vld1q_u32(dst + i), ref)) != 0u) {
             return false;
         }
@@ -304,12 +304,9 @@ static inline bool px_uniform(const uint32_t *dst, int32_t n) {
     }
     return true;
 #else
-    for (int32_t i = 1; i < n; i++) {
-        if (dst[i] != c) {
-            return false;
-        }
-    }
-    return true;
+    /* Equal overlapping spans mean every pair of neighbors matches.
+     * The system comparison can inspect several pixels per instruction. */
+    return memcmp(dst, dst + 1, (size_t)(n - 1) * sizeof(*dst)) == 0;
 #endif
 }
 
