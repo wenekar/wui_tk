@@ -202,6 +202,7 @@ struct wui_tk_gpu_build {
     struct wui_tk_decor_cache *decor;
     struct wui_tk_gpu_row_cache *row_cache;
     struct wui_tk_gpu_row_cache *slot_row_caches;
+    uint64_t last_grid_frame;
     uint32_t slot_row_cache_count;
     struct wui_tk_gpu_ui_cache *ui_cache;
 #endif

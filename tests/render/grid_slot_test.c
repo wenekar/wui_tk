@@ -572,11 +572,27 @@ static void test_ui_cache_hit_and_invalidation(
         .grid_slots = &gv,
         .grid_slot_count = 1u,
     };
+    /* A scissored build omits the grid and cannot seed a complete UI replay. */
+    wui_tk_damage corner = {0};
+    wui_tk_damage_add(&corner, wui_tk_rect2i_make(1, 1, 2, 2));
+    cached.region = &corner;
+    assert(wui_tk_gpu_build_frame(&cached, &frame, wui_tk_vec2i_make(W, H)));
+    assert(!cached.ui_cache && !cached.streams[WUI_TK_GPU_ST_BG].n);
+    wui_tk_gpu_build_commit(&cached);
+    cached.region = NULL;
     assert(wui_tk_gpu_build_frame(&cached, &frame, wui_tk_vec2i_make(W, H)));
     wui_tk_gpu_build_commit(&cached);
     assert(cached.ui_cache != NULL);
     assert(wui_tk_gpu_build_frame(&fresh, &frame, wui_tk_vec2i_make(W, H)));
     assert_builds_equal(&cached, &fresh, true);
+
+    /* A cached full build must also leave an undamaged slot untouched. */
+    cached.region = &corner;
+    test_grid_reset_counts(&g0);
+    assert(wui_tk_gpu_build_frame(&cached, &frame, wui_tk_vec2i_make(W, H)));
+    assert(!g0.read_calls && !cached.streams[WUI_TK_GPU_ST_BG].n);
+    wui_tk_gpu_build_commit(&cached);
+    cached.region = NULL;
 
     /* Static UI cache hit with slot scroll must update slot rows and match a fresh build. */
     frame.repaint = false;

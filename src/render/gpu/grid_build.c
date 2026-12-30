@@ -351,6 +351,13 @@ static void cmd_stream_range(
 #endif
 
 static void begin_build(struct wui_tk_gpu_build *b) {
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    /* Every grid emits a background fill. UI-only frames leave all four grid
+     * streams intact, so their previous owner can still swap them back. */
+    if (b->streams[WUI_TK_GPU_ST_BG].n) {
+        b->last_grid_frame = b->frame - 1u;
+    }
+#endif
     for (int i = 0; i < WUI_TK_GPU_ST_COUNT; i++) {
         b->streams[i].n = 0u;
     }
@@ -1472,7 +1479,7 @@ static bool build_grid(
     };
 
     struct wui_tk_gpu_row_cache *rc = b->row_cache;
-    bool use_cache = rc && rc->valid && !repaint && rc->prev_frame + 1u == b->frame &&
+    bool use_cache = rc && rc->valid && !repaint && rc->prev_frame == b->last_grid_frame &&
                      gpu_row_cache_key_eq(&rc->key, &cur_key);
     if (use_cache) {
         for (int s = 0; s < 4; s++) {
@@ -1798,7 +1805,7 @@ static bool build_grid_slot(
         }
     }
     bool swap_match = rc && swapped_mask == rc->prev_swapped_mask &&
-                      (swapped_mask == 0u || rc->prev_frame + 1u == b->frame);
+                      (swapped_mask == 0u || rc->prev_frame == b->last_grid_frame);
     bool use_cache = rc && rc->valid && !repaint && swap_match &&
                      gpu_row_cache_key_eq(&rc->key, &cur_key);
     for (int s = 0; s < 4; s++) {
@@ -4140,7 +4147,7 @@ static bool build_frame(
         /* Restrict compiled UI caching to embedded grid-slot frames so single-grid
          * callers and text-run parity fixtures (which redirect baked glyphs in place
          * via shape_epoch without bumping wui_tk_font_get_epoch) are unaffected. */
-        bool cacheable = frame->grid_slot_count > 0u &&
+        bool cacheable = !b->region && frame->grid_slot_count > 0u &&
                          scene->scope_count > 0u &&
                          scene->instance_count == 0u &&
                          b->streams[WUI_TK_GPU_ST_UI].n == 0u &&
