@@ -24,7 +24,8 @@
 
 #define LAYOUT_EPSILON 0.01f
 #define LAYOUT_INLINE_CAP 128u
-/* Available extent that the children of a scroll container receive on its growth axis. */
+/* Available extent that the children of a scroll container receive on its growth axis, and
+   available width of a child that sizes to its max-content width. */
 #define LAYOUT_UNBOUNDED ((float)INT32_MAX)
 
 typedef enum flex_kind {
@@ -327,6 +328,9 @@ static WUI_TK_LAYOUT_NOINLINE flex_axis axis_sizing_slow(
                      max_v.unit != WUI_TK_CSS_UNIT_NONE &&
                      (definite || max_v.unit != WUI_TK_CSS_UNIT_PERCENT))
         ? wui_tk_css_value_resolve(max_v, basis, (float)INT32_MAX, scale) : (float)INT32_MAX;
+    if (axis == 0 && min_v.unit == WUI_TK_CSS_UNIT_MAX_CONTENT) {
+        out.min = widget->impl.max_content_width;
+    }
     out.min = fmaxf(0.0f, out.min);
     out.max = fmaxf(out.min, max_lim);
     out = axis_weighted(out, style);
@@ -346,9 +350,15 @@ static WUI_TK_LAYOUT_NOINLINE flex_axis axis_sizing_slow(
         out.kind = FLEX_FIT;
         return out;
     }
+    if (axis == 0 && val.unit == WUI_TK_CSS_UNIT_MAX_CONTENT) {
+        out.kind = FLEX_FIXED;
+        out.value = fminf(out.max, fmaxf(out.min, widget->impl.max_content_width));
+        return out;
+    }
     if (val.unit != WUI_TK_CSS_UNIT_AUTO &&
         val.unit != WUI_TK_CSS_UNIT_NONE &&
-        val.unit != WUI_TK_CSS_UNIT_GROW) {
+        val.unit != WUI_TK_CSS_UNIT_GROW &&
+        val.unit != WUI_TK_CSS_UNIT_MAX_CONTENT) {
         float size = wui_tk_css_value_resolve(val, basis, 0.0f, scale);
         out.kind = FLEX_FIXED;
         out.value = fminf(out.max, fmaxf(out.min, size));
@@ -1269,7 +1279,8 @@ static void collect_node(
         }
         layout_node *entry = &pass->nodes[slot];
         entry->margin = child_margin(child, inner);
-        if (!stack && !child->first_child && !child->ops) {
+        bool max_content = wui_tk_widget_sizes_to_max_content(child);
+        if (!stack && !child->first_child && !child->ops && !max_content) {
             uint8_t child_scroll = widget_scroll_axes_fast(child);
             if (WUI_TK_LAYOUT_LIKELY(child_scroll == 0u)) {
                 entry->widget = child;
@@ -1291,7 +1302,7 @@ static void collect_node(
             fmaxf(0.0f, inner[0] - ((float)entry->margin.left + (float)entry->margin.right)),
             fmaxf(0.0f, inner[1] - ((float)entry->margin.top + (float)entry->margin.bottom))
         };
-        if ((growth & WUI_TK_SCROLL_AXIS_X) != 0u) {
+        if ((growth & WUI_TK_SCROLL_AXIS_X) != 0u || max_content) {
             child_available[0] = LAYOUT_UNBOUNDED;
         }
         if ((growth & WUI_TK_SCROLL_AXIS_Y) != 0u) {
@@ -1303,6 +1314,12 @@ static void collect_node(
             return;
         }
         entry = &pass->nodes[slot];
+        if (WUI_TK_LAYOUT_UNLIKELY(max_content) && measuring && child_container) {
+            /* Remeasuring at the assigned width can widen the natural size later in the pass,
+               and the placing pass starts from those sizes, so keep the width found here.
+               wui_tk_widget_measure() stores the width of the other children. */
+            child->impl.max_content_width = entry->natural[0];
+        }
         entry->out_of_flow = (stack && child->impl.placement.kind != WUI_TK_PLACE_FILL) ? 1u : 0u;
         slot++;
     }

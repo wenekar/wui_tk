@@ -574,6 +574,201 @@ static void stack_alignment_in_scroll_container_test(void) {
     }
 }
 
+static wui_tk_label *text(wui_tk_widget *parent, const char *value, const char *class_name) {
+    wui_tk_label *label = wui_tk_label_new(parent, value);
+    assert(label && wui_tk_widget_set_class(wui_tk_label_widget(label), class_name) == WUI_TK_OK);
+    return label;
+}
+
+/* A row with min-width: max-content keeps the width of its content, counting growing labels
+   and percentage limits at full length, and makes a narrower vertical list scroll
+   horizontally. Shorter rows end at the viewport, so their trailing cells stay in view, and
+   every row fills a wider list. The last row, without max-content, still shrinks to fit. */
+static void max_content_row_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".list { overflow-y: auto; align-items: stretch; padding: 2px 0; width: 120px; height: 100px; }"
+          ".wide { width: 400px; }"
+          ".item { flex-direction: row; width: grow; min-width: max-content; padding: 0 4px; gap: 2px; }"
+          ".plain { flex-direction: row; width: grow; }"
+          ".name { width: grow; min-width: 0; }"
+          ".note { max-width: 40%; }"
+          ".badge { flex-shrink: 0; }");
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *list = column(root, "list");
+    wui_tk_widget *rows[3];
+    wui_tk_label *names[3];
+    probe badges[3];
+    static const char *const values[3] = { "a long file name.txt", "short", "a long file name.txt" };
+    for (int i = 0; i < 3; i++) {
+        rows[i] = column(list, i < 2 ? "item" : "plain");
+        names[i] = text(rows[i], values[i], "name");
+        text(rows[i], "note", "note");
+        add(rows[i], &badges[i], 10, 16, "badge");
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(500, 400));
+    /* 20 and 4 cells of 8 px, the badge, two gaps, and the padding. */
+    int content = 160 + 32 + 10 + 2 * 2 + 2 * 4;
+    assert(rows[0]->bounds.width == content && rows[0]->bounds.height == 16);
+    assert(wui_tk_label_widget(names[0])->bounds.width >= 160);
+    assert(wui_tk_rect2i_end(badges[0].widget.bounds).x == content - 4);
+    assert(rows[1]->bounds.width == 120 && rows[1]->bounds.height == 16);
+    assert(wui_tk_rect2i_end(badges[1].widget.bounds).x == 120 - 4);
+    assert(rows[2]->bounds.width == 120 && rows[2]->bounds.height > 16);
+    assert(vec_eq(range_of(list), content - 120, 0));
+    assert(bar_parts(list, 0) == 2 && bar_parts(list, 1) == 0);
+
+    ui_test_wheel(&surface, 10, 10, WUI_TK_POINTER_WHEEL_DOWN, -1.0f, WUI_TK_UI_MOD_SHIFT);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_scroll_offset(list).x > 0);
+    assert(rows[1]->bounds.x == -wui_tk_widget_scroll_offset(list).x);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(wui_tk_widget_scroll_into_view(&badges[0].widget) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_rect2i_end(badges[0].widget.bounds).x == 120);
+
+    /* The width follows the text in both directions, and the offset follows the range. */
+    assert(wui_tk_label_set_text(names[0], "a long file name with a suffix.txt") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(rows[0]->bounds.width == content + 14 * 8 && rows[1]->bounds.width == 120);
+    assert(wui_tk_label_set_text(names[0], "b.txt") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(rows[0]->bounds.width == 120 && vec_eq(range_of(list), 0, 0));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0) && bar_parts(list, 0) == 0);
+
+    assert(wui_tk_label_set_text(names[0], values[0]) == WUI_TK_OK);
+    assert(wui_tk_widget_set_class(list, "list wide") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(rows[0]->bounds.width == 400 && rows[1]->bounds.width == 400);
+    assert(vec_eq(range_of(list), 0, 0));
+    assert(wui_tk_widget_set_class(list, "list") == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(rows[0]->bounds.width == content && rows[1]->bounds.width == 120);
+    finish(&surface, root, &sheet);
+}
+
+/* width: max-content fixes a child at the width of its content on either axis of a row or
+   column and in a stack: it neither stretches, grows, nor shrinks. max-width limits it, and
+   its text then wraps, while min-width: max-content overrides max-width as in CSS. */
+static void max_content_width_test(void) {
+    static const wui_tk_box_direction directions[3] = {
+        WUI_TK_BOX_ROW, WUI_TK_BOX_COLUMN, WUI_TK_BOX_STACK,
+    };
+    for (int d = 0; d < 3; d++) {
+        wui_tk_css_sheet sheet = { 0 };
+        parse(&sheet,
+              ".box { align-items: stretch; overflow: auto; width: 100px; height: 100px; }"
+              ".fixed { width: max-content; }"
+              ".capped { width: max-content; max-width: 48px; }"
+              ".floor { min-width: max-content; max-width: 48px; }");
+        wui_tk_widget *root = column(NULL, NULL);
+        wui_tk_widget *box = column(root, "box");
+        wui_tk_box_set_direction((wui_tk_box *)box->userdata, directions[d]);
+        wui_tk_widget *shorter = wui_tk_label_widget(text(box, "abcd", "fixed"));
+        wui_tk_widget *longer = wui_tk_label_widget(text(box, "abcd efgh ijkl mnop", "fixed"));
+        wui_tk_widget *capped = wui_tk_label_widget(text(box, "abcd efgh", "capped"));
+        wui_tk_widget *floored = wui_tk_label_widget(text(box, "abcd efgh", "floor"));
+        wui_tk_surface surface = { 0 };
+        show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+        assert(shorter->bounds.width == 4 * 8);
+        assert(longer->bounds.width == 19 * 8);
+        assert(capped->bounds.width == 48);
+        assert(floored->bounds.width == 9 * 8);
+        if (directions[d] == WUI_TK_BOX_COLUMN) {
+            assert(longer->bounds.height == 16 && capped->bounds.height == 32);
+            assert(floored->bounds.y == wui_tk_rect2i_end(capped->bounds).y);
+        }
+        int content = directions[d] == WUI_TK_BOX_ROW ? 32 + 152 + 48 + 72 : 152;
+        assert(range_of(box).x == content - 100);
+        finish(&surface, root, &sheet);
+    }
+}
+
+typedef struct narrow_host {
+    wui_tk_widget widget;
+    int measured_width;
+    int placed_width;
+} narrow_host;
+
+static wui_tk_vec2i narrow_host_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    const narrow_host *host = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, narrow_host, widget);
+    wui_tk_constraints wide = { 0 };
+    wide.min.x = host->measured_width;
+    wide.max = wui_tk_vec2i_make(host->measured_width, constraints.max.y);
+    (void)wui_tk_widget_measure(widget->first_child, wide);
+    return constraints.max;
+}
+
+static void narrow_host_layout(wui_tk_widget *widget, wui_tk_rect2i bounds) {
+    const narrow_host *host = WUI_TK_CONTAINER_OF(widget, narrow_host, widget);
+    bounds.width = host->placed_width;
+    wui_tk_widget_place(widget->first_child, bounds);
+}
+
+static const wui_tk_widget_ops NARROW_HOST_OPS = {
+    .name = "narrow_host",
+    .measure_px = narrow_host_measure,
+    .layout_px = narrow_host_layout,
+};
+
+/* A parent can place a list narrower than it measured the list. Labels then keep the width
+   that they grew to in the wider pass as their measured size, which does not count as the
+   content width of their row: the short row still ends at the viewport. */
+static void max_content_placed_narrower_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".list { overflow: auto; align-items: stretch; }"
+          ".item { flex-direction: row; min-width: max-content; }"
+          ".name { width: grow; }");
+    narrow_host host = { .measured_width = 600, .placed_width = 100 };
+    wui_tk_widget_init(&host.widget, &NARROW_HOST_OPS, NULL);
+    wui_tk_widget *list = column(&host.widget, "list");
+    wui_tk_widget *longer = column(list, "item");
+    text(longer, "a long file name.txt", "name");
+    wui_tk_widget *shorter = column(list, "item");
+    text(shorter, "short", "name");
+    wui_tk_widget *empty = column(list, "item");
+    wui_tk_surface surface = { 0 };
+    show(&surface, &host.widget, &sheet, wui_tk_vec2i_make(400, 400));
+    assert(list->bounds.width == 100);
+    assert(longer->bounds.width == 160 && shorter->bounds.width == 100 && empty->bounds.width == 100);
+    assert(vec_eq(range_of(list), 60, 0));
+    finish(&surface, &host.widget, &sheet);
+}
+
+/* A custom widget that measures its child with a width limit receives the content width, as
+   it does with a pixel min-width, and max-width limits a max-content width there too. */
+static void max_content_measured_directly_test(void) {
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet,
+          ".floor { min-width: max-content; }"
+          ".fixed { width: max-content; }"
+          ".capped { width: max-content; max-width: 48px; }");
+    static const struct { const char *cls; const char *value; int w; int h; } cases[] = {
+        { "floor", "abcd efgh ijkl", 14 * 8, 16 }, { "fixed", "abcd efgh ijkl", 14 * 8, 16 },
+        { "fixed", "ab", 2 * 8, 16 }, { "capped", "abcd efgh ijkl", 48, 48 },
+    };
+    wui_tk_widget *root = column(NULL, NULL);
+    wui_tk_widget *row = column(root, "floor");
+    text(row, cases[0].value, "row");
+    wui_tk_widget *labels[4];
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        labels[i] = wui_tk_label_widget(text(root, cases[i].value, cases[i].cls));
+    }
+    wui_tk_surface surface = { 0 };
+    show(&surface, root, &sheet, wui_tk_vec2i_make(400, 400));
+    wui_tk_constraints narrow = { .max = wui_tk_vec2i_make(80, 400) };
+    assert(vec_eq(wui_tk_widget_measure(row, narrow), 14 * 8, 16));
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        /* The parent limit still bounds a fixed width, as it bounds one in pixels. */
+        int w = i > 0u ? wui_tk_min_i32(cases[i].w, 80) : cases[i].w;
+        wui_tk_vec2i size = wui_tk_widget_measure(labels[i], narrow);
+        assert(size.x == w && (i == 1u || size.y == cases[i].h));
+    }
+    finish(&surface, root, &sheet);
+}
+
 int main(void) {
     pane_in_scrolling_frame_test();
     explicit_minimum_test();
@@ -586,6 +781,10 @@ int main(void) {
     pending_offset_past_range_test();
     anchored_child_in_stack_test();
     stack_alignment_in_scroll_container_test();
+    max_content_row_test();
+    max_content_width_test();
+    max_content_placed_narrower_test();
+    max_content_measured_directly_test();
     wui_tk_ui_shutdown();
     printf("PASS: overflow layout tests\n");
     return 0;

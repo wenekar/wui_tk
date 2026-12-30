@@ -596,6 +596,40 @@ static void test_border_shorthand(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+/* max-content applies to width and min-width, directly or through var(). Every other length
+   property rejects it, as it rejects an unknown keyword, and keeps its earlier value. */
+static void test_max_content_keyword(void) {
+    wui_tk_css_sheet sheet = {0};
+    css_messages messages;
+    parse_diag(&sheet,
+        ":root { --fit: max-content; }"
+        ".a { width: max-content; min-width:max-content ; }"
+        ".b { min-width: 4px; min-width: var(--fit); }"
+        ".c { min-width: max-content; min-width: 6px; }",
+        &messages);
+    assert(messages.count == 0);
+    wui_tk_css_style st = resolve_class(&sheet, "a");
+    assert(st.width.unit == WUI_TK_CSS_UNIT_MAX_CONTENT);
+    assert(st.min_width.unit == WUI_TK_CSS_UNIT_MAX_CONTENT);
+    assert(wui_tk_css_value_resolve(st.width, 100.0f, 7.0f, NULL) == 7.0f);
+    assert(resolve_class(&sheet, "b").min_width.unit == WUI_TK_CSS_UNIT_MAX_CONTENT);
+    expect_px(resolve_class(&sheet, "c").min_width, 6.0f);
+
+    parse_diag(&sheet,
+        ".d { max-width: 3px; max-width: max-content; height: max-content; gap: max-content;"
+        " padding: max-content; min-width: max-contents; min-width: max-content 2px; }",
+        &messages);
+    assert(messages.count == 6);
+    for (int i = 0; i < messages.count; i++) {
+        assert(messages.kind[i] == WUI_TK_CSS_DIAG_INVALID_VALUE);
+    }
+    st = resolve_class(&sheet, "d");
+    expect_px(st.max_width, 3.0f);
+    assert(st.height.unit == WUI_TK_CSS_UNIT_AUTO && st.min_width.unit == WUI_TK_CSS_UNIT_AUTO);
+    assert(wui_tk_css_parse_value(WUI_TK_LIT("max-content")).unit == WUI_TK_CSS_UNIT_NONE);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 static void test_appended_sheet_holds_app_rules(void) {
     static const char *const app_classes[] = {
         "settings-form", "settings-row", "terminal-drop-target",
@@ -969,6 +1003,7 @@ int main(void) {
     test_function_colors_in_shorthands();
     extended_properties_test();
     test_font_lengths_and_helpers();
+    test_max_content_keyword();
     test_appended_sheet_holds_app_rules();
     test_core_state_colors_follow_theme();
     test_oversized_selector_rejected_safely();

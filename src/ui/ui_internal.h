@@ -38,6 +38,13 @@ wui_tk_cursor wui_tk_custom_cursor_at(const wui_tk_widget *widget, wui_tk_vec2i 
 bool wui_tk_custom_deliver(wui_tk_widget *widget, const wui_tk_ui_event *raw);
 wui_tk_vec2f wui_tk_scroll_axes_raw(const wui_tk_pointer_event *pointer, bool *distance);
 
+/* Returns true when the style of widget sets width or min-width to max-content, so that its
+ * size depends on impl.max_content_width. */
+static inline bool wui_tk_widget_sizes_to_max_content(const wui_tk_widget *widget) {
+    return widget->style.width.unit == WUI_TK_CSS_UNIT_MAX_CONTENT ||
+           widget->style.min_width.unit == WUI_TK_CSS_UNIT_MAX_CONTENT;
+}
+
 /* Zero selects automatic sizing. Keep a positive request fixed even below 1x. */
 static inline int32_t wui_tk_fixed_axis_px(const wui_tk_widget *widget, int axis) {
     int32_t size = axis == 0 ? widget->impl.fixed_size.x : widget->impl.fixed_size.y;

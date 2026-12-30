@@ -1266,6 +1266,9 @@ typedef struct wui_tk_widget_impl {
     bool pointer_transparent;
     bool keeps_press_focus;
     bool fixed_device_pixels;
+    /* Width in device pixels that the last measurement found without a width limit. Valid
+     * while style.width or style.min_width is max-content. */
+    float max_content_width;
     wui_tk_vec2i fixed_size;
     wui_tk_placement placement;
     struct wui_tk_surface *surface;

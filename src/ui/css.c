@@ -978,11 +978,17 @@ static css_decl_result apply_prop_at(css_rule *r, size_t idx, const char *val) {
     switch ((prop_kind)p->kind) {
     case P_VAL: {
         wui_tk_css_value v = parse_value_token(val);
+        const char *end = val;
+        while (*end && !css_is_space((unsigned char)*end)) end++;
+        if ((p->offset == offsetof(wui_tk_css_style, width) ||
+             p->offset == offsetof(wui_tk_css_style, min_width)) &&
+            (size_t)(end - val) == strlen("max-content") &&
+            memcmp(val, "max-content", strlen("max-content")) == 0) {
+            v = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_MAX_CONTENT);
+        }
         if (v.unit == WUI_TK_CSS_UNIT_NONE) {
             return CSS_DECL_INVALID;
         }
-        const char *end = val;
-        while (*end && !css_is_space((unsigned char)*end)) end++;
         while (css_is_space((unsigned char)*end)) end++;
         if (*end) {
             return CSS_DECL_INVALID;
@@ -4081,6 +4087,7 @@ float wui_tk_css_value_resolve(
     case WUI_TK_CSS_UNIT_NONE:
     case WUI_TK_CSS_UNIT_GROW:
     case WUI_TK_CSS_UNIT_NUMBER:
+    case WUI_TK_CSS_UNIT_MAX_CONTENT:
     default:
         return isfinite(auto_val) ? auto_val : 0.0f;
     case WUI_TK_CSS_UNIT_PX: {

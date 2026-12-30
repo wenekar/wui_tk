@@ -74,7 +74,10 @@ typedef enum wui_tk_css_flex_wrap {
  * WUI_TK_CSS_UNIT_NONE marks a missing or invalid value. WUI_TK_CSS_UNIT_NUMBER marks a
  * unitless number in val: the parser produces it for a unitless line-height, which is a
  * factor of the font size, and length resolution (wui_tk_css_value_resolve()) treats it
- * like WUI_TK_CSS_UNIT_AUTO. */
+ * like WUI_TK_CSS_UNIT_AUTO. WUI_TK_CSS_UNIT_MAX_CONTENT marks max-content, which the parser
+ * accepts for width and min-width: the width that a widget takes without a width limit. Widget
+ * measurement and layout determine that width, and length resolution treats the unit like
+ * WUI_TK_CSS_UNIT_AUTO. */
 typedef enum wui_tk_css_unit {
     WUI_TK_CSS_UNIT_AUTO = 0,
     WUI_TK_CSS_UNIT_PX = 1,
@@ -84,7 +87,8 @@ typedef enum wui_tk_css_unit {
     WUI_TK_CSS_UNIT_CH = 5,
     WUI_TK_CSS_UNIT_NONE = 6,
     WUI_TK_CSS_UNIT_GROW = 7,
-    WUI_TK_CSS_UNIT_NUMBER = 8
+    WUI_TK_CSS_UNIT_NUMBER = 8,
+    WUI_TK_CSS_UNIT_MAX_CONTENT = 9
 } wui_tk_css_unit;
 
 /* Pseudo-class bit flags tested during CSS selector matching. A selector
@@ -361,7 +365,8 @@ WUI_TK_EXPORT wui_tk_str wui_tk_css_diagnostic_message(wui_tk_css_diagnostic_kin
  * exactly one color. */
 WUI_TK_EXPORT bool wui_tk_css_parse_color(wui_tk_str text, wui_tk_color *out_color);
 
-/* Parses a single CSS length or keyword value (auto, fit, grow, px, %, em, rem, ch). */
+/* Parses a single CSS length or keyword value (auto, fit, grow, px, %, em, rem, ch). Returns
+ * WUI_TK_CSS_UNIT_NONE for other text, including max-content, which depends on the property. */
 WUI_TK_EXPORT wui_tk_css_value wui_tk_css_parse_value(wui_tk_str text);
 
 /* One 1D flex distribution item used by wui_tk_flex_distribute_space(). */

@@ -1157,14 +1157,17 @@ static void measure_axis_limits(
     wui_tk_css_value max_v = axis == 0 ? style->max_width : style->max_height;
     wui_tk_css_value val = axis == 0 ? style->width : style->height;
 
-    int32_t style_min = wui_tk_css_resolve_int(min_v, basis, 0.0f, scale, true);
+    int32_t max_content = wui_tk_css_float_to_int(widget->impl.max_content_width, true);
+    int32_t style_min = axis == 0 && min_v.unit == WUI_TK_CSS_UNIT_MAX_CONTENT
+        ? max_content : wui_tk_css_resolve_int(min_v, basis, 0.0f, scale, true);
     int32_t style_max = wui_tk_css_resolve_int(max_v, basis, (float)parent_max, scale, true);
     if (style_min > style_max) {
         style_max = style_min;
     }
     int32_t fixed = wui_tk_fixed_axis_px(widget, axis);
     bool percent = val.unit == WUI_TK_CSS_UNIT_PERCENT && basis < 1e9f;
-    bool definite = fixed > 0 || percent ||
+    bool fits_content = axis == 0 && val.unit == WUI_TK_CSS_UNIT_MAX_CONTENT;
+    bool definite = fixed > 0 || percent || fits_content ||
                     val.unit == WUI_TK_CSS_UNIT_PX ||
                     val.unit == WUI_TK_CSS_UNIT_EM ||
                     val.unit == WUI_TK_CSS_UNIT_REM ||
@@ -1172,6 +1175,7 @@ static void measure_axis_limits(
     int32_t lo, hi;
     if (definite) {
         int32_t size = fixed > 0 ? fixed
+            : fits_content ? max_content
             : wui_tk_css_resolve_int(val, basis, (float)parent_max, scale, true);
         size = wui_tk_clamp_i32(size, style_min, style_max);
         lo = hi = wui_tk_clamp_i32(size, parent_min, wui_tk_max_i32(parent_max, parent_min));
@@ -1186,6 +1190,16 @@ static void measure_axis_limits(
         limits->min.y = lo;
         limits->max.y = hi;
     }
+}
+
+static wui_tk_vec2i measure_within(wui_tk_widget *widget, wui_tk_constraints limits) {
+    if (widget->ops && widget->ops->measure) {
+        return wui_tk_custom_measure_px(widget, limits);
+    }
+    if (widget->ops && widget->ops->measure_px) {
+        return widget->ops->measure_px(widget, limits);
+    }
+    return wui_tk_layout_measure(widget, limits);
 }
 
 wui_tk_vec2i wui_tk_widget_measure(wui_tk_widget *widget, wui_tk_constraints constraints) {
@@ -1242,6 +1256,12 @@ wui_tk_vec2i wui_tk_widget_measure(wui_tk_widget *widget, wui_tk_constraints con
     if (limits.min.x != limits.max.x &&
         (limits.min.x < 0 || widget->impl.fixed_size.x > 0 ||
          (widget->style.min_width.unit | widget->style.max_width.unit | widget->style.width.unit) != 0u)) {
+        if (wui_tk_widget_sizes_to_max_content(widget)) {
+            wui_tk_constraints unlimited = {
+                .max = wui_tk_vec2i_make(INT32_MAX, wui_tk_max_i32(constraints.max.y, 0)),
+            };
+            widget->impl.max_content_width = (float)measure_within(widget, unlimited).x;
+        }
         measure_axis_limits(widget, 0, &limits);
     }
     if (limits.min.y != limits.max.y &&
@@ -1249,14 +1269,7 @@ wui_tk_vec2i wui_tk_widget_measure(wui_tk_widget *widget, wui_tk_constraints con
          (widget->style.min_height.unit | widget->style.max_height.unit | widget->style.height.unit) != 0u)) {
         measure_axis_limits(widget, 1, &limits);
     }
-    wui_tk_vec2i size;
-    if (widget->ops && widget->ops->measure) {
-        size = wui_tk_custom_measure_px(widget, limits);
-    } else if (widget->ops && widget->ops->measure_px) {
-        size = widget->ops->measure_px(widget, limits);
-    } else {
-        size = wui_tk_layout_measure(widget, limits);
-    }
+    wui_tk_vec2i size = measure_within(widget, limits);
     widget->measured_size = wui_tk_vec2i_clamp(size, limits.min, limits.max);
     if (leaf_cacheable && !widget->impl.destroyed && !widget->first_child &&
         widget->impl.surface == surface &&

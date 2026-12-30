@@ -287,6 +287,14 @@ static void json_describes_the_tree_test(void) {
     assert(hit && strstr(hit, "\"target\":{\"type\":\"probe\",\"path\":\"/0\""));
     free(hit);
 
+    child.widget.style.width = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_GROW);
+    child.widget.style.min_width = wui_tk_css_val(0.0f, WUI_TK_CSS_UNIT_MAX_CONTENT);
+    wui_tk_debug_write_widget(&j, &view, &child.widget);
+    char *styled = wui_tk_json_take(&j, NULL);
+    assert(styled && strstr(styled, "\"width\":\"grow\""));
+    assert(strstr(styled, "\"min_width\":\"max-content\""));
+    free(styled);
+
     wui_tk_surface surface = {0};
     wui_tk_surface_init(&surface, NULL, NULL);
     wui_tk_surface_set_root(&surface, &root.widget);

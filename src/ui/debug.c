@@ -700,6 +700,10 @@ static void write_css_value(
         wui_tk_json_str(j, "auto");
         return;
     }
+    if (v.unit == WUI_TK_CSS_UNIT_MAX_CONTENT) {
+        wui_tk_json_str(j, "max-content");
+        return;
+    }
     wui_tk_json_int(j, wui_tk_css_resolve_int(v, basis, 0.0f, scale, false));
 }
 
