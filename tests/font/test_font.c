@@ -1564,9 +1564,81 @@ static void test_atlas_wide_glyph_and_ub_guards(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+/* Four solid rows and four checkerboard rows make coverage and bearing
+ * regressions visible without depending on the host's emoji fonts. */
+static const char test_bdf[] =
+    "STARTFONT 2.1\nFONT -WUITK-Test-Medium-R-Normal--8-80-72-72-C-80-ISO10646-1\n"
+    "SIZE 8 72 72\nFONTBOUNDINGBOX 8 8 0 -2\nSTARTPROPERTIES 5\n"
+    "FONT_ASCENT 6\nFONT_DESCENT 2\nPIXEL_SIZE 8\n"
+    "CHARSET_REGISTRY \"ISO10646\"\nCHARSET_ENCODING \"1\"\nENDPROPERTIES\n"
+    "CHARS 1\nSTARTCHAR X\nENCODING 88\nSWIDTH 1000 0\nDWIDTH 8 0\n"
+    "BBX 8 8 0 -2\nBITMAP\nF0\nF0\nF0\nF0\nAA\n55\nAA\n55\nENDCHAR\nENDFONT\n";
+
+static void test_fixed_strike_size(void) {
+    wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys);
+    const wui_tk_font_backend *be = sys->backend;
+    if (!be || strcmp(be->name, "freetype")) {
+        wui_tk_font_system_destroy(sys);
+        return;
+    }
+    wui_tk_raster_bitmap bm = {0};
+    void *face = be->open_memory_face(sys, (const uint8_t *)test_bdf, sizeof(test_bdf) - 1u, 0, NULL);
+    /* FreeType can be built without the BDF driver. */
+    if (face) {
+        uint32_t glyph = be->nominal_glyph(face, 'X');
+        assert(glyph);
+        for (unsigned px = 4; px <= 16; px *= 2) {
+            float scale = (float)px / WUI_TK_FONT_REF_SIZE_PX;
+            assert(be->rasterize_glyph(sys, face, glyph, scale, scale, px == 16 ? 2 : 1, 0, 0, &bm));
+            assert(!bm.is_color && bm.width == px && bm.height == px);
+            assert(bm.top == (int32_t)(px * 3u / 4u) && bm.left == 0);
+            assert(bm.alpha[0] == 255 && bm.alpha[px - 1] == 0);
+            if (px == 4) assert(bm.alpha[8] == 127 || bm.alpha[8] == 128);
+        }
+        be->close_face(sys, face);
+    }
+    static const char *const paths[] = {
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
+    };
+    const char *path = wui_tk_test_first_existing(paths, sizeof(paths) / sizeof(paths[0]));
+    if (path) {
+        size_t len;
+        uint8_t *bytes = read_entire_file(path, &len);
+        assert(bytes);
+        face = be->open_memory_face(sys, bytes, len, 0, NULL);
+        assert(face);
+        uint32_t glyph = be->nominal_glyph(face, 0x1F355u);
+        assert(glyph);
+        for (unsigned dpr = 1; dpr <= 2; dpr++) {
+            float scale = (16.0f * dpr) / WUI_TK_FONT_REF_SIZE_PX;
+            assert(be->rasterize_glyph(sys, face, glyph, scale, scale, (float)dpr, 0, 0, &bm));
+            assert(bm.is_color && !bm.is_subpx && bm.height >= 14 * dpr && bm.height <= 22 * dpr);
+            assert(bm.top >= (int32_t)(12 * dpr) && bm.top <= (int32_t)(18 * dpr));
+            assert(fabsf((float)bm.width - bm.advance_x_px) <= 1);
+            bool translucent = false, colored = false;
+            for (uint32_t i = 0; i < bm.width * bm.height; i++) {
+                const uint8_t *c = &bm.rgba8[4 * i];
+                assert(c[3] == bm.alpha[i]);
+                if (c[3] && c[3] < 255) translucent = true;
+                if (c[3] && c[0] > c[2]) colored = true;
+            }
+            assert(translucent && colored);
+        }
+        be->close_face(sys, face);
+        free(bytes);
+    }
+    wui_tk_raster_bitmap_destroy(&bm);
+    wui_tk_font_system_destroy(sys);
+}
+
 int main(void) {
     bool fc_retained = wui_tk_test_fc_retain();
     test_font5x7_zero_ttf_fallback();
+    test_fixed_strike_size();
     test_poisoned_empty_slices();
     test_inter_and_lucide_shaping_and_metrics();
     test_grid_shaping_phases_and_parallel_cache();

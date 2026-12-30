@@ -583,9 +583,7 @@ static void *ft_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
             FT_Done_Face(ft_face);
             return NULL;
         }
-    } else if (ft_face->num_fixed_sizes > 0) {
-        FT_Select_Size(ft_face, 0);
-    } else {
+    } else if (ft_face->num_fixed_sizes <= 0 || FT_Select_Size(ft_face, 0) != 0) {
         FT_Done_Face(ft_face);
         return NULL;
     }
@@ -908,7 +906,20 @@ static uint32_t ft_be_detect_aa_mode(wui_tk_font_system *sys) {
     return ft_effective_aa_mode(sys, sys ? sys->dpr : 1.0f);
 }
 
-static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
+/* FreeType supplies premultiplied BGRA. The atlas stores straight RGBA. */
+static inline void ft_store_color(uint8_t *dst, uint8_t b, uint8_t g, uint8_t r, uint8_t a) {
+    if (a > 0u && a < 255u) {
+        r = r >= a ? 255u : (uint8_t)(r * 255u / a);
+        g = g >= a ? 255u : (uint8_t)(g * 255u / a);
+        b = b >= a ? 255u : (uint8_t)(b * 255u / a);
+    }
+    dst[0] = r;
+    dst[1] = g;
+    dst[2] = b;
+    dst[3] = a;
+}
+
+static bool ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
                            float advance_x_px, bool subpx_bgr,
                            wui_tk_raster_bitmap *out_bm) {
     uint32_t w = (uint32_t)bm->width;
@@ -925,16 +936,12 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
     out_bm->top = top;
     out_bm->advance_x_px = advance_x_px;
     if (!wui_tk_raster_bitmap_alloc(out_bm, w, h, color || subpx)) {
-        out_bm->width = 0u;
-        out_bm->height = 0u;
-        out_bm->is_color = false;
-        out_bm->is_subpx = false;
-        return;
+        return false;
     }
     out_bm->is_color = color;
     out_bm->is_subpx = subpx;
     if (w == 0u || h == 0u || !bm->buffer) {
-        return;
+        return true;
     }
 
     for (uint32_t r = 0u; r < h; r++) {
@@ -945,23 +952,9 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
         if (color) {
             uint8_t *dst_rgba = out_bm->rgba8 + (size_t)r * (size_t)w * 4u;
             for (uint32_t c = 0u; c < w; c++) {
-                uint8_t b = src[c * 4u + 0u];
-                uint8_t g = src[c * 4u + 1u];
-                uint8_t red = src[c * 4u + 2u];
-                uint8_t a = src[c * 4u + 3u];
-                if (a > 0u && a < 255u) {
-                    uint32_t r_s = ((uint32_t)red * 255u) / a;
-                    uint32_t g_s = ((uint32_t)g * 255u) / a;
-                    uint32_t b_s = ((uint32_t)b * 255u) / a;
-                    red = (uint8_t)(r_s > 255u ? 255u : r_s);
-                    g = (uint8_t)(g_s > 255u ? 255u : g_s);
-                    b = (uint8_t)(b_s > 255u ? 255u : b_s);
-                }
-                dst_rgba[c * 4u + 0u] = red;
-                dst_rgba[c * 4u + 1u] = g;
-                dst_rgba[c * 4u + 2u] = b;
-                dst_rgba[c * 4u + 3u] = a;
-                dst_a[c] = a;
+                const uint8_t *p = src + (size_t)c * 4u;
+                ft_store_color(dst_rgba + (size_t)c * 4u, p[0], p[1], p[2], p[3]);
+                dst_a[c] = p[3];
             }
         } else if (bm->pixel_mode == FT_PIXEL_MODE_LCD) {
             uint8_t *dst_rgba = out_bm->rgba8 + (size_t)r * (size_t)w * 4u;
@@ -1004,6 +997,50 @@ static void ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
             }
         }
     }
+    return true;
+}
+
+/* Fixed strikes keep their native resolution even when HarfBuzz has scaled
+ * the advances. Scale both bearings relative to the text baseline. */
+static bool ft_copy_strike(FT_Face face, double px, double py, float advance,
+                           uint32_t limit, wui_tk_raster_bitmap *out) {
+    const FT_Bitmap *bm = &face->glyph->bitmap;
+    const FT_Size_Metrics *metrics = &face->size->metrics;
+    if (!metrics->x_ppem || !metrics->y_ppem) return false;
+    double sx = px / metrics->x_ppem, sy = py / metrics->y_ppem;
+    double width = round(bm->width * sx), height = round(bm->rows * sy);
+    double left = round(face->glyph->bitmap_left * sx), top = round(face->glyph->bitmap_top * sy);
+    if (!(width <= limit && height <= limit && left >= INT32_MIN && left <= INT32_MAX &&
+          top >= INT32_MIN && top <= INT32_MAX)) return false;
+    if (advance <= 0.0f) advance = (float)(face->glyph->advance.x * sx / 64.0);
+    if (!bm->width || !bm->rows || !bm->buffer || (width == bm->width && height == bm->rows))
+        return ft_copy_bitmap(bm, (int32_t)left, (int32_t)top, advance, false, out);
+
+    unsigned w = width < 1 ? 1u : (unsigned)width, h = height < 1 ? 1u : (unsigned)height;
+    bool color = bm->pixel_mode == FT_PIXEL_MODE_BGRA;
+    if (!wui_tk_raster_bitmap_alloc(out, w, h, color)) return false;
+    out->left = (int32_t)left;
+    out->top = (int32_t)top;
+    out->advance_x_px = advance;
+    for (unsigned y = 0; y < h; y++) {
+        unsigned y0, y1;
+        ft_bitmap_span(y, bm->rows, h, &y0, &y1);
+        for (unsigned x = 0; x < w; x++) {
+            unsigned x0, x1;
+            ft_bitmap_span(x, bm->width, w, &x0, &x1);
+            size_t index = (size_t)y * w + x;
+            if (color) {
+                uint32_t argb = ft_bitmap_color_box(bm, x0, y0, x1, y1);
+                uint8_t alpha = (uint8_t)(argb >> 24);
+                ft_store_color(out->rgba8 + index * 4u, (uint8_t)argb, (uint8_t)(argb >> 8),
+                               (uint8_t)(argb >> 16), alpha);
+                out->alpha[index] = alpha;
+            } else {
+                out->alpha[index] = ft_bitmap_alpha_box(bm, x0, y0, x1, y1);
+            }
+        }
+    }
+    return true;
 }
 
 static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
@@ -1131,26 +1168,35 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             if (FT_Render_Glyph(ft_face->glyph, render_mode) != 0) {
                 return false;
             }
-            ft_copy_bitmap(&ft_face->glyph->bitmap,
-                           (int32_t)ft_face->glyph->bitmap_left,
-                           (int32_t)ft_face->glyph->bitmap_top,
-                           adv_px, subpx_bgr, out_bm);
-            return true;
+            return ft_copy_bitmap(&ft_face->glyph->bitmap,
+                                  (int32_t)ft_face->glyph->bitmap_left,
+                                  (int32_t)ft_face->glyph->bitmap_top,
+                                  adv_px, subpx_bgr, out_bm);
         }
     }
 
-    /* Color / bitmap glyph fallback (e.g. CBDT/sbix emoji). */
+    /* Select the closest strike when a bitmap face offers several sizes. */
+    double px = (double)scale_x * bf->ref_size_px, py = (double)scale_y * bf->ref_size_px;
+    if (!bf->is_scalable && ft_face->num_fixed_sizes > 1) {
+        int best = 0;
+        for (int i = 1; i < ft_face->num_fixed_sizes; ++i) {
+            if (fabs(ft_face->available_sizes[i].y_ppem - py * 64.0) <
+                fabs(ft_face->available_sizes[best].y_ppem - py * 64.0)) best = i;
+        }
+        if (FT_Select_Size(ft_face, best) != 0) return false;
+    }
     FT_Vector zero_vec = { 0, 0 };
     FT_Set_Transform(ft_face, NULL, &zero_vec);
     if (FT_Load_Glyph(ft_face, glyph_index, FT_LOAD_COLOR | FT_LOAD_RENDER) != 0) {
         return false;
     }
-    ft_copy_bitmap(&ft_face->glyph->bitmap,
-                   (int32_t)ft_face->glyph->bitmap_left,
-                   (int32_t)ft_face->glyph->bitmap_top,
-                   adv_px > 0.0f ? adv_px : ((float)ft_face->glyph->advance.x / 64.0f),
-                   false, out_bm);
-    return true;
+    if (!bf->is_scalable)
+        return ft_copy_strike(ft_face, px, py, adv_px, sys->atlas.max_size, out_bm);
+    return ft_copy_bitmap(&ft_face->glyph->bitmap,
+                          (int32_t)ft_face->glyph->bitmap_left,
+                          (int32_t)ft_face->glyph->bitmap_top,
+                          adv_px > 0.0f ? adv_px : ((float)ft_face->glyph->advance.x / 64.0f),
+                          false, out_bm);
 }
 
 static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
