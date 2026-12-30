@@ -12,6 +12,17 @@ static _Atomic uint_fast64_t g_next_accessibility_id = 1u;
 static _Thread_local unsigned g_widget_storage_depth;
 static _Thread_local wui_tk_widget *g_widget_storage_retired;
 static _Thread_local struct wui_tk_retired_storage *g_retired_storage;
+static _Thread_local wui_tk_widget_watch *g_widget_watch;
+
+void wui_tk_widget_watch_push(wui_tk_widget_watch *watch, const wui_tk_widget *widget) {
+    watch->widget = widget;
+    watch->previous = g_widget_watch;
+    g_widget_watch = watch;
+}
+
+void wui_tk_widget_watch_pop(wui_tk_widget_watch *watch) {
+    g_widget_watch = watch->previous;
+}
 
 void wui_tk_widget_storage_retire(wui_tk_retired_storage *storage) {
     if (!storage || !storage->release) {
@@ -623,19 +634,25 @@ bool wui_tk_widget_notify_with_fallback(
     }
     bool handled = false;
     wui_tk_widget_storage_enter();
-    for (wui_tk_widget *w = widget; w && !widget->impl.destroyed;) {
-        wui_tk_widget *parent = w->parent;
+    wui_tk_widget_watch source_watch, next_watch;
+    wui_tk_widget_watch_push(&source_watch, widget);
+    wui_tk_widget_watch_push(&next_watch, NULL);
+    for (wui_tk_widget *w = widget; w && source_watch.widget;) {
+        wui_tk_widget *parent = w->parent && !w->parent->impl.destroyed ? w->parent : NULL;
+        next_watch.widget = parent;
         if (!w->impl.destroyed && w->impl.actions.fn &&
             w->impl.actions.fn(widget, &action, w->impl.actions.userdata)) {
             handled = true;
             break;
         }
-        if (w == widget && fallback && !widget->impl.destroyed && fallback(widget, &action)) {
+        if (w == widget && fallback && source_watch.widget && fallback(widget, &action)) {
             handled = true;
             break;
         }
-        w = parent;
+        w = next_watch.widget ? parent : NULL;
     }
+    wui_tk_widget_watch_pop(&next_watch);
+    wui_tk_widget_watch_pop(&source_watch);
     wui_tk_widget_storage_leave();
     return handled;
 }
@@ -729,16 +746,23 @@ static void cancel_subtree_interaction(wui_tk_widget *widget) {
     if (widget->impl.destroyed || !wui_tk_widget_is_disabled(widget)) {
         return;
     }
+    wui_tk_widget_watch widget_watch, next_watch;
+    wui_tk_widget_watch_push(&widget_watch, widget);
+    wui_tk_widget_watch_push(&next_watch, NULL);
     if (widget->ops && widget->ops->cancel_interaction) {
         widget->ops->cancel_interaction(widget);
     }
-    for (wui_tk_widget *child = widget->first_child; child;) {
+    for (wui_tk_widget *child = widget_watch.widget ? widget->first_child : NULL;
+         child && widget_watch.widget;) {
         wui_tk_widget *next = child->next_sibling;
+        next_watch.widget = next;
         if (child->parent == widget) {
             cancel_subtree_interaction(child);
         }
-        child = next;
+        child = next_watch.widget ? next : NULL;
     }
+    wui_tk_widget_watch_pop(&next_watch);
+    wui_tk_widget_watch_pop(&widget_watch);
 }
 
 void wui_tk_widget_set_disabled(wui_tk_widget *widget, bool disabled) {
@@ -746,6 +770,8 @@ void wui_tk_widget_set_disabled(wui_tk_widget *widget, bool disabled) {
         return;
     }
     wui_tk_widget_storage_enter();
+    wui_tk_widget_watch watch;
+    wui_tk_widget_watch_push(&watch, widget);
     widget->impl.disabled = disabled;
     /* Descendants inherit the disabled state, so their :disabled rules must re-resolve. */
     invalidate_subtree_style(widget, false);
@@ -756,11 +782,14 @@ void wui_tk_widget_set_disabled(wui_tk_widget *widget, bool disabled) {
         if (surface) {
             wui_tk_surface_forget(surface, widget);
         }
-        cancel_subtree_interaction(widget);
+        if (watch.widget) {
+            cancel_subtree_interaction(widget);
+        }
     }
     if (surface) {
         wui_tk_surface_sync_modal(surface);
     }
+    wui_tk_widget_watch_pop(&watch);
     wui_tk_widget_storage_leave();
 }
 
@@ -995,6 +1024,8 @@ bool wui_tk_widget_remove_child(wui_tk_widget *parent, wui_tk_widget *child) {
     if (!parent || !child || child->parent != parent) {
         return false;
     }
+    wui_tk_widget_watch parent_watch;
+    wui_tk_widget_watch_push(&parent_watch, parent);
     unlink_child(parent, child);
     child->parent = NULL;
     parent->impl.child_count--;
@@ -1004,10 +1035,14 @@ bool wui_tk_widget_remove_child(wui_tk_widget *parent, wui_tk_widget *child) {
     wui_tk_widget_part_cache_stale_subtree(child);
 
     wui_tk_widget_detach(child);
-    wui_tk_widget_invalidate_flags(parent, WUI_TK_WIDGET_INVALIDATE_MEASURE);
-    if (parent->impl.surface) {
-        wui_tk_surface_sync_pseudo_chain(parent->impl.surface, parent);
-        wui_tk_surface_sync_modal(parent->impl.surface);
+    bool parent_live = parent_watch.widget != NULL;
+    wui_tk_widget_watch_pop(&parent_watch);
+    if (parent_live && !parent->impl.destroyed) {
+        wui_tk_widget_invalidate_flags(parent, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+        if (parent->impl.surface) {
+            wui_tk_surface_sync_pseudo_chain(parent->impl.surface, parent);
+            wui_tk_surface_sync_modal(parent->impl.surface);
+        }
     }
     return true;
 }
@@ -1076,6 +1111,8 @@ void wui_tk_widget_detach(wui_tk_widget *widget) {
         return;
     }
     wui_tk_surface *surface = widget->impl.surface;
+    wui_tk_widget_watch watch;
+    wui_tk_widget_watch_push(&watch, widget);
     if (surface) {
         if (surface->impl.root == widget) {
             surface->impl.root = NULL;
@@ -1083,7 +1120,10 @@ void wui_tk_widget_detach(wui_tk_widget *widget) {
         (void)wui_tk_surface_drop_overlay(surface, widget);
         wui_tk_surface_forget(surface, widget);
     }
-    clear_surface(widget, surface);
+    if (watch.widget) {
+        clear_surface(widget, surface);
+    }
+    wui_tk_widget_watch_pop(&watch);
 }
 
 size_t wui_tk_widget_child_count(const wui_tk_widget *widget) {
@@ -1478,11 +1518,17 @@ bool wui_tk_widget_deliver(wui_tk_widget *widget, const wui_tk_ui_event *event) 
     }
     bool key_release = event->kind == WUI_TK_EVENT_KEY &&
                        event->data.key.action == WUI_TK_UI_KEY_RELEASE;
+    wui_tk_widget_watch watch;
+    wui_tk_widget_watch_push(&watch, widget);
     bool handled = wui_tk_has_event(widget) && (!key_release || widget->ops->key_release) &&
                    wui_tk_custom_deliver(widget, event);
-    if (!handled && !widget->impl.destroyed && widget->impl.event_fn) {
-        handled = widget->impl.event_fn(widget, event, widget->impl.event_userdata);
+    /* A control updates its caret or style on focus changes. Its owner still
+     * requires the notification to route commands to the focused control. */
+    bool focus = event->kind == WUI_TK_EVENT_FOCUS_IN || event->kind == WUI_TK_EVENT_FOCUS_OUT;
+    if ((!handled || focus) && watch.widget && widget->impl.event_fn) {
+        handled |= widget->impl.event_fn(widget, event, widget->impl.event_userdata);
     }
+    wui_tk_widget_watch_pop(&watch);
     return handled;
 }
 
@@ -1496,20 +1542,28 @@ static bool bubble_to(
     wui_tk_surface *surface = target->impl.surface;
     bool handled = false;
     wui_tk_widget_storage_enter();
+    wui_tk_widget_watch target_watch, last_watch, next_watch;
+    wui_tk_widget_watch_push(&target_watch, target);
+    wui_tk_widget_watch_push(&last_watch, (last && !last->impl.destroyed) ? last : NULL);
+    wui_tk_widget_watch_push(&next_watch, NULL);
     for (wui_tk_widget *w = target; w;) {
-        wui_tk_widget *parent = w->parent;
+        wui_tk_widget *parent = w->parent && !w->parent->impl.destroyed ? w->parent : NULL;
+        next_watch.widget = parent;
         if (w->impl.surface == surface && wui_tk_widget_deliver(w, event)) {
             handled = true;
             break;
         }
-        if (w == last || target->impl.destroyed || target->impl.surface != surface) {
+        if (w == last || !target_watch.widget || target->impl.surface != surface) {
             break;
         }
-        if (last && (last->impl.destroyed || last->impl.surface != surface)) {
+        if (last && (!last_watch.widget || last->impl.surface != surface)) {
             break;
         }
-        w = parent;
+        w = next_watch.widget ? parent : NULL;
     }
+    wui_tk_widget_watch_pop(&next_watch);
+    wui_tk_widget_watch_pop(&last_watch);
+    wui_tk_widget_watch_pop(&target_watch);
     wui_tk_widget_storage_leave();
     return handled;
 }
@@ -1774,6 +1828,11 @@ void wui_tk_widget_destroy(wui_tk_widget *widget) {
     wui_tk_widget_storage_enter();
     wui_tk_widget_forget_measurements(widget);
     widget->impl.destroyed = true;
+    for (wui_tk_widget_watch *watch = g_widget_watch; watch; watch = watch->previous) {
+        if (watch->widget == widget) {
+            watch->widget = NULL;
+        }
+    }
     if (widget->parent) {
         (void)wui_tk_widget_remove_child(widget->parent, widget);
     } else {

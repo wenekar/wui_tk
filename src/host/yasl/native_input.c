@@ -528,6 +528,25 @@ static bool queue_drop_release(
                &w->input, mime, in->text, in->length, pos) != 0;
 }
 
+static void forget_dropped_paste(wui_tk_yasl_window *w)
+{
+    /* Earlier transfers in the input queue still own the first slots. */
+    wui_tk_surface_impl *ui = &w->ui.screen.impl;
+    const wui_tk_input_queue *queue = &w->input;
+    size_t index = 0;
+    for (unsigned i = queue->head; i != queue->tail; i = (i + 1u) % WUI_TK_INPUT_QUEUE_SIZE) {
+        const wui_tk_input_event *event = &queue->ev[i];
+        if (event->kind == WUI_TK_INPUT_KIND_PASTE && !event->paste.dropped) {
+            index++;
+        }
+    }
+    if (index < ui->paste_count) {
+        wui_tk_widget **slot = ui->paste_targets + index;
+        ui->paste_count--;
+        memmove(slot, slot + 1, (ui->paste_count - index) * sizeof(*slot));
+    }
+}
+
 void wui_tk_yasl_window_native_input(
     wui_tk_yasl_window *w,
     const struct yasl_event *in)
@@ -608,15 +627,23 @@ void wui_tk_yasl_window_native_input(
         }
         break;
     }
-    case YASL_EVENT_CLIPBOARD:
+    case YASL_EVENT_CLIPBOARD: {
+        size_t queued = 0;
         if (in->action == YASL_TRANSFER_OK && in->text) {
-            if (in->clipboard.content == YASL_CLIPBOARD_FILE_PATHS) {
-                wui_tk_input_queue_push_paste_files(&w->input, in->text, in->length);
-            } else {
-                wui_tk_input_queue_push_paste(&w->input, in->text, in->length);
+            queued = in->clipboard.content == YASL_CLIPBOARD_FILE_PATHS
+                ? wui_tk_input_queue_push_paste_files(&w->input, in->text, in->length)
+                : wui_tk_input_queue_push_paste(&w->input, in->text, in->length);
+        }
+        /* Failed or empty transfers must still consume their place in the
+         * request queue. */
+        if (!queued && w->ui.screen.impl.paste_count) {
+            wui_tk_input_event empty = { .kind = WUI_TK_INPUT_KIND_PASTE };
+            if (wui_tk_input_queue_add(&w->input, &empty) == WUI_TK_INPUT_PUSH_DROPPED) {
+                forget_dropped_paste(w);
             }
         }
         break;
+    }
     case YASL_EVENT_DROP: {
         /* A drop position is in the coordinates of its surface, and the
          * router hit-tests the window surface. A secondary surface takes no drop,

@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ui_test_helpers.h"
 #include "wui_tk/audit.h"
@@ -138,6 +139,80 @@ static void primary_and_text_input_host_test(void) {
     assert(probe.text_inputs == 1);
 
     wui_tk_surface_destroy(&surface);
+}
+
+static void ordered_clipboard_delivery_test(void) {
+    struct host_probe probe = {0};
+    wui_tk_surface surface;
+    const wui_tk_surface_host host = {.paste_text = paste_primary, .paste_primary = paste_primary};
+    wui_tk_surface_init(&surface, &host, &probe);
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_input first, second;
+    wui_tk_input_init(&first);
+    wui_tk_input_init(&second);
+    wui_tk_widget *a = wui_tk_input_widget(&first), *b = wui_tk_input_widget(&second);
+    assert(wui_tk_widget_add_child(&root, a) && wui_tk_widget_add_child(&root, b));
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){200,100});
+    wui_tk_ui_event x = wui_tk_ui_event_paste("x", 1, 0);
+    wui_tk_ui_event y = wui_tk_ui_event_paste("y", 1, 0);
+    wui_tk_ui_event failed = wui_tk_ui_event_paste(NULL, 0, 0);
+
+    wui_tk_widget_focus(a);
+    assert(wui_tk_surface_paste_text(&surface));
+    wui_tk_widget_focus(b);
+    assert(wui_tk_surface_paste_primary(&surface));
+    assert(wui_tk_surface_dispatch(&surface, &x));
+    assert(wui_tk_surface_dispatch(&surface, &y));
+    assert(!strcmp(wui_tk_input_text(&first), "x") && !strcmp(wui_tk_input_text(&second), "y"));
+
+    wui_tk_widget_focus(a);
+    assert(wui_tk_surface_paste_text(&surface));
+    wui_tk_widget_cancel_paste(&root);
+    assert(wui_tk_surface_paste_primary(&surface));
+    assert(!wui_tk_surface_dispatch(&surface, &x));
+    assert(wui_tk_surface_dispatch(&surface, &y));
+    assert(!strcmp(wui_tk_input_text(&first), "xy"));
+
+    assert(wui_tk_surface_paste_text(&surface));
+    wui_tk_widget_set_hidden(a, true);
+    wui_tk_widget_set_hidden(a, false);
+    wui_tk_widget_focus(a);
+    assert(!wui_tk_surface_dispatch(&surface, &x));
+    assert(wui_tk_surface_paste_text(&surface));
+    wui_tk_widget_set_disabled(a, true);
+    wui_tk_widget_set_disabled(a, false);
+    wui_tk_widget_focus(a);
+    assert(!wui_tk_surface_dispatch(&surface, &x));
+    assert(wui_tk_surface_paste_text(&surface));
+    wui_tk_widget_set_modal(b, true);
+    assert(!wui_tk_surface_dispatch(&surface, &x));
+    wui_tk_widget_set_modal(b, false);
+    assert(!strcmp(wui_tk_input_text(&first), "xy"));
+
+    wui_tk_widget_focus(a);
+    assert(wui_tk_surface_paste_text(&surface));
+    wui_tk_widget_remove_child(&root, a);
+    wui_tk_widget_destroy(a);
+    wui_tk_widget_focus(b);
+    assert(wui_tk_surface_paste_text(&surface));
+    assert(wui_tk_surface_paste_text(&surface));
+    assert(!wui_tk_surface_dispatch(&surface, &x));
+    assert(!wui_tk_surface_dispatch(&surface, &failed));
+    assert(wui_tk_surface_dispatch(&surface, &x));
+    assert(!strcmp(wui_tk_input_text(&second), "yx"));
+
+    assert(wui_tk_surface_paste_text(&surface));
+    assert(wui_tk_surface_set_root(&surface, NULL));
+    assert(!wui_tk_surface_dispatch(&surface, &y));
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_widget_focus(b);
+    assert(wui_tk_surface_dispatch(&surface, &y));
+    assert(!strcmp(wui_tk_input_text(&second), "yxy"));
+    assert(probe.primary_pastes == 11);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
 }
 
 static void style_application_grow_test(void) {
@@ -320,6 +395,7 @@ static void zero_size_retains_layout_test(void) {
 struct focus_probe {
     int focus_in;
     int focus_out;
+    int capture_lost;
 };
 
 static bool focus_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
@@ -330,10 +406,85 @@ static bool focus_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     if (event && event->kind == WUI_TK_EVENT_FOCUS_OUT) {
         probe->focus_out++;
     }
+    if (event && event->kind == WUI_TK_EVENT_CAPTURE_LOST) {
+        assert(!wui_tk_widget_is_captured(widget));
+        probe->capture_lost++;
+    }
     return true;
 }
 
 static const wui_tk_widget_ops FOCUS_OPS = { .event_px = focus_event };
+
+struct retire_on_event {
+    wui_tk_widget *victim;
+    wui_tk_event_kind kind;
+};
+
+static bool free_on_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
+    struct retire_on_event *probe = widget->userdata;
+    if (event->kind == probe->kind && probe->victim) {
+        wui_tk_widget *victim = probe->victim;
+        probe->victim = NULL;
+        wui_tk_widget_destroy(victim);
+        free(victim);
+        return true;
+    }
+    return false;
+}
+
+static const wui_tk_widget_ops RETIRE_OPS = { .event_px = free_on_event };
+
+static wui_tk_widget *new_victim(struct retire_on_event *probe, wui_tk_event_kind kind) {
+    wui_tk_widget *widget = calloc(1, sizeof(*widget));
+    assert(widget);
+    *probe = (struct retire_on_event){ .victim = widget, .kind = kind };
+    wui_tk_widget_init(widget, &RETIRE_OPS, probe);
+    return widget;
+}
+
+static void focus_callback_lifetime_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_widget root, source;
+    struct retire_on_event probe;
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_init(&source, &RETIRE_OPS, &probe);
+    assert(wui_tk_widget_add_child(&root, &source));
+    assert(wui_tk_surface_set_root(&surface, &root));
+
+    /* A focus-out commit can rebuild the form that contains the next target. */
+    wui_tk_widget *next = new_victim(&probe, WUI_TK_EVENT_FOCUS_OUT);
+    assert(wui_tk_widget_add_child(&root, next));
+    wui_tk_surface_focus(&surface, &source);
+    wui_tk_surface_focus(&surface, next);
+    assert(!probe.victim && !wui_tk_surface_focused(&surface));
+
+    next = new_victim(&probe, WUI_TK_EVENT_FOCUS_IN);
+    assert(wui_tk_widget_add_child(&root, next));
+    wui_tk_surface_focus(&surface, next);
+    assert(!probe.victim && !wui_tk_surface_focused(&surface));
+
+    next = new_victim(&probe, WUI_TK_EVENT_FOCUS_OUT);
+    assert(wui_tk_widget_add_child(&root, next));
+    wui_tk_surface_focus(&surface, next);
+    assert(wui_tk_widget_remove_child(&root, next));
+    assert(!probe.victim && !wui_tk_surface_focused(&surface));
+
+    next = new_victim(&probe, WUI_TK_EVENT_FOCUS_OUT);
+    assert(wui_tk_widget_add_child(&root, next));
+    wui_tk_surface_focus(&surface, next);
+    wui_tk_widget_set_disabled(next, true);
+    assert(!probe.victim && !wui_tk_surface_focused(&surface));
+
+    /* The host still has a borrowed root when capture cancellation runs. */
+    wui_tk_widget *replacement = new_victim(&probe, WUI_TK_EVENT_CAPTURE_LOST);
+    assert(wui_tk_surface_set_root(&surface, replacement));
+    wui_tk_widget_capture_pointer(replacement);
+    wui_tk_ui_event blur = wui_tk_ui_event_window_focus(false, 1);
+    wui_tk_surface_deliver_window_focus(&surface, replacement, &blur);
+    assert(!probe.victim && !wui_tk_surface_root(&surface));
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+}
 
 static void destroy_releases_focus_capture_test(void) {
     struct host_probe host = {0};
@@ -351,6 +502,16 @@ static void destroy_releases_focus_capture_test(void) {
     assert(probe.focus_in == 1);
     assert(wui_tk_surface_focused(&surface) == &child);
     assert(wui_tk_surface_captured(&surface) == &child);
+
+    wui_tk_ui_event blur = wui_tk_ui_event_window_focus(false, 1);
+    (void)wui_tk_surface_dispatch(&surface, &blur);
+    assert(!wui_tk_surface_captured(&surface) && probe.capture_lost == 1);
+    assert(wui_tk_surface_focused(&surface) == &child);
+    wui_tk_widget_capture_pointer(&child);
+    wui_tk_surface_deliver_window_focus(&surface, &root, &blur);
+    wui_tk_surface_deliver_window_focus(&surface, &root, &blur);
+    assert(!wui_tk_surface_captured(&surface) && probe.capture_lost == 2);
+    wui_tk_widget_capture_pointer(&child);
 
     wui_tk_surface_destroy(&surface);
     assert(probe.focus_out == 1);
@@ -850,6 +1011,7 @@ static void nested_modal_focus_test(void) {
     assert(wui_tk_surface_remove_overlay(&surface, &second_modal));
     assert(wui_tk_surface_focused(&surface) == &last_row.widget);
     assert(wui_tk_surface_has_modal(&surface));
+    assert(surface.impl.focus_count == 1);
     assert(wui_tk_surface_remove_overlay(&surface, &first_modal));
     assert(wui_tk_surface_focused(&surface) == &button.widget);
     assert(!wui_tk_surface_has_modal(&surface));
@@ -879,6 +1041,38 @@ static void nested_modal_focus_test(void) {
     wui_tk_widget_destroy(&second_modal);
 }
 
+static void retiring_background_modal_test(void) {
+    wui_tk_surface surface = {0};
+    wui_tk_widget root, top;
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_init(&top, NULL, NULL);
+    wui_tk_widget_set_modal(&top, true);
+    wui_tk_widget_set_focusable(&top, true);
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_surface_focus(&surface, &root);
+
+    wui_tk_widget *dialog = wui_tk_column_new(NULL);
+    wui_tk_widget *disabled = wui_tk_column_new(dialog);
+    wui_tk_widget *enabled = wui_tk_column_new(dialog);
+    assert(dialog && disabled && enabled);
+    wui_tk_widget_set_focusable(disabled, true);
+    wui_tk_widget_set_disabled(disabled, true);
+    wui_tk_widget_set_focusable(enabled, true);
+    wui_tk_widget_set_modal(dialog, true);
+    assert(wui_tk_surface_add_overlay(&surface, dialog));
+    assert(wui_tk_surface_focused(&surface) == enabled);
+    assert(wui_tk_surface_add_overlay(&surface, &top));
+    assert(wui_tk_surface_remove_overlay(&surface, dialog));
+    wui_tk_widget_destroy(dialog);
+    assert(wui_tk_surface_focused(&surface) == &top);
+    assert(wui_tk_surface_remove_overlay(&surface, &top));
+    assert(wui_tk_surface_focused(&surface) == &root);
+    assert(surface.impl.focus_count == 0);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+    wui_tk_widget_destroy(&top);
+}
+
 struct post_probe {
     int runs;
     bool ran_busy;
@@ -901,6 +1095,44 @@ static bool post_press(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     assert(wui_tk_surface_busy(wui_tk_widget_surface(widget)));
     assert(wui_tk_surface_post(wui_tk_widget_surface(widget), post_run, probe));
     return true;
+}
+
+struct input_events {
+    int entered, left, text;
+};
+
+static bool observe_input(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    struct input_events *events = userdata;
+    if (event->kind == WUI_TK_EVENT_FOCUS_IN) {
+        assert(wui_tk_widget_has_focus(widget));
+        events->entered++;
+    } else if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        assert(!wui_tk_widget_has_focus(widget));
+        events->left++;
+    } else if (event->kind == WUI_TK_EVENT_TEXT) {
+        events->text++;
+    }
+    return false;
+}
+
+static void control_focus_notifications_test(void) {
+    struct input_events events = {0};
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    wui_tk_input *input = wui_tk_input_new(root, "");
+    wui_tk_widget *widget = wui_tk_input_widget(input);
+    wui_tk_widget_set_event_handler(widget, observe_input, &events);
+    assert(wui_tk_surface_set_root(&surface, root));
+    wui_tk_widget_focus(widget);
+    wui_tk_widget_focus(widget);
+    wui_tk_ui_event text = wui_tk_ui_event_text("a", 1u, 1u);
+    assert(wui_tk_surface_dispatch(&surface, &text));
+    assert(wui_tk_input_text(input)[0] == 'a');
+    wui_tk_surface_focus(&surface, NULL);
+    assert(events.entered == 1 && events.left == 1 && events.text == 0);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_widget_destroy(root);
 }
 
 static bool post_handler(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
@@ -1776,6 +2008,8 @@ static void set_root_null_with_overlays_skips_retiring_prepare_test(void) {
 }
 
 int main(void) {
+    focus_callback_lifetime_test();
+    retiring_background_modal_test();
     surface_post_runs_after_dispatch_test();
     busy_heap_surface_destroy_test();
     destroy_during_post_drain_test();
@@ -1793,6 +2027,7 @@ int main(void) {
     measurement_change_requests_another_frame_test();
     independent_surfaces_test();
     primary_and_text_input_host_test();
+    ordered_clipboard_delivery_test();
     style_application_grow_test();
     hover_restyle_test();
     update_cycle_test();
@@ -1809,6 +2044,7 @@ int main(void) {
     hover_leave_skips_a_destroyed_subtree_test();
     scroll_delta_preserves_sign_test();
     deliver_window_focus_test();
+    control_focus_notifications_test();
     wui_tk_ui_shutdown();
     return 0;
 }

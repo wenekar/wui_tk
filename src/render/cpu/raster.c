@@ -2265,7 +2265,7 @@ static inline WUI_TK_ALWAYS_INLINE int row_body(
     struct row_ctx c = {
         .w = w,
         .font = f->font,
-        .row = f->origin + (size_t)(job->row - f->row0) * (size_t)f->ch * (size_t)f->stride,
+        .row = f->origin + ((ptrdiff_t)job->row - (ptrdiff_t)f->row0) * (ptrdiff_t)f->ch * (ptrdiff_t)f->stride,
         .stride = (size_t)f->stride,
         .font_version = f->font_version,
         .klass = f->cache,

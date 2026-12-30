@@ -165,10 +165,9 @@ static void yasl_app_dispatch(wui_tk_app_window *window, const yasl_event *event
     wui_tk_ui_event converted;
     switch (event->type) {
         case YASL_EVENT_CLIPBOARD:
-            if (event->action != YASL_TRANSFER_OK) {
-                return;
-            }
-            converted = wui_tk_ui_event_paste(event->text, event->length, now);
+            converted = event->action == YASL_TRANSFER_OK
+                ? wui_tk_ui_event_paste(event->text, event->length, now)
+                : wui_tk_ui_event_paste(NULL, 0, now);
             converted.flags = event->clipboard.content == YASL_CLIPBOARD_FILE_PATHS
                 ? WUI_TK_PASTE_FILE_PATHS : 0u;
             break;
@@ -334,7 +333,8 @@ static void yasl_app_copy(void *userdata, wui_tk_str text) {
 
 static void yasl_app_paste(void *userdata) {
     yasl_app_window *state = userdata;
-    (void)yasl_clipboard_request(state->surface, YASL_CLIPBOARD);
+    wui_tk_app_window *window = yasl_surface_get_userdata(state->surface);
+    wui_tk_yasl_request_paste(window->ui, state->surface, YASL_CLIPBOARD);
 }
 
 static uint32_t yasl_app_double_click_interval(void *userdata) {

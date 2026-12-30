@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "host/yasl/events.h"
 #include "host/yasl/internal.h"
 #include "wui_tk/input.h"
 #include "wui_tk/platform.h"
@@ -161,7 +162,7 @@ static void window_ui_copy_text(void *userdata, wui_tk_str text)
 static void window_ui_paste_text(void *userdata)
 {
     wui_tk_yasl_window *w = userdata;
-    wui_tk_yasl_window_paste(w, WUI_TK_YASL_CLIPBOARD);
+    wui_tk_yasl_request_paste(&w->ui.screen, w->surface, YASL_CLIPBOARD);
 }
 
 static void window_ui_copy_primary(void *userdata, wui_tk_str text)
@@ -172,7 +173,7 @@ static void window_ui_copy_primary(void *userdata, wui_tk_str text)
 static void window_ui_paste_primary(void *userdata)
 {
     wui_tk_yasl_window *w = userdata;
-    wui_tk_yasl_window_paste(w, WUI_TK_YASL_PRIMARY);
+    wui_tk_yasl_request_paste(&w->ui.screen, w->surface, YASL_PRIMARY);
 }
 
 static void window_ui_set_text_input(

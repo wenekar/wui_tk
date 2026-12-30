@@ -158,12 +158,13 @@ static enum wui_tk_yasl_input_result ui_input_dispatch(
     case WUI_TK_INPUT_KIND_PASTE:
         event = wui_tk_ui_event_paste(ev->paste.data, ev->paste.len, now_ms);
         event.flags = ev->paste.file_paths ? WUI_TK_PASTE_FILE_PATHS : 0u;
-        /* A paste goes to the focused widget. The release of a text drop
-         * goes only to its drop location. */
         if (ev->paste.dropped) {
             route_release(w, ev->paste.pos, &event, now_ms);
         } else {
-            wui_tk_surface_dispatch(keys, &event);
+            /* A native menu can have keyboard focus while the main surface
+             * is waiting for an earlier clipboard request. */
+            wui_tk_surface *screen = wui_tk_yasl_ui_surface(w);
+            wui_tk_surface_dispatch(screen && screen->impl.paste_count ? screen : keys, &event);
         }
         return WUI_TK_YASL_INPUT_HANDLED;
     case WUI_TK_INPUT_KIND_DROP_FILES:
@@ -382,7 +383,6 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
         if (!ev->focus.focused) {
             wui_tk_yasl_ui_ptr(w)->replace_key_text = false;
             wui_tk_yasl_ui_ptr(w)->key_to_keymap = false;
-            wui_tk_surface_cancel_capture(&wui_tk_yasl_ui_ptr(w)->screen);
         }
         wui_tk_ui_event focus = wui_tk_ui_event_window_focus(
             ev->focus.focused,

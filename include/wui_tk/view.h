@@ -1454,9 +1454,9 @@ WUI_TK_EXPORT bool wui_tk_widget_is_style_current(const struct wui_tk_widget *wi
  * delivery. Pass NULL for fn to clear only the generic handler. The toolkit borrows
  * userdata and accepts a NULL widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_action_handler(struct wui_tk_widget *widget, wui_tk_action_fn fn, void *userdata);
-/* Registers fn and userdata to receive raw surface events after the widget's own
- * callback. Pass NULL for fn to clear the handler. Does nothing for a NULL or destroyed
- * widget. */
+/* Registers fn and userdata to run after the widget callback for focus
+ * notifications and for events that the widget did not consume. Pass NULL for
+ * fn to clear the handler. Does nothing for a NULL or destroyed widget. */
 WUI_TK_EXPORT void wui_tk_widget_set_event_handler(struct wui_tk_widget *widget, wui_tk_event_fn fn, void *userdata);
 /* Registers fn and userdata as the top-down key-capture callback of widget, replacing any
  * previous callback. Pass NULL for fn to clear the callback. Does nothing for a NULL or
@@ -1705,6 +1705,8 @@ typedef struct wui_tk_text_input {
 } wui_tk_text_input;
 
 /* Host callbacks supplied to wui_tk_surface_create() or wui_tk_surface_init().
+ * Complete each paste request with a WUI_TK_EVENT_PASTE on the requesting
+ * surface, in request order. Send empty text for a failed transfer.
  * Zero-initialized {0} uses no-op defaults. */
 typedef struct wui_tk_surface_host {
     void (*request_frame)(void *userdata);
@@ -1757,7 +1759,9 @@ typedef struct wui_tk_surface_impl {
     size_t focus_count;
     size_t focus_cap;
     struct wui_tk_widget *default_focus;
-    struct wui_tk_widget *paste_target;
+    struct wui_tk_widget **paste_targets;
+    size_t paste_count;
+    size_t paste_cap;
     struct wui_tk_widget *context_target;
     struct wui_tk_widget *last_press_widget;
     uint32_t last_press_button;
@@ -1922,13 +1926,15 @@ WUI_TK_EXPORT void wui_tk_surface_resize(struct wui_tk_surface *surface, wui_tk_
 WUI_TK_EXPORT wui_tk_vec2i wui_tk_surface_viewport(const struct wui_tk_surface *surface);
 
 /* Dispatches event to the widgets of surface according to the kind of event, including
- * overlays, the modal widget, and the focused widget. Returns true when a widget consumes
+ * overlays, the modal widget, and the focused widget. Losing window focus cancels
+ * pointer capture before event delivery. Returns true when a widget consumes
  * event and false when surface or event is NULL, when surface is busy, or when no widget
  * consumes event. Posted callbacks can destroy surface before dispatch returns. */
 WUI_TK_EXPORT bool wui_tk_surface_dispatch(struct wui_tk_surface *surface, const wui_tk_ui_event *event);
 /* Delivers a window focus change event to root and, when the focused widget on surface
  * does not lie on the path from the open modal or root to its ancestors, to the focused
- * widget first. Does nothing when event is NULL; skips the focused-widget check when
+ * widget first. Losing window focus cancels pointer capture before event delivery.
+ * Does nothing when event is NULL. Skips the focused-widget check when
  * surface is NULL and skips root delivery when root is NULL. */
 WUI_TK_EXPORT void wui_tk_surface_deliver_window_focus(
     struct wui_tk_surface *surface,
@@ -2014,9 +2020,9 @@ WUI_TK_EXPORT bool wui_tk_surface_can_paste(const struct wui_tk_surface *surface
 /* Copies text through the copy-text host callback of surface. Returns false when surface,
  * text, or the copy-text callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_copy_text(struct wui_tk_surface *surface, const char *text);
-/* Requests text through the paste-text host callback of surface for delivery to the focused
- * widget. Returns false when surface, the focused widget, or the paste-text callback is
- * NULL. */
+/* Requests clipboard text for the currently focused widget. The reply follows
+ * that widget across focus changes and is discarded if the widget detaches.
+ * Returns false if the surface, focus, callback, or queue storage is unavailable. */
 WUI_TK_EXPORT bool wui_tk_surface_paste_text(struct wui_tk_surface *surface);
 /* Returns true when the host of surface provides a copy-primary callback. Returns false for
  * a NULL surface. */
@@ -2027,9 +2033,16 @@ WUI_TK_EXPORT bool wui_tk_surface_can_paste_primary(const struct wui_tk_surface 
 /* Copies text through the copy-primary host callback of surface. Returns false when
  * surface, text, or the copy-primary callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_copy_primary(struct wui_tk_surface *surface, const char *text);
-/* Requests text through the paste-primary host callback of surface. Returns false when
- * surface or the paste-primary callback is NULL. */
+/* Requests the primary selection for the currently focused widget. Discards
+ * the reply if no widget has focus at request time or the widget detaches.
+ * Returns false if the surface, callback, or queue storage is unavailable. */
 WUI_TK_EXPORT bool wui_tk_surface_paste_primary(struct wui_tk_surface *surface);
+/* Feature flag indicating support for canceling pending clipboard deliveries by widget. */
+#define WUI_TK_HAS_CANCEL_PASTE 1
+/* Cancels pending paste requests for widget and its descendants. Call
+ * wui_tk_widget_cancel_paste() when a live widget changes its editing target.
+ * Accepts NULL. */
+WUI_TK_EXPORT void wui_tk_widget_cancel_paste(struct wui_tk_widget *widget);
 /* Reports input through the set-text-input host callback of surface. Returns false when
  * surface or the set-text-input callback is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_set_text_input(struct wui_tk_surface *surface, const wui_tk_text_input *input);

@@ -380,6 +380,52 @@ static void clamp_after_placement_test(void) {
     finish(&surface, root, &sheet);
 }
 
+static wui_tk_vec2i wrapped_measure(const wui_tk_widget *widget, wui_tk_constraints constraints) {
+    (void)widget;
+    int32_t height = constraints.max.x < 150 ? 180 : 40;
+    return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(200, height));
+}
+
+/* Placement starts with the height measured at the previous width. The interim range
+   must not discard an offset that fits after text wraps at its new width. */
+static void rewrapped_offset_test(void) {
+    static const wui_tk_widget_ops wrapped_ops = {
+        .name = "wrapped",
+        .measure_px = wrapped_measure,
+        .width_sensitive = true,
+    };
+    wui_tk_css_sheet sheet = { 0 };
+    parse(&sheet, ".list { overflow-y: auto; align-items: stretch; }");
+    wui_tk_widget *list = column(NULL, "list");
+    wui_tk_widget wrapped = { 0 };
+    wui_tk_widget_init(&wrapped, &wrapped_ops, NULL);
+    assert(wui_tk_widget_add_child(list, &wrapped));
+    wui_tk_surface surface = { 0 };
+    show(&surface, list, &sheet, wui_tk_vec2i_make(200, 60));
+    assert(vec_eq(range_of(list), 0, 0));
+    wui_tk_widget_invalidate_flags(list, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, INT32_MAX)) == WUI_TK_OK);
+    wui_tk_widget_layout(list, wui_tk_rect2i_make(0, 0, 100, 60));
+    assert(vec_eq(range_of(list), 0, 120));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 120));
+    assert(rect_is(wrapped.bounds, 0, -120, 100, 180));
+
+    assert(wui_tk_widget_set_scroll_offset(list, wui_tk_vec2i_make(0, 90)) == WUI_TK_OK);
+    wui_tk_constraints wide = { .max = wui_tk_vec2i_make(200, INT32_MAX) };
+    assert(vec_eq(wui_tk_widget_measure(&wrapped, wide), 200, 40));
+    wui_tk_widget_layout(list, list->bounds);
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 90));
+    assert(rect_is(wrapped.bounds, 0, -90, 100, 180));
+
+    wui_tk_widget_layout(list, wui_tk_rect2i_make(0, 0, 200, 60));
+    assert(vec_eq(range_of(list), 0, 0));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    wui_tk_widget_layout(list, wui_tk_rect2i_make(0, 0, 100, 60));
+    assert(vec_eq(wui_tk_widget_scroll_offset(list), 0, 0));
+    assert(rect_is(wrapped.bounds, 0, 0, 100, 180));
+    finish(&surface, list, &sheet);
+}
+
 /* A request far past the range while layout is pending, such as INT32_MAX to scroll to the
    end after appending rows, places the rows at the end of the range with their exact sizes,
    including the children of a nested row. A first layout whose natural size underestimates
@@ -536,6 +582,7 @@ int main(void) {
     table_row_in_list_test();
     stack_scroll_container_test();
     clamp_after_placement_test();
+    rewrapped_offset_test();
     pending_offset_past_range_test();
     anchored_child_in_stack_test();
     stack_alignment_in_scroll_container_test();

@@ -142,6 +142,26 @@ static void test_null_and_unmapped_events(void) {
     wui_tk_surface_destroy(&surface);
 }
 
+static void test_deferred_clipboard_requests(void) {
+    wui_tk_host_sdl3_surface_state state = {0};
+    wui_tk_surface_host host = wui_tk_host_sdl3_surface_host(&state, NULL);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, &host, NULL);
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_set_focusable(&root, true);
+    assert(wui_tk_surface_set_root(&surface, &root));
+    wui_tk_widget_focus(&root);
+    assert(wui_tk_surface_paste_text(&surface));
+    assert(wui_tk_surface_paste_text(&surface));
+    dispatch_keydown(&state, &surface, SDLK_LEFT, SDL_KMOD_NONE);
+    assert(state.paste_pending && surface.impl.paste_count == 1);
+    dispatch_keydown(&state, &surface, SDLK_RIGHT, SDL_KMOD_NONE);
+    assert(!state.paste_pending && surface.impl.paste_count == 0);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(&root);
+}
+
 static void test_pointer_dpr_clicks_and_modifiers(void) {
     wui_tk_host_sdl3_surface_state state = {0};
     wui_tk_surface_host host = wui_tk_host_sdl3_surface_host(&state, NULL);
@@ -477,6 +497,7 @@ static void test_nonfinite_coords_and_resize_pacer_overflow(void) {
 
 int main(void) {
     test_null_and_unmapped_events();
+    test_deferred_clipboard_requests();
     test_pointer_dpr_clicks_and_modifiers();
     test_mouse_wheel_scrolling();
     test_mouse_wheel_diagonal_and_nan();

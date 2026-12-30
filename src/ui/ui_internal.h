@@ -149,6 +149,14 @@ bool wui_tk_widget_notify_with_fallback(
     bool (*fallback)(wui_tk_widget *source, const wui_tk_action *action));
 void wui_tk_widget_storage_enter(void);
 void wui_tk_widget_storage_leave(void);
+/* Stack-allocated watch cleared by wui_tk_widget_destroy() before a caller can free a
+ * caller-owned widget during a callback. */
+typedef struct wui_tk_widget_watch {
+    const struct wui_tk_widget *widget;
+    struct wui_tk_widget_watch *previous;
+} wui_tk_widget_watch;
+void wui_tk_widget_watch_push(wui_tk_widget_watch *watch, const struct wui_tk_widget *widget);
+void wui_tk_widget_watch_pop(wui_tk_widget_watch *watch);
 /* Forgets cached sizes during layout without scheduling another pass. */
 void wui_tk_widget_forget_measurements(const wui_tk_widget *widget);
 void wui_tk_widget_mark_style_dirty(struct wui_tk_widget *widget);
@@ -353,7 +361,7 @@ void wui_tk_surface_sync_pseudo_chain(struct wui_tk_surface *surface, struct wui
 
 /* Scroll state that a widget allocates the first time it lays out as a scroll container or
  * receives an offset. offset is the requested offset, and applied is the offset by which
- * the children are currently translated; the two differ only before the first layout. */
+ * layout translated the children. They can differ while layout is pending or in progress. */
 typedef struct wui_tk_widget_scroll {
     wui_tk_vec2i offset;
     wui_tk_vec2i applied;

@@ -1,5 +1,6 @@
 test_assert_args = is_msvc_syntax ? ['/UNDEBUG'] : ['-UNDEBUG']
 has_c_threads = system != 'windows' or cc.has_header('threads.h')
+lsan_supp_opt = 'suppressions=' + (meson.project_source_root() / 'tests' / 'sanitizers' / 'lsan.supp')
 
 dirgraph_script = meson.project_source_root() / 'tools' / 'dev' / 'dirgraph.py'
 test('wui_tk_dirgraph_self_test', python, args: ['-I', dirgraph_script, '--self-test'])
@@ -160,14 +161,18 @@ if has_yasl or has_sdl3
             elif renderer == 'vulkan' and system != 'darwin'
                 presented = 'shown'
             endif
+            app_test_env = environment({
+                'WUI_TK_SURFACE': surface,
+                'WUI_TK_RENDERER': renderer,
+                'WUI_TK_TEST_PRESENTED': presented,
+            })
+            if renderer == 'vulkan' and get_option('b_sanitize').contains('address')
+                app_test_env.set('LSAN_OPTIONS', lsan_supp_opt)
+            endif
             test(
                 'wui_tk_app_' + surface + '_' + renderer,
                 app_run_test,
-                env: [
-                    'WUI_TK_SURFACE=' + surface,
-                    'WUI_TK_RENDERER=' + renderer,
-                    'WUI_TK_TEST_PRESENTED=' + presented,
-                ],
+                env: app_test_env,
                 is_parallel: false,
                 timeout: 15,
             )
@@ -407,7 +412,7 @@ test('wui_tk_font_cache', test_font_cache)
 
 render_test_env = environment()
 if get_option('b_sanitize').contains('address')
-    render_test_env.set('LSAN_OPTIONS', 'suppressions=' + (meson.project_source_root() / 'tests' / 'sanitizers' / 'lsan.supp'))
+    render_test_env.set('LSAN_OPTIONS', lsan_supp_opt)
 endif
 
 if has_c_threads
@@ -610,7 +615,7 @@ if has_metal
     # the test's frame loop without a pool checks for.
     metal_external_env = environment({'OBJC_DEBUG_MISSING_POOLS': 'YES'})
     if get_option('b_sanitize').contains('address')
-        metal_external_env.set('LSAN_OPTIONS', 'suppressions=' + (meson.project_source_root() / 'tests' / 'sanitizers' / 'lsan.supp'))
+        metal_external_env.set('LSAN_OPTIONS', lsan_supp_opt)
     endif
     test('wui_tk_metal_external', test_metal_external, env: metal_external_env)
 endif

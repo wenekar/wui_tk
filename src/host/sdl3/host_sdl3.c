@@ -256,7 +256,8 @@ static void hs3_flush_paste(
     if (!state->paste_pending) {
         return;
     }
-    state->paste_pending = false;
+    /* A dispatch can close the surface, so complete one request per event. */
+    state->paste_pending = surface->impl.paste_count > 1;
     char *text = SDL_GetClipboardText();
     wui_tk_str paste = wui_tk_cstr(text);
     wui_tk_ui_event ev = wui_tk_ui_event_paste(paste.data, paste.len, now);

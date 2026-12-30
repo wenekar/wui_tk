@@ -1183,6 +1183,16 @@ struct slot_phase {
     _Atomic bool failed;
 };
 
+static int32_t min_job_row(const struct wui_tk_raster_job *jobs, int n) {
+    int32_t min_row = jobs[0].row;
+    for (int i = 1; i < n; i++) {
+        if (jobs[i].row < min_row) {
+            min_row = jobs[i].row;
+        }
+    }
+    return min_row;
+}
+
 static void slot_phase_run(void *ctx, int worker, int begin, int end) {
     struct slot_phase *p = (struct slot_phase *)ctx;
     struct wui_tk_raster_worker *w = &p->gr->workers[worker];
@@ -1298,8 +1308,9 @@ static bool slot_paint_region(
             gr->cache, wui_tk_vec2i_make(cw, ch), font_version, l0_fg, l0_bg,
             cells > INT32_MAX ? INT32_MAX : (int)cells,
             gr->cache_workers, n_cache);
-        /* Anchor origin at the first direct row so pointer math stays within fb->pixels. */
-        int32_t origin_row0 = gr->jobs[0].row;
+        /* Anchor origin at the smallest direct row so row offsets stay nonnegative
+         * and within fb->pixels. */
+        int32_t origin_row0 = min_job_row(gr->jobs, n_direct);
         int64_t origin_y = (int64_t)gv->rect.y + (int64_t)origin_row0 * ch;
         struct wui_tk_raster_frame rf = {
             .font = gfont,
@@ -1685,8 +1696,9 @@ static bool slot_update_incremental(
             gr->cache, wui_tk_vec2i_make(cw, ch), key.font_version, l0_fg, l0_bg,
             cells > INT32_MAX ? INT32_MAX : (int)cells,
             gr->cache_workers, n_cache);
-        /* Anchor origin at the first direct row so pointer math stays within fb->pixels. */
-        int32_t origin_row0 = gr->jobs[0].row;
+        /* Anchor origin at the smallest direct row so row offsets stay nonnegative
+         * and within fb->pixels. */
+        int32_t origin_row0 = min_job_row(gr->jobs, n_direct);
         int64_t origin_y = (int64_t)gv->rect.y + (int64_t)origin_row0 * ch;
         struct wui_tk_raster_frame rf = {
             .font = gfont,

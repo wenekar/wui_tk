@@ -72,6 +72,7 @@ typedef struct layout_pass {
     bool failed;
     bool has_width_sensitive;
     bool needs_measure_place;
+    bool pending_scroll;
     layout_node inline_nodes[LAYOUT_INLINE_CAP];
     size_t inline_scratch[LAYOUT_INLINE_CAP];
 } layout_pass;
@@ -89,6 +90,7 @@ static inline void pass_init(layout_pass *pass, bool measuring, bool applying) {
     pass->failed = false;
     pass->has_width_sensitive = false;
     pass->needs_measure_place = false;
+    pass->pending_scroll = false;
 }
 
 static inline int32_t round_edge(float value) {
@@ -847,7 +849,7 @@ static void node_content_end(const layout_pass *pass, const layout_node *node, f
    Then clamps the requested offset to the maximum and moves the children when the clamped
    offset differs from placed. */
 static WUI_TK_LAYOUT_NOINLINE void settle_scroll(
-    const layout_pass *pass,
+    layout_pass *pass,
     const layout_node *node,
     wui_tk_vec2i placed,
     const float virtual_ext[2]) {
@@ -864,7 +866,14 @@ static WUI_TK_LAYOUT_NOINLINE void settle_scroll(
         }
         max[axis] = round_edge(extent - node->size[axis]);
     }
+    wui_tk_widget_scroll *scroll = node->widget->impl.scroll;
+    wui_tk_vec2i requested = scroll ? scroll->offset : wui_tk_vec2i_make(0, 0);
     wui_tk_scroll_settle(node->widget, node->scroll_axes, wui_tk_vec2i_make(max[0], max[1]), placed);
+    /* Wrapping at the assigned width can increase the range on a later attempt. */
+    if (pass->has_width_sensitive && scroll && !wui_tk_vec2i_eq(scroll->applied, requested)) {
+        scroll->offset = requested;
+        pass->pending_scroll = true;
+    }
 }
 
 static void place_flow_children(
@@ -1647,12 +1656,22 @@ static WUI_TK_LAYOUT_NOINLINE void layout_place_full(
         if (attempt > 0) {
             compute_naturals(&pass);
         }
+        pass.pending_scroll = false;
         place_node(&pass, 0u, pos, size);
         if (!pass.has_width_sensitive || !remeasure_width_sensitive(&pass)) {
             break;
         }
         if (attempt == 3) {
             wui_tk_widget_invalidate_flags(root, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+        }
+    }
+    if (pass.pending_scroll) {
+        for (size_t i = 0; i < pass.count; i++) {
+            const layout_node *node = &pass.nodes[i];
+            if (node->container && node->scroll_axes && node->widget->impl.scroll) {
+                wui_tk_widget_scroll *scroll = node->widget->impl.scroll;
+                scroll->offset = scroll->applied;
+            }
         }
     }
     pass_destroy(&pass);

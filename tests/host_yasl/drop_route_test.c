@@ -3,13 +3,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <yasl/yasl.h>
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/input.h"
 #include "wui_tk/view.h"
 
 /*
- * - A paste always goes to the focused widget.
+ * - A requested paste targets the widget focused when the request began.
  * - Only a drop release goes to the drop target, and the drop location on the
  *   window surface gives it.
  * - A drop release goes to the widget at its drop location, and it bubbles up
@@ -530,8 +531,71 @@ static void drop_on_a_modal_part_outside_its_bounds_test(void)
     wui_tk_widget_destroy(&root);
 }
 
+static void mock_paste_request(void *userdata)
+{
+    (void)userdata;
+}
+
+static void clipboard_transfer_order_test(void)
+{
+    struct fixture f;
+    show(&f);
+    wui_tk_surface *surface = wui_tk_yasl_ui_surface(f.window);
+    wui_tk_widget_set_focusable(&f.mark.widget, true);
+    wui_tk_widget_focus(&f.pane.widget);
+    /* The headless window has no native surface to start a transfer. */
+    assert(wui_tk_surface_paste_text(surface));
+    assert(surface->impl.paste_count == 0);
+
+    surface->impl.host.paste_text = mock_paste_request;
+    assert(wui_tk_surface_paste_text(surface));
+    wui_tk_widget_focus(&f.mark.widget);
+    assert(wui_tk_surface_paste_text(surface));
+    wui_tk_widget_focus(&f.pane.widget);
+    struct yasl_event failed = { .type = YASL_EVENT_CLIPBOARD, .action = YASL_TRANSFER_FAILED };
+    struct yasl_event success = {
+        .type = YASL_EVENT_CLIPBOARD, .action = YASL_TRANSFER_OK, .text = "abc", .length = 3,
+    };
+    wui_tk_yasl_window_native_input(f.window, &failed);
+    wui_tk_yasl_window_native_input(f.window, &success);
+    wui_tk_input_queue *queue = wui_tk_yasl_window_input_queue(f.window);
+    wui_tk_input_event event;
+    while (wui_tk_input_queue_take(queue, &event)) {
+        route(f.window, event);
+        wui_tk_input_event_release(&event);
+    }
+    assert(!surface->impl.paste_count && !f.pane.drop && f.mark.drop == 1);
+
+    /* A full input queue loses the middle transfer, but the other two
+     * deliveries keep their original targets. */
+    assert(wui_tk_surface_paste_text(surface));
+    wui_tk_widget_focus(&f.mark.widget);
+    assert(wui_tk_surface_paste_text(surface));
+    wui_tk_widget_focus(&f.pane.widget);
+    assert(wui_tk_surface_paste_text(surface));
+    wui_tk_widget_focus(&f.mark.widget);
+    wui_tk_yasl_window_native_input(f.window, &success);
+    wui_tk_input_event key = { .kind = WUI_TK_INPUT_KIND_KEY };
+    for (unsigned i = 2; i < WUI_TK_INPUT_QUEUE_SIZE; ++i) {
+        assert(wui_tk_input_queue_add(queue, &key) == WUI_TK_INPUT_PUSH_OK);
+    }
+    wui_tk_yasl_window_native_input(f.window, &success);
+    assert(wui_tk_input_queue_take(queue, &event));
+    route(f.window, event);
+    wui_tk_input_event_release(&event);
+    assert(f.pane.drop == 1 && f.mark.drop == 1);
+    wui_tk_yasl_window_native_input(f.window, &success);
+    while (wui_tk_input_queue_take(queue, &event)) {
+        if (event.kind == WUI_TK_INPUT_KIND_PASTE) route(f.window, event);
+        wui_tk_input_event_release(&event);
+    }
+    assert(!surface->impl.paste_count && f.pane.drop == 2 && f.mark.drop == 1);
+    teardown(&f);
+}
+
 int main(void)
 {
+    clipboard_transfer_order_test();
     text_drag_marks_the_widget_at_its_position_test();
     position_drop_goes_to_the_marked_widget_test();
     text_drag_marks_the_focused_widget_test();
