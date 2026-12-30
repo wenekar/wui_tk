@@ -1048,6 +1048,22 @@ static void test_caret_helpers_multibyte(void) {
         }
     }
 
+    /* A new complete line should fit just as it does after its metrics
+     * are cached. A smaller limit must still stop at a grapheme boundary. */
+    const char *lines[] = { "Ln 55, Col 101", "office", "a\xCC\x81" "bc", "x\tX" };
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        wui_tk_str sample = wui_tk_cstr(lines[i]);
+        size_t n;
+        float w, again;
+        assert(wui_tk_font_fit_text(s, &style, sample, 10000.0f, &n, &w) == WUI_TK_OK);
+        assert(n == sample.len && w > 0.0f);
+        assert(wui_tk_font_fit_text(s, &style, sample, w, &n, &again) == WUI_TK_OK);
+        assert(n == sample.len && approx_eq(w, again, 0.01f));
+        assert(wui_tk_font_fit_text(s, &style, sample, w / 2, &n, &again) == WUI_TK_OK);
+        assert(n < sample.len && again <= w / 2 + 0.01f);
+        if (i == 2u) assert(n == 0u || n >= 3u);
+    }
+
     /* The helpers measure the first line; a CRLF ending stays outside the line. */
     wui_tk_str two = wui_tk_cstr("ab\r\ncd");
     size_t len = 0u;

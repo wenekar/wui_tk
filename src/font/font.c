@@ -4697,28 +4697,11 @@ static wui_tk_str font_first_line(wui_tk_str utf8) {
     return line;
 }
 
-/* Lays out line without wrapping and fills sys->scratch_caret[0..*out_cp_count) with the
- * logical advance that each code point adds to caret positions, in logical order. A glyph
- * that covers several grapheme clusters, such as a ligature, shares its advance evenly among
- * their first code points, so a caret can stop inside the ligature. */
-static wui_tk_status font_caret_layout_locked(wui_tk_font_system *sys, uint32_t chain,
-                                              float size_px, float dpr, wui_tk_str line,
-                                              uint32_t *out_cp_count,
-                                              wui_tk_text_bounds *out_bounds,
-                                              bool *out_had_missing,
-                                              uint8_t *out_fit_flags) {
+/* Distribute glyph advances over grapheme starts in logical order. A
+ * ligature can span several possible caret positions. */
+static wui_tk_status font_collect_carets_locked(wui_tk_font_system *sys, wui_tk_str line,
+                                               uint32_t glyph_count, uint32_t *out_cp_count) {
     *out_cp_count = 0u;
-    if (wui_tk_str_is_empty(line)) {
-        return WUI_TK_OK;
-    }
-    uint32_t glyph_count = 0u;
-    wui_tk_status st = font_layout_lh_locked(
-        sys, chain, size_px, dpr, wui_tk_vec2f_make(0.0f, 0.0f),
-        line, 0.0f, 0.0f, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &glyph_count,
-        out_bounds, out_had_missing, out_fit_flags);
-    if (st != WUI_TK_OK) {
-        return st;
-    }
     /* Decoding again restores the code point and byte arrays that the layout used, because
      * glyph clusters index them. */
     uint32_t cp_count = decode_utf8_stream_locked(sys, line, NULL);
@@ -4783,6 +4766,20 @@ static wui_tk_status font_caret_layout_locked(wui_tk_font_system *sys, uint32_t 
     return WUI_TK_OK;
 }
 
+static wui_tk_status font_caret_layout_locked(wui_tk_font_system *sys, uint32_t chain,
+                                              float size_px, float dpr, wui_tk_str line,
+                                              uint32_t *out_cp_count) {
+    *out_cp_count = 0u;
+    if (wui_tk_str_is_empty(line)) {
+        return WUI_TK_OK;
+    }
+    uint32_t glyph_count = 0u;
+    wui_tk_status st = font_layout_lh_locked(
+        sys, chain, size_px, dpr, wui_tk_vec2f_make(0.0f, 0.0f),
+        line, 0.0f, 0.0f, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &glyph_count, NULL, NULL, NULL);
+    return st == WUI_TK_OK ? font_collect_carets_locked(sys, line, glyph_count, out_cp_count) : st;
+}
+
 wui_tk_status wui_tk_font_caret_x_desc(
     wui_tk_font_system *sys,
     const wui_tk_font_desc *desc,
@@ -4802,8 +4799,7 @@ wui_tk_status wui_tk_font_caret_x_desc(
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     uint32_t cp_count = 0u;
     wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
-                                                font_desc_dpr(sys, desc), line, &cp_count,
-                                                NULL, NULL, NULL);
+                                                font_desc_dpr(sys, desc), line, &cp_count);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4854,8 +4850,7 @@ wui_tk_status wui_tk_font_hit_test_desc(
     uint32_t chain = font_chain_for_desc_locked(sys, desc);
     uint32_t cp_count = 0u;
     wui_tk_status st = font_caret_layout_locked(sys, chain, desc->size_px,
-                                                font_desc_dpr(sys, desc), line, &cp_count,
-                                                NULL, NULL, NULL);
+                                                font_desc_dpr(sys, desc), line, &cp_count);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4899,6 +4894,11 @@ wui_tk_status wui_tk_font_hit_test_desc(
     return WUI_TK_OK;
 }
 
+static bool font_line_fits(uint8_t flags, float width, float limit) {
+    return ((flags & WUI_TK_MEASURE_FLAG_SIMPLE_FIT) && width <= limit + 1e-3f) ||
+           ((flags & WUI_TK_MEASURE_FLAG_MONOTONIC_FIT) && width <= limit + 0.5e-3f);
+}
+
 wui_tk_status wui_tk_font_fit_text_desc(
     wui_tk_font_system *sys,
     const wui_tk_font_desc *desc,
@@ -4937,11 +4937,7 @@ wui_tk_status wui_tk_font_fit_text_desc(
             sys, chain, size_key, eff_dpr, 0.0f, line, &mhash, &mset, &mtag);
         if (sl) {
             already_cached = true;
-            bool fits = ((sl->flags & WUI_TK_MEASURE_FLAG_SIMPLE_FIT) != 0u &&
-                         sl->width <= max_width_px + 1e-3f) ||
-                        ((sl->flags & WUI_TK_MEASURE_FLAG_MONOTONIC_FIT) != 0u &&
-                         sl->width <= max_width_px + 0.5e-3f);
-            if (fits) {
+            if (font_line_fits(sl->flags, sl->width, max_width_px)) {
                 float w = sl->width;
                 wui_tk_font_mutex_unlock(&sys->mutex);
                 *out_byte_len = line.len;
@@ -4952,15 +4948,15 @@ wui_tk_status wui_tk_font_fit_text_desc(
             }
         }
     }
-    uint32_t cp_count = 0u;
+    uint32_t glyph_count = 0u;
     wui_tk_text_bounds bounds;
     bool had_missing = false;
     uint8_t fit_flags = 0u;
     bool want_cache = cacheable && !already_cached;
-    wui_tk_status st = font_caret_layout_locked(
-        sys, chain, desc->size_px, eff_dpr, line, &cp_count,
-        want_cache ? &bounds : NULL, want_cache ? &had_missing : NULL,
-        want_cache ? &fit_flags : NULL);
+    wui_tk_status st = font_layout_lh_locked(
+        sys, chain, desc->size_px, eff_dpr, wui_tk_vec2f_make(0.0f, 0.0f), line,
+        0.0f, 0.0f, 0.0f, LAYOUT_SCRATCH_METRICS, NULL, 0u, &glyph_count,
+        &bounds, &had_missing, &fit_flags);
     if (st != WUI_TK_OK) {
         wui_tk_font_mutex_unlock(&sys->mutex);
         return st;
@@ -4968,6 +4964,22 @@ wui_tk_status wui_tk_font_fit_text_desc(
     if (want_cache && !had_missing) {
         measure_cache_insert_locked(
             sys, chain, size_key, eff_dpr, 0.0f, line, mhash, mset, mtag, &bounds, fit_flags);
+    }
+    /* Nonnegative advances guarantee that every prefix fits when the
+     * complete line fits. Only a partial fit needs individual carets. */
+    if (font_line_fits(fit_flags, bounds.width, max_width_px)) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        *out_byte_len = line.len;
+        if (out_width) {
+            *out_width = bounds.width;
+        }
+        return WUI_TK_OK;
+    }
+    uint32_t cp_count = 0u;
+    st = font_collect_carets_locked(sys, line, glyph_count, &cp_count);
+    if (st != WUI_TK_OK) {
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        return st;
     }
     /* The tolerance absorbs float rounding, so a width that a measurement returned fits the
      * same string again. */
