@@ -580,11 +580,27 @@ static void scene_border_test(void) {
 static void scene_wavy_underline_test(void) {
     wui_tk_scene s = {0};
     assert(wui_tk_scene_add_wavy_underline_px(&s, r_at(0, 10, 8, 1), 2, 8, 1, argb(0xFF112233u)) == WUI_TK_OK);
-    assert(s.op_count == 4u && wui_tk_scene_is_valid(&s));
-    assert(wui_tk_rect2i_eq(s.ops[0].bounds_px, r_at(0, 11, 2, 1)));
-    assert(wui_tk_rect2i_eq(s.ops[1].bounds_px, r_at(2, 10, 2, 1)));
-    assert(wui_tk_rect2i_eq(s.ops[2].bounds_px, r_at(4, 10, 2, 1)));
-    assert(wui_tk_rect2i_eq(s.ops[3].bounds_px, r_at(6, 11, 2, 1)));
+    assert(s.op_count == 1u && wui_tk_scene_is_valid(&s));
+    assert(s.ops[0].kind == WUI_TK_OP_WAVY_UNDERLINE);
+    assert(wui_tk_rect2i_eq(s.ops[0].bounds_px, r_at(0, 10, 8, 2)));
+    assert(s.ops[0].wave.half_period == 4 && s.ops[0].wave.steps == 2);
+    uint64_t key = s.op_keys[0].hash;
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_add_wavy_underline_px(
+        &s, r_at(0, 10, 8, 1), 2, 6, 1, argb(0xFF112233u)) == WUI_TK_OK);
+    assert(s.op_keys[0].hash != key);
+
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_add_wavy_underline_px(
+        &s, r_at(0, 10, 8, 1), 1, 8, 2, argb(0xFF112233u)) == WUI_TK_OK);
+    assert(s.op_count == 1u && s.ops[0].kind == WUI_TK_OP_RECT);
+    assert(wui_tk_rect2i_eq(s.ops[0].bounds_px, r_at(0, 10, 8, 2)));
+
+    assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+    assert(wui_tk_scene_add_wavy_underline_px(
+        &s, r_at(-10, -20, INT32_MAX, 1), 2, 8, INT32_MAX, argb(0xFF112233u)) == WUI_TK_OK);
+    assert(s.op_count == 2u && s.ops[0].bounds_px.height == INT32_MAX);
+    assert(s.ops[1].bounds_px.y == INT32_MAX - 21 && s.ops[1].bounds_px.height == 2);
 
     assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
     assert(wui_tk_scene_add_wavy_underline_px(&s, r_at(0, 0, 0, 1), 2, 8, 1, argb(0xFF112233u)) == WUI_TK_OK);

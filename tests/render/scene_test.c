@@ -137,6 +137,50 @@ static void test_blend_span_backgrounds(void) {
     wui_tk_scene_destroy(&scene);
 }
 
+/* Reconstruct each stair from the original half-period boundaries to check
+ * partial first and last steps independently of the renderer's clip walk. */
+static void test_wavy_underline_pixels(void) {
+    enum { W = 87, H = 16 };
+    const uint32_t fg = 0xAD6174F8u, bg = 0xFF192837u;
+    const int periods[] = { -4, 2, 7, 8, 12, 25, 107 };
+    wui_tk_scene scene = {0};
+    uint32_t out[W * H];
+    uint32_t expected[W * H];
+    for (size_t p = 0; p < sizeof(periods) / sizeof(periods[0]); p++) {
+        for (int amp = 1; amp <= 7; amp++) {
+            const int half = wui_tk_max_i32(1, periods[p] / 2);
+            const int steps = wui_tk_min_i32(amp, half);
+            const int thick = 1 + amp % 3;
+            for (int x = -25; x < 10; x += 3) {
+                wui_tk_rect2i run = wui_tk_rect2i_make(x, 2, 79, 1);
+                wui_tk_rect2i clip = wui_tk_rect2i_make(4, 3, W - 10, 5);
+                assert(wui_tk_scene_reset(&scene, (wui_tk_rect2f){0}) == WUI_TK_OK);
+                assert(wui_tk_scene_add_wavy_underline_px(
+                    &scene, run, amp, periods[p], thick, from_argb(fg)) == WUI_TK_OK);
+                fill_px(out, W * H, bg);
+                fill_px(expected, W * H, bg);
+                wui_tk_render_scene_cpu_clipped(&scene, NULL, NULL, out, W, H, W, clip);
+                for (int base = x, phase = 0; base < x + run.width; base += half, phase ^= 1) {
+                    for (int k = 0; k < steps; k++) {
+                        int y0 = run.y + (phase ? k : steps - k - 1);
+                        int left = base + k * half / steps;
+                        int right = wui_tk_min_i32(x + run.width, base + (k + 1) * half / steps);
+                        for (int y = y0; y < y0 + thick; y++) {
+                            for (int xx = left; xx < right; xx++) {
+                                if (wui_tk_rect2i_contains(clip, wui_tk_vec2i_make(xx, y))) {
+                                    expected[y * W + xx] = wui_tk_blend_px(fg, bg, fg >> 24);
+                                }
+                            }
+                        }
+                    }
+                }
+                assert(memcmp(out, expected, sizeof(out)) == 0);
+            }
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+}
+
 static void test_rounded_pixel_coverage(void) {
     /* Areas of the unit squares intersecting a quarter disk of radius 3,
      * integrated from sqrt(9 - x*x) and rounded to 8-bit coverage. */
@@ -2417,6 +2461,7 @@ int main(void) {
     assert(wui_tk_font_instance_default(g_test_fonts) != NULL);
     test_blend_modes_and_blend_rect();
     test_blend_span_backgrounds();
+    test_wavy_underline_pixels();
     test_rounded_pixel_coverage();
     test_image_shapes_text_and_gradients();
     test_solid_rect_9patch_pixel_exact_vs_full_sdf();

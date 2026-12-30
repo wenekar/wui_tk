@@ -2,6 +2,7 @@
 
 #include "render/gpu/grid_build.h"
 #include "render/internal/ink.h"
+#include "render/internal/wave.h"
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 #include "render/cpu/decor.h"
@@ -3923,6 +3924,22 @@ static bool build_scene(
                 break;
             }
             scene_rect(b, op->bounds_px, clip, color, 1.0f, (uint32_t)op->blend, canvas_rect);
+            break;
+        }
+        case WUI_TK_OP_WAVY_UNDERLINE: {
+            wui_tk_rect2i vis = gpu_op_vis(scene, op, clip, canvas_rect);
+            struct wui_tk_wave_walk walk;
+            if (!wui_tk_wave_begin(&walk, op, vis)) {
+                break;
+            }
+            b->active_rclip = gpu_rclip_resolve(b, rclip_stack, rclip_count, vis);
+            float color[4];
+            gpu_color_lut(wui_tk_color_to_argb32(op->color0), 1.0f, color);
+            wui_tk_rect2i scissor = choose_scissor(b, vis, clip, canvas_rect);
+            wui_tk_rect2i r;
+            while (!b->failed && wui_tk_wave_next(&walk, &r)) {
+                emit_solid(b, r, color, op->blend, scissor);
+            }
             break;
         }
         case WUI_TK_OP_BLEND_RECT:

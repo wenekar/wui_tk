@@ -467,6 +467,8 @@ static const char *op_kind_name(const wui_tk_scene_op *op) {
         return "text";
     case WUI_TK_OP_GRID_SLOT:
         return "grid_slot";
+    case WUI_TK_OP_WAVY_UNDERLINE:
+        return "wavy_underline";
     default:
         return "?";
     }
@@ -897,6 +899,12 @@ static void write_op(
     default:
         wui_tk_json_key(j, "color");
         write_color(j, wui_tk_color_to_argb32(op->color0));
+        if (op->kind == WUI_TK_OP_WAVY_UNDERLINE) {
+            wui_tk_json_key(j, "half_period");
+            wui_tk_json_int(j, op->wave.half_period);
+            wui_tk_json_key(j, "steps");
+            wui_tk_json_int(j, op->wave.steps);
+        }
         if (op->kind == WUI_TK_OP_BLEND_RECT || op->kind == WUI_TK_OP_CIRCLE) {
             wui_tk_json_key(j, "alpha");
             wui_tk_json_int(j, op->opacity);

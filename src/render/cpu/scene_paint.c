@@ -10,6 +10,7 @@
 #include "render/cpu/blend.h"
 #include "render/cpu/image_source.h"
 #include "render/internal/ink.h"
+#include "render/internal/wave.h"
 #include "render/gpu/grid_build.h"
 #include "render/internal/instance_image.h"
 #include "render/cpu/isa.h"
@@ -5132,6 +5133,31 @@ static void render_scene_cpu_clipped_images(
                 }
             }
             break;
+        case WUI_TK_OP_WAVY_UNDERLINE: {
+            wui_tk_rect2i vis = wui_tk_rect2i_intersect(op->bounds_px, active);
+            struct wui_tk_wave_walk walk;
+            if (!wui_tk_wave_begin(&walk, op, vis)) {
+                break;
+            }
+            bool masked = rclip_count != 0u && px_rclips_save_bg(
+                &rclip_save, rclips, rclip_count, vis, out_xrgb, stride_pixels);
+            uint32_t color = wui_tk_color_to_argb32(op->color0);
+            wui_tk_rect2i r;
+            while (wui_tk_wave_next(&walk, &r)) {
+                if (op->blend == WUI_TK_BLEND_PREMUL) {
+                    uint32_t *dst = out_xrgb + (size_t)r.y * (size_t)stride_pixels + r.x;
+                    px_blend_rect_2d(k, dst, stride_pixels, r.width, r.height,
+                                     color, op->color0.a, NULL);
+                } else {
+                    px_paint_rect_mode(out_xrgb, stride_pixels, width, height,
+                                       r, active, color, -1, op->blend);
+                }
+            }
+            if (masked) {
+                px_rclips_apply_mask(&rclip_save, rclips, rclip_count, out_xrgb, stride_pixels);
+            }
+            break;
+        }
         case WUI_TK_OP_CIRCLE:
             if (!px_op_outside_clip(op, active)) {
                 bool masked = rclip_count != 0u && px_rclips_save_bg(

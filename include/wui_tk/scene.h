@@ -78,7 +78,8 @@ typedef enum wui_tk_scene_op_kind {
     WUI_TK_OP_IMAGE = 16,
     WUI_TK_OP_BLEND_RECT = 17,
     WUI_TK_OP_GRID_TEXT = 18,
-    WUI_TK_OP_GRID_SLOT = 19
+    WUI_TK_OP_GRID_SLOT = 19,
+    WUI_TK_OP_WAVY_UNDERLINE = 20
 } wui_tk_scene_op_kind;
 
 /* Option flags stored in wui_tk_scene_op.flags. */
@@ -328,9 +329,10 @@ typedef struct wui_tk_scene_op {
     wui_tk_color border_color1;
     float corner_radii[4];
     /* IMAGE selects image and either normalized uv or uv_px for CPU pixels.
-     * GRID_TEXT selects grid_text. A pixel TEXT_RUN can reuse this space for
-     * glyph damage. text_change applies only to the nonzero previous operation
-     * hash text_change_from. Other frames use the full ink bounds. */
+     * GRID_TEXT selects grid_text. WAVY_UNDERLINE selects wave. Its stroke
+     * thickness is bounds_px.height - wave.steps + 1. For a pixel TEXT_RUN,
+     * text_change applies only to the nonzero previous operation hash
+     * text_change_from. Other frames use the full ink bounds. */
     union {
         wui_tk_image_handle image;
         uint64_t text_change_from;
@@ -340,6 +342,10 @@ typedef struct wui_tk_scene_op {
         wui_tk_rect2i uv_px;
         wui_tk_grid_text_style grid_text;
         wui_tk_rect2i text_change;
+        struct {
+            int32_t half_period;
+            int32_t steps;
+        } wave;
     };
 } wui_tk_scene_op;
 
@@ -798,7 +804,9 @@ WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rect_stroke_px(
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_rect_border_px(
     wui_tk_scene *scene, wui_tk_rect2i box, wui_tk_insets2i widths, wui_tk_color color);
 
-/* Emits a staircase wavy underline across run using pixel-space rectangles. */
+/* Records a staircase underline from run.x to run.x + run.width. The top
+ * step starts at run.y. Each half period has at least one pixel and contains
+ * up to amplitude steps. The renderer clips the steps without shifting them. */
 WUI_TK_EXPORT wui_tk_status wui_tk_scene_add_wavy_underline_px(
     wui_tk_scene *scene, wui_tk_rect2i run, int32_t amplitude, int32_t period,
     int32_t thickness, wui_tk_color color);

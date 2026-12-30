@@ -1709,6 +1709,9 @@ static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene
     if (op->kind == WUI_TK_OP_CIRCLE) {
         h = px_hash_bytes(h, &op->param0, sizeof(op->param0));
     }
+    if (op->kind == WUI_TK_OP_WAVY_UNDERLINE) {
+        h = px_hash_bytes(h, &op->wave, sizeof(op->wave));
+    }
     if (op->kind == WUI_TK_OP_IMAGE) {
         if (op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS) {
             const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(s, op);
@@ -2094,38 +2097,35 @@ wui_tk_status wui_tk_scene_add_wavy_underline_px(
     int32_t half = period / 2;
     if (half < 1) half = 1;
     int32_t steps = amplitude < half ? amplitude : half;
-    int32_t x_end = wui_tk_sat_i32((int64_t)run.x + run.width);
-    wui_tk_status st = WUI_TK_OK;
-    for (int32_t px = run.x; px < x_end && st == WUI_TK_OK; ) {
-        int32_t next = wui_tk_sat_i32((int64_t)px + 2 * (int64_t)half);
-        for (int32_t phase = 0; phase < 2 && st == WUI_TK_OK; phase++) {
-            for (int32_t i = 0; i < steps && st == WUI_TK_OK; i++) {
-                int64_t base = (int64_t)px + (int64_t)phase * half;
-                int32_t x0 = wui_tk_sat_i32(base + (int64_t)i * half / steps);
-                int32_t x1 = wui_tk_sat_i32(base + (int64_t)(i + 1) * half / steps);
-                if (x0 >= x_end) {
-                    break;
-                }
-                if (x1 > x_end) {
-                    x1 = x_end;
-                }
-                if (x1 <= x0) {
-                    continue;
-                }
-                int32_t y_off = phase ? i : steps - 1 - i;
-                st = wui_tk_scene_add_rect_px(
-                    scene,
-                    wui_tk_rect2i_make(x0, wui_tk_sat_i32((int64_t)run.y + y_off),
-                                       wui_tk_sat_i32((int64_t)x1 - x0), thickness),
-                    color);
-            }
-        }
-        if (next <= px) {
-            break;
-        }
-        px = next;
+    run.width = wui_tk_sat_i32((int64_t)run.x + run.width) - run.x;
+    if (!run.width) {
+        return WUI_TK_OK;
     }
-    return st;
+    if (steps == 1) {
+        run.height = thickness;
+        return wui_tk_scene_add_rect_px(scene, run, color);
+    }
+    /* Split a stroke taller than the largest representable ink box. */
+    int32_t limit = INT32_MAX - (steps - 1);
+    if (thickness > limit) {
+        wui_tk_status st = wui_tk_scene_add_wavy_underline_px(
+            scene, run, steps, period, limit, color);
+        if (st != WUI_TK_OK) {
+            return st;
+        }
+        run.y = wui_tk_sat_i32((int64_t)run.y + limit);
+        thickness -= limit;
+    }
+    run.height = thickness + (steps - 1);
+    wui_tk_scene_op *op = px_alloc_op(scene, WUI_TK_OP_WAVY_UNDERLINE, run);
+    if (!op) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    op->wave.half_period = half;
+    op->wave.steps = steps;
+    op->color0 = color;
+    op->opacity = color.a;
+    return px_commit_op(scene, op);
 }
 
 wui_tk_status wui_tk_scene_add_blend_rect_px(
