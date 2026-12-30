@@ -3,6 +3,7 @@
 #ifndef WUI_TK_FONT_INTERNAL_FREETYPE_H
 #define WUI_TK_FONT_INTERNAL_FREETYPE_H
 
+#include "base/spi/compiler.h"
 #include "font/internal/cell_font.h"
 #include "font/internal/fc_dl.h"
 #include "font/internal/mutex.h"
@@ -210,7 +211,7 @@ static inline const uint32_t *wui_tk_ft_ascii_gids(wui_tk_ft_tls_slot *ts, int s
                    (WUI_TK_FT_ASCII_GID_ENTRIES - 1u);
     wui_tk_ft_ascii_gid_entry *e = &ts->ascii_gid_cache[idx];
     unsigned reuse = ts->faces[slot].slot_reuse;
-    if (__builtin_expect(e->face != ft || e->slot != slot ||
+    if (WUI_TK_EXPECT(e->face != ft || e->slot != slot ||
                          e->slot_reuse != reuse, 0)) {
         wui_tk_ft_ascii_gid_fill(e, slot, reuse, ft);
     }

@@ -13,13 +13,20 @@
 #ifdef __GLIBC__
 #  include <malloc.h>
 #endif
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#ifdef _WIN32
+#  include "font/internal.h"
+#  include "font/internal/shared.h"
+#  include <io.h>
+#  define strcasecmp _stricmp
+#else
+#  include <pthread.h>
+#  include <strings.h>
+#  include <sys/mman.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
 
 #define INITIAL_FACE_CAP 16
 
@@ -29,9 +36,14 @@ typedef struct wui_tk_ft_tls_table {
 } wui_tk_ft_tls_table;
 
 static _Thread_local wui_tk_ft_tls_table *ft_tls_table;
+#ifdef _WIN32
+static DWORD ft_tls_key = FLS_OUT_OF_INDEXES;
+static INIT_ONCE ft_tls_once = INIT_ONCE_STATIC_INIT;
+#else
 static pthread_key_t ft_tls_key;
 static pthread_once_t ft_tls_once = PTHREAD_ONCE_INIT;
 static bool ft_tls_ready;
+#endif
 
 static void ft_tls_slot_clear(wui_tk_ft_tls_slot *ts);
 
@@ -48,9 +60,33 @@ static void ft_tls_table_destroy(void *p) {
     free(tbl);
 }
 
+#ifdef _WIN32
+static VOID CALLBACK ft_tls_cleanup(void *table) {
+    ft_tls_table_destroy(table);
+}
+
+static BOOL CALLBACK ft_tls_key_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    ft_tls_key = FlsAlloc(ft_tls_cleanup);
+    return ft_tls_key != FLS_OUT_OF_INDEXES;
+}
+
+static bool ft_tls_register(wui_tk_ft_tls_table *table) {
+    return InitOnceExecuteOnce(&ft_tls_once, ft_tls_key_init, NULL, NULL) &&
+           FlsSetValue(ft_tls_key, table);
+}
+#else
 static void ft_tls_key_init(void) {
     ft_tls_ready = (pthread_key_create(&ft_tls_key, ft_tls_table_destroy) == 0);
 }
+
+static bool ft_tls_register(wui_tk_ft_tls_table *table) {
+    pthread_once(&ft_tls_once, ft_tls_key_init);
+    return ft_tls_ready && !pthread_setspecific(ft_tls_key, table);
+}
+#endif
 
 struct wui_tk_ft_session *wui_tk_ft_session_get(const wui_tk_font_session *session) {
     return session ? atomic_load_explicit(&session->ft, memory_order_acquire) : NULL;
@@ -124,9 +160,10 @@ wui_tk_ft_tls_slot *wui_tk_ft_tls_get(uint64_t session_id) {
         if (!ft_tls_table) {
             return NULL;
         }
-        pthread_once(&ft_tls_once, ft_tls_key_init);
-        if (ft_tls_ready) {
-            pthread_setspecific(ft_tls_key, ft_tls_table);
+        if (!ft_tls_register(ft_tls_table)) {
+            free(ft_tls_table);
+            ft_tls_table = NULL;
+            return NULL;
         }
     }
     wui_tk_ft_tls_slot *free_slot = NULL;
@@ -172,9 +209,7 @@ void wui_tk_ft_tls_evict(uint64_t session_id) {
     if (!any_live) {
         free(ft_tls_table);
         ft_tls_table = NULL;
-        if (ft_tls_ready) {
-            pthread_setspecific(ft_tls_key, NULL);
-        }
+        (void)ft_tls_register(NULL);
     }
 }
 
@@ -184,9 +219,7 @@ void wui_tk_ft_tls_detach_all(void) {
     }
     wui_tk_ft_tls_table *tbl = ft_tls_table;
     ft_tls_table = NULL;
-    if (ft_tls_ready) {
-        pthread_setspecific(ft_tls_key, NULL);
-    }
+    (void)ft_tls_register(NULL);
     ft_tls_table_destroy(tbl);
 }
 
@@ -294,6 +327,35 @@ static bool app_font_add_dir_once(const wui_tk_fc_api *fc, FcConfig *cfg, const 
 }
 #endif
 
+#ifdef _WIN32
+/* Reuse the UTF-16 file loader of the proportional font backend. Separate
+ * read-only views of an installed face share physical pages on Windows. */
+struct wui_tk_ft_font_blob {
+    wui_tk_font_blob *file;
+    const FT_Byte *data;
+    size_t size;
+};
+
+static void ft_blob_release(struct wui_tk_ft_font_blob *b) {
+    if (b) {
+        wui_tk_font_blob_free_storage(b->file);
+        free(b);
+    }
+}
+
+static struct wui_tk_ft_font_blob *ft_blob_acquire(const char *path) {
+    struct wui_tk_ft_font_blob *b = calloc(1, sizeof(*b));
+    if (!b) return NULL;
+    if (wui_tk_font_blob_open_file(path, &b->file) != WUI_TK_OK ||
+        !b->file->len || b->file->len > LONG_MAX) {
+        ft_blob_release(b);
+        return NULL;
+    }
+    b->data = b->file->bytes;
+    b->size = b->file->len;
+    return b;
+}
+#else
 /* Process-wide immutable mmap cache of font file bytes, refcounted per live FT_Face. */
 struct wui_tk_ft_font_blob {
     struct wui_tk_ft_font_blob *next;
@@ -433,6 +495,8 @@ static void ft_blob_release(struct wui_tk_ft_font_blob *b) {
         free(b);
     }
 }
+
+#endif
 
 static bool ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int index,
                                FT_Face *out_face, struct wui_tk_ft_font_blob **out_blob) {
@@ -1194,8 +1258,8 @@ static bool style_covers(wui_tk_font_session *session, struct wui_tk_ft_session 
     for (int k = 0; k < len; k++) {
         uint32_t cp = cps[k];
         uint32_t gid;
-        if (__builtin_expect(cp < 128u, 1)) {
-            if (__builtin_expect(!ascii_gid, 0)) {
+        if (WUI_TK_EXPECT(cp < 128u, 1)) {
+            if (WUI_TK_EXPECT(!ascii_gid, 0)) {
                 ascii_gid = wui_tk_ft_ascii_gids(ts, i, variant, ft_face);
             }
             gid = ascii_gid[cp];
@@ -1269,7 +1333,11 @@ static char *resolve_font_path(wui_tk_font_session *session, const char *name_or
     if (!name_or_pattern || !name_or_pattern[0]) {
         return NULL;
     }
+#ifdef _WIN32
+    if (_access(name_or_pattern, 4) == 0) {
+#else
     if (access(name_or_pattern, R_OK) == 0) {
+#endif
 #ifdef WUI_TK_HAVE_FC_DLOPEN
         if (wui_tk_ft_fc_pin(session)) {
             const wui_tk_fc_api *fc = wui_tk_fc_get();
@@ -1320,6 +1388,32 @@ static char *resolve_font_path(wui_tk_font_session *session, const char *name_or
     wui_tk_ft_fc_query_unlock();
     wui_tk_ft_fc_unpin(session);
     return font_path;
+#elif defined(_WIN32)
+    wui_tk_font_system *sys = wui_tk_font_shared_system(session);
+    if (!sys || !sys->backend->find_family_font) return NULL;
+    char path[4096], family[WUI_TK_FONT_FAMILY_NAME_MAX];
+    const char *p = name_or_pattern;
+    while (*p) {
+        p += strspn(p, " \t,");
+        size_t len = strcspn(p, ",");
+        const char *start = p;
+        p += len;
+        while (len && (start[len - 1] == ' ' || start[len - 1] == '\t')) --len;
+        if (!len || len >= sizeof(family)) continue;
+        memcpy(family, start, len);
+        family[len] = '\0';
+        uint32_t face = 0;
+        wui_tk_font_mutex_lock(&sys->mutex);
+        bool found = sys->backend->find_family_font(sys, family, 400, false,
+                                                    path, sizeof(path), &face);
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        if (found) {
+            *index = (int)face;
+            *is_emoji = !_stricmp(family, "Segoe UI Emoji") || !_stricmp(family, "emoji");
+            return strdup(path);
+        }
+    }
+    return NULL;
 #else
     (void)session;
     return NULL;

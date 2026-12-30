@@ -242,7 +242,13 @@ void wui_tk_ft_reload_family(wui_tk_font_session *session, const char *family_li
 
     const char *unicode_env = env_first("WUI_TK_ALL_UNICODE", "WUI_TK_ALL_UNICODE_FONT");
     wui_tk_ft_load_named_face(session, ft, ts, unicode_env);
+#ifdef _WIN32
+    wui_tk_ft_defer_named_face(session, ft, ts, "Segoe UI Emoji");
+    wui_tk_ft_defer_named_face(session, ft, ts, "Segoe UI Symbol");
+    wui_tk_ft_defer_named_face(session, ft, ts, "Segoe UI");
+#else
     wui_tk_ft_defer_named_face(session, ft, ts, "Noto Color Emoji");
+#endif
     wui_tk_ft_face_snapshot_configured(ft, ts);
     wui_tk_ft_build_cfg_usable(ft, ts);
     ts->synced_epoch = atomic_fetch_add_explicit(&ft->sync_epoch, 1u,
@@ -412,8 +418,8 @@ static bool core_unchanged(wui_tk_ft_tls_slot *ts, const wui_tk_ft_shaped_run *r
         }
         uint32_t cp = w->cps[g->cluster];
         uint32_t gid;
-        if (__builtin_expect(cp < 128u, 1)) {
-            if (__builtin_expect(!ascii_gid, 0)) {
+        if (WUI_TK_EXPECT(cp < 128u, 1)) {
+            if (WUI_TK_EXPECT(!ascii_gid, 0)) {
                 ascii_gid = wui_tk_ft_ascii_gids(
                     ts, run->slot, (wui_tk_font_variant)run->variant, ft_face);
             }

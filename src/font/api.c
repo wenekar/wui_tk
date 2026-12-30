@@ -65,7 +65,7 @@ wui_tk_status wui_tk_font_new_session(wui_tk_font_session **asession) {
     wui_tk_font_mutex_init(&session->backend_mu);
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
     atomic_init(&session->ct, NULL);
-#elif !defined(WUI_TK_USE_DIRECTWRITE)
+#else
     atomic_init(&session->ft, NULL);
 #endif
 

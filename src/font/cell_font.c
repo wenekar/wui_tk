@@ -5,7 +5,7 @@
 #include "font/internal/cell_font.h"
 #include "font/internal/glyph.h"
 #include "font/internal/session.h"
-#if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(WUI_TK_USE_CORETEXT)
 #  include "font/internal/freetype.h"
 #endif
 
@@ -161,7 +161,7 @@ void wui_tk_font_set_family_owned(wui_tk_font_session *session, char *owned) {
     char *prev = session->configured_family;
     session->configured_family = owned;
     free(prev);
-#if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(WUI_TK_USE_CORETEXT)
     wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
 #endif
     atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
@@ -205,7 +205,7 @@ bool wui_tk_cell_font_register_file(wui_tk_font_session *session, const char *pa
     }
     /* The configured family list can now resolve to the registered file, so
      * the family set reloads and every instance rebuilds at the next frame. */
-#if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(WUI_TK_USE_CORETEXT)
     wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
 #endif
     atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
@@ -225,7 +225,7 @@ wui_tk_status wui_tk_cell_font_register_dir(wui_tk_font_session *session, const 
     if (changed) {
         /* The registered faces extend the configured family list, so the family set
          * reloads and every instance rebuilds at the next frame. */
-#if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(WUI_TK_USE_CORETEXT)
         wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
 #endif
         atomic_fetch_add_explicit(&session->generation, 1u, memory_order_relaxed);
@@ -296,7 +296,7 @@ void wui_tk_font_set_smoothing(wui_tk_font_session *session, bool enabled) {
 }
 #endif
 
-#if defined(WUI_TK_USE_CORETEXT) || defined(WUI_TK_USE_DIRECTWRITE)
+#if defined(WUI_TK_USE_CORETEXT)
 void wui_tk_cell_face_activate(wui_tk_font_session *session, const wui_tk_cell_metrics *m) {
     (void)session;
     if (m) {

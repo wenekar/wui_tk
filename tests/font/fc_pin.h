@@ -10,7 +10,7 @@
 #include <stdbool.h>
 
 #if !defined(_WIN32) && !defined(__APPLE__) && \
-    !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+    !defined(WUI_TK_USE_CORETEXT)
 
 extern bool wui_tk_fc_retain(void);
 extern void wui_tk_fc_release_ref(void);

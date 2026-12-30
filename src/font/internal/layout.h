@@ -7,12 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if !defined(WUI_TK_USE_DIRECTWRITE)
 #  include <hb.h>
-#else
-typedef struct hb_face_t hb_face_t;
-typedef uint32_t hb_script_t;
-#endif
 
 enum wui_tk_layout_role {
     WUI_TK_LAYOUT_NEUTRAL = 0,

@@ -1,5 +1,6 @@
 /* OpenType GSUB/GPOS layout reach analysis for fast shaping bypass in terminal runs. */
 
+#include "base/spi/compiler.h"
 #include "font/internal/layout.h"
 
 #include <stdlib.h>
@@ -14,7 +15,6 @@ static inline void *layout_alloc64(size_t sz) { return aligned_alloc(64u, (sz + 
 static inline void layout_free64(void *p) { free(p); }
 #endif
 
-#if !defined(WUI_TK_USE_DIRECTWRITE)
 
 #include <hb-aat.h>
 #include <hb-ot.h>
@@ -242,7 +242,7 @@ static void elem_mask(struct analysis *a, enum elem_kind kind, unsigned off,
         for (int w = 0; w < WUI_TK_LAYOUT_PAIR_CPS / 64; w++) {
             uint64_t bits = a->ascii_all[w];
             while (bits) {
-                int bit = __builtin_ctzll(bits);
+                int bit = wui_tk_trailing_zeros64(bits);
                 unsigned cp = (unsigned)(w * 64 + bit);
                 bits &= bits - 1u;
                 if (coverage_index(a, off, a->ascii_gid[cp]) >= 0) {
@@ -255,7 +255,7 @@ static void elem_mask(struct analysis *a, enum elem_kind kind, unsigned off,
         for (int w = 0; w < WUI_TK_LAYOUT_PAIR_CPS / 64; w++) {
             uint64_t bits = a->ascii_all[w];
             while (bits) {
-                int bit = __builtin_ctzll(bits);
+                int bit = wui_tk_trailing_zeros64(bits);
                 unsigned cp = (unsigned)(w * 64 + bit);
                 bits &= bits - 1u;
                 if (classdef_get(a, off, a->ascii_gid[cp]) == value) {
@@ -268,7 +268,7 @@ static void elem_mask(struct analysis *a, enum elem_kind kind, unsigned off,
         for (int w = 0; w < WUI_TK_LAYOUT_PAIR_CPS / 64; w++) {
             uint64_t bits = a->ascii_all[w];
             while (bits) {
-                int bit = __builtin_ctzll(bits);
+                int bit = wui_tk_trailing_zeros64(bits);
                 unsigned cp = (unsigned)(w * 64 + bit);
                 bits &= bits - 1u;
                 if (a->ascii_gid[cp] == value) {
@@ -302,7 +302,7 @@ static void note_sequence(struct analysis *a, ascii_mask *seq, int n) {
         for (int w0 = 0; w0 < WUI_TK_LAYOUT_PAIR_CPS / 64; w0++) {
             uint64_t bits = seq[k][w0];
             while (bits) {
-                int bit = __builtin_ctzll(bits);
+                int bit = wui_tk_trailing_zeros64(bits);
                 unsigned cp = (unsigned)(w0 * 64 + bit);
                 bits &= bits - 1u;
                 for (int w = 0; w < WUI_TK_LAYOUT_PAIR_CPS / 64; w++) {
@@ -503,7 +503,14 @@ static void visit_chain(struct analysis *a, unsigned st) {
 }
 
 static unsigned value_size(unsigned format) {
+#if defined(__GNUC__) || defined(__clang__)
     return 2u * (unsigned)__builtin_popcount(format & 0xFFu);
+#else
+    /* Each set bit in the low byte adds a two-byte OpenType value. */
+    unsigned bits = (format & 0xffu) - ((format >> 1) & 0x55u);
+    bits = (bits & 0x33u) + ((bits >> 2) & 0x33u);
+    return 2u * ((bits + (bits >> 4)) & 0xfu);
+#endif
 }
 
 static void visit_gsub(struct analysis *a, unsigned type, unsigned st) {
@@ -1130,7 +1137,7 @@ static void al_link_pair(struct ascii_link_ctx *c, const uint64_t left_a[AL_WORD
     for (int w = 0; w < AL_WORDS; w++) {
         uint64_t bits = left_a[w];
         while (bits) {
-            int bit = __builtin_ctzll(bits);
+            int bit = wui_tk_trailing_zeros64(bits);
             bits &= bits - 1u;
             unsigned cp = (unsigned)(w * 64 + bit);
             al_mask_or(c->out->pair_links[cp], right_b);
@@ -1860,39 +1867,6 @@ wui_tk_font_layout *wui_tk_font_layout_build(hb_face_t *face) {
     return l;
 }
 
-#else
-
-bool wui_tk_font_layout_script_simple(hb_script_t script) {
-    (void)script;
-    return true;
-}
-
-uint32_t wui_tk_font_layout_entry_slow(const wui_tk_font_layout *l, uint32_t cp) {
-    (void)l;
-    return ((uint32_t)WUI_TK_LAYOUT_COMPLEX << WUI_TK_LAYOUT_ROLE_SHIFT) | (cp & WUI_TK_LAYOUT_CP_MASK);
-}
-
-wui_tk_font_layout *wui_tk_font_layout_build(hb_face_t *face) {
-    (void)face;
-    wui_tk_font_layout *l = (wui_tk_font_layout *)layout_alloc64(sizeof(*l));
-    if (!l) {
-        return NULL;
-    }
-    memset(l, 0, sizeof(*l));
-    l->opaque = true;
-    memset(l->pairs, 0xFF, sizeof(l->pairs));
-    memset(l->chain_pairs, 0xFF, sizeof(l->chain_pairs));
-    memset(l->pair_links, 0xFF, sizeof(l->pair_links));
-    memset(l->ascii_links, 0xFF, sizeof(l->ascii_links));
-    memset(l->trigger, 0xFF, sizeof(l->trigger));
-    for (uint32_t cp = 0u; cp < 128u; cp++) {
-        l->ascii[cp] = ((uint32_t)WUI_TK_LAYOUT_COMPLEX << WUI_TK_LAYOUT_ROLE_SHIFT) | cp;
-        l->ascii_is_input[cp] = 1u;
-    }
-    return l;
-}
-
-#endif /* !WUI_TK_USE_DIRECTWRITE */
 
 void wui_tk_font_layout_free(wui_tk_font_layout *l) {
     if (!l) {

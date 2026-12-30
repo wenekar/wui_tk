@@ -103,13 +103,6 @@ if font_backend == 'coretext'
         harfbuzz_dep,
         dependency('appleframeworks', modules: ['CoreText', 'CoreGraphics', 'CoreFoundation', 'Foundation']),
     ]
-elif font_backend == 'directwrite'
-    font_defines += ['-DWUI_TK_USE_DIRECTWRITE=1']
-    font_deps += [
-        dependency('freetype2', 'Freetype', static: prefer_static),
-        harfbuzz_dep,
-        cc.find_library('user32'),
-    ]
 else
     font_deps += [
         dependency('freetype2', 'Freetype', static: prefer_static),

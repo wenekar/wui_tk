@@ -765,7 +765,7 @@ static char *font_dup_cstr(const char *s) {
     return copy;
 }
 
-static void font_blob_free_storage(wui_tk_font_blob *b) {
+void wui_tk_font_blob_free_storage(wui_tk_font_blob *b) {
     if (!b) {
         return;
     }
@@ -797,7 +797,7 @@ static void font_blob_release_locked(wui_tk_font_system *sys, wui_tk_font_blob *
     if (*pp == b) {
         *pp = b->next;
     }
-    font_blob_free_storage(b);
+    wui_tk_font_blob_free_storage(b);
 }
 
 static void font_shared_face_release_locked(wui_tk_font_system *sys, wui_tk_font_shared_face *sf) {
@@ -941,7 +941,7 @@ static wui_tk_status font_read_fd_bounded(int fd, uint8_t **out_buf, size_t *out
     return WUI_TK_OK;
 }
 
-static wui_tk_status font_open_and_map_file(const char *cpath, wui_tk_font_blob **out_blob) {
+wui_tk_status wui_tk_font_blob_open_file(const char *cpath, wui_tk_font_blob **out_blob) {
     *out_blob = NULL;
     int open_flags = O_RDONLY;
 #  ifdef O_CLOEXEC
@@ -1097,7 +1097,7 @@ static wui_tk_status font_read_handle_bounded(HANDLE hfile, uint8_t **out_buf, s
     return WUI_TK_OK;
 }
 
-static wui_tk_status font_open_and_map_file(const char *cpath, wui_tk_font_blob **out_blob) {
+wui_tk_status wui_tk_font_blob_open_file(const char *cpath, wui_tk_font_blob **out_blob) {
     *out_blob = NULL;
     int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cpath, -1, NULL, 0);
     if (wlen <= 0) {
@@ -1226,7 +1226,7 @@ static wui_tk_status font_acquire_file_blob_locked(
 #endif
 
     wui_tk_font_blob *fresh = NULL;
-    wui_tk_status st_open = font_open_and_map_file(cpath, &fresh);
+    wui_tk_status st_open = wui_tk_font_blob_open_file(cpath, &fresh);
     if (st_open != WUI_TK_OK) {
         return st_open;
     }
@@ -1235,7 +1235,7 @@ static wui_tk_status font_acquire_file_blob_locked(
         for (wui_tk_font_blob *cur = sys->blobs_head; cur; cur = cur->next) {
             if (font_blob_matches_file_id(cur, fresh)) {
                 cur->refcount++;
-                font_blob_free_storage(fresh);
+                wui_tk_font_blob_free_storage(fresh);
                 *out_blob = cur;
                 return WUI_TK_OK;
             }

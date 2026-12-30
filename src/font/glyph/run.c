@@ -272,11 +272,9 @@ instance_layout_slow(wui_tk_font_instance *fi, uint16_t style, wui_tk_font_varia
     const wui_tk_cell_font_backend *be = WUI_TK_CELL_BACKEND;
     hb_face_t *face = (fi->face && be->layout_face) ? be->layout_face(fi->face, style) : NULL;
     wui_tk_font_layout *l = wui_tk_font_layout_build(face);
-#if !defined(WUI_TK_USE_DIRECTWRITE)
     if (face) {
         hb_face_destroy(face);
     }
-#endif
     if (!l) {
         return NULL;
     }
@@ -736,7 +734,6 @@ static void shape_islands(const struct segment *s, const wui_tk_font_layout *l,
     }
 }
 
-#if !defined(WUI_TK_USE_DIRECTWRITE)
 static hb_script_t cp_script(uint32_t cp) {
     if (cp < 128u) {
         return (cp | 0x20u) - 'a' < 26u ? HB_SCRIPT_LATIN : HB_SCRIPT_COMMON;
@@ -747,14 +744,6 @@ static hb_script_t cp_script(uint32_t cp) {
 static bool script_strong(hb_script_t s) {
     return s != HB_SCRIPT_COMMON && s != HB_SCRIPT_INHERITED && s != HB_SCRIPT_UNKNOWN;
 }
-#else
-#  define HB_SCRIPT_COMMON 0u
-#  define HB_SCRIPT_LATIN 1u
-static hb_script_t cp_script(uint32_t cp) {
-    return (cp < 128u && ((cp | 0x20u) - 'a' < 26u)) ? HB_SCRIPT_LATIN : HB_SCRIPT_COMMON;
-}
-static bool script_strong(hb_script_t s) { return s != HB_SCRIPT_COMMON; }
-#endif
 
 static bool ensure_segment(int count) {
     if (count <= seg_capacity) {

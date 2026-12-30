@@ -33,7 +33,7 @@ static int bitset_next(const uint64_t *set, int from, int n) {
     uint64_t v = set[w] & (~UINT64_C(0) << (from & 63));
     for (;;) {
         if (v) {
-            int i = (w << 6) + __builtin_ctzll(v);
+            int i = (w << 6) + wui_tk_trailing_zeros64(v);
             return i < n ? i : -1;
         }
         if (++w >= words) {

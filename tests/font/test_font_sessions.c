@@ -669,7 +669,7 @@ int main(void) {
 #endif
     test_null_fonts_degradation();
 
-#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
+#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && \
     !defined(__SANITIZE_ADDRESS__)
     assert(!wui_tk_test_proc_maps_contains("libfontconfig.so"));
 #endif

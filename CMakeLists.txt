@@ -340,21 +340,16 @@ if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "coretext")
     list(APPEND WUI_TK_FONT_DEPS "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation" "-framework Foundation")
 else()
     list(APPEND WUI_TK_FONT_SOURCES src/font/backend_ft.c)
-    if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "directwrite")
-        if(NOT WIN32)
-            message(FATAL_ERROR "DirectWrite font backend requires Windows")
-        endif()
-        list(APPEND WUI_TK_FONT_SOURCES src/font/backend_dwrite.c)
-        list(APPEND WUI_TK_FONT_DEFINES WUI_TK_USE_DIRECTWRITE=1)
-    else()
-        list(APPEND WUI_TK_FONT_SOURCES
-            src/font/backends/freetype/blit.c
-            src/font/backends/freetype/face.c
-            src/font/backends/freetype/fallback.c
-            src/font/backends/freetype/freetype.c
-            src/font/backends/freetype/shape.c
-        )
+    if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "directwrite" AND NOT WIN32)
+        message(FATAL_ERROR "DirectWrite font backend requires Windows")
     endif()
+    list(APPEND WUI_TK_FONT_SOURCES
+        src/font/backends/freetype/blit.c
+        src/font/backends/freetype/face.c
+        src/font/backends/freetype/fallback.c
+        src/font/backends/freetype/freetype.c
+        src/font/backends/freetype/shape.c
+    )
     set_source_files_properties(
         src/font/backend_ft.c
         src/font/backends/freetype/face.c

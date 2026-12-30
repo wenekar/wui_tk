@@ -842,7 +842,8 @@ static void test_cell_font_instance_cache_and_draw(void) {
     assert(gA != NULL);
     const wui_tk_glyph *gA_bold_ph = wui_tk_glyph_cache_fetch_at(def, 'A', WUI_TK_FONT_STYLE_BOLD, 1u);
     assert(gA_bold_ph != NULL);
-    const uint32_t *tile = wui_tk_glyph_cache_fetch_tile(def, 'A', WUI_TK_FONT_STYLE_NONE);
+    /* Use a glyph with vertical stems. A slanted stroke may extend past the cell. */
+    const uint32_t *tile = wui_tk_glyph_cache_fetch_tile(def, 'H', WUI_TK_FONT_STYLE_NONE);
     assert(tile != NULL);
 
     uint32_t seg[5] = { 'h', 'e', 'l', 'l', 'o' };

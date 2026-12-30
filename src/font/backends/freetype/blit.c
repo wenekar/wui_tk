@@ -139,8 +139,8 @@ bool wui_tk_ft_blank_overhang(const wui_tk_glyph *g, int cols, wui_tk_font_box *
             if (!m[i]) {
                 continue;
             }
-            int lo = i * 64 + __builtin_ctzll(m[i]);
-            int hi = i * 64 + 63 - __builtin_clzll(m[i]);
+            int lo = i * 64 + wui_tk_trailing_zeros64(m[i]);
+            int hi = i * 64 + 63 - wui_tk_leading_zeros64(m[i]);
             if (lo < first) first = lo;
             if (hi > last) last = hi;
         }
@@ -157,7 +157,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
                             int dst_x, int dst_y, int r0, int r1, int c0, int c1) {
     int x0 = dst_x + c0;
     int n = c1 - c0;
-    if (__builtin_expect(g->mask_words == 1u, 1)) {
+    if (WUI_TK_EXPECT(g->mask_words == 1u, 1)) {
         uint64_t bit0 = UINT64_C(1) << x0;
         for (int r = r0; r < r1; r++) {
             int y = dst_y + r;
@@ -166,7 +166,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
             uint8_t *sp = g->subpx[y] + (size_t)x0 * 3u;
             uint64_t row_mask = g->row_masks[y];
             uint64_t bit = bit0;
-            if (__builtin_expect(row_mask == 0u, 1)) {
+            if (WUI_TK_EXPECT(row_mask == 0u, 1)) {
                 /* A zero row mask guarantees that both alpha and subpixel
                  * planes on this row are zero, so a direct store matches the
                  * componentwise maximum. */
@@ -250,7 +250,7 @@ static void blit_direct_gray(wui_tk_glyph *g, const FT_Bitmap *bm,
                              int dst_x, int dst_y, int r0, int r1, int c0, int c1) {
     int x0 = dst_x + c0;
     int n = c1 - c0;
-    if (__builtin_expect(g->mask_words == 1u, 1)) {
+    if (WUI_TK_EXPECT(g->mask_words == 1u, 1)) {
         uint64_t bit0 = UINT64_C(1) << x0;
         for (int r = r0; r < r1; r++) {
             int y = dst_y + r;
@@ -258,7 +258,7 @@ static void blit_direct_gray(wui_tk_glyph *g, const FT_Bitmap *bm,
             uint8_t *alpha = g->alpha[y] + x0;
             uint64_t row_mask = g->row_masks[y];
             uint64_t bit = bit0;
-            if (__builtin_expect(row_mask == 0u, 1)) {
+            if (WUI_TK_EXPECT(row_mask == 0u, 1)) {
                 for (int i = 0; i < n; i++) {
                     uint8_t a = p[i];
                     alpha[i] = a;
@@ -508,7 +508,7 @@ void wui_tk_ft_blit_bitmap(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_fo
     if (dst->w <= 0 || dst->h <= 0 || w == 0 || h == 0) {
         return;
     }
-    if (__builtin_expect(dst->w == w && dst->h == h, 1)) {
+    if (WUI_TK_EXPECT(dst->w == w && dst->h == h, 1)) {
         blit_direct(g, bm, dst);
     } else {
         blit_scaled(g, bm, dst);

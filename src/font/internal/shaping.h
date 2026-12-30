@@ -5,7 +5,6 @@
 
 #include "font/internal/cell_font.h"
 
-#if !defined(WUI_TK_USE_DIRECTWRITE)
 #include <hb.h>
 
 static inline void wui_tk_cell_shape_text(hb_font_t *font, hb_buffer_t *buffer,
@@ -35,6 +34,5 @@ static inline void wui_tk_cell_shape_text(hb_font_t *font, hb_buffer_t *buffer,
     }
     hb_shape(font, buffer, features, count);
 }
-#endif
 
 #endif /* WUI_TK_FONT_INTERNAL_SHAPING_H */

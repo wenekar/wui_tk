@@ -127,7 +127,7 @@ struct wui_tk_font_session {
     wui_tk_font_mutex backend_mu;
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
     _Atomic(struct wui_tk_ct_session *) ct;
-#elif !defined(WUI_TK_USE_DIRECTWRITE)
+#else
     _Atomic(struct wui_tk_ft_session *) ft;
 #endif
 };

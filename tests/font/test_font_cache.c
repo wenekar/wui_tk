@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /* Renders cp with fi's current face and sums alpha coverage (0..255 per pixel,
  * normalized to ink units where a fully covered pixel is 1.0). */
@@ -44,6 +45,12 @@ static void test_parallel_window_drain(void) {
 #elif defined(__APPLE__)
     const char *initial_family = "/System/Library/Fonts/Supplemental/Courier New Bold.ttf";
     const char *lighter_family = "/System/Library/Fonts/Supplemental/Courier New.ttf";
+#elif defined(_WIN32)
+    char initial_family[1024], lighter_family[1024];
+    const char *windir = getenv("WINDIR");
+    assert(windir && *windir);
+    snprintf(initial_family, sizeof(initial_family), "%s/Fonts/courbd.ttf", windir);
+    snprintf(lighter_family, sizeof(lighter_family), "%s/Fonts/cour.ttf", windir);
 #else
     const char *initial_family = "JetBrains Mono";
     const char *lighter_family = "JetBrains Mono Thin";

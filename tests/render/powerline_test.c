@@ -523,7 +523,7 @@ static void test_grid_rendering_1x_and_2x(void) {
     verify_rendered_pixels_at_scale(240u);
 }
 
-#if !defined(_WIN32) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(_WIN32) && !defined(WUI_TK_USE_CORETEXT)
 /* Non-synthesized Powerline Extra glyphs (U+E0C0..U+E0D5) rasterized through FreeType
  * must suppress horizontal LCD subpixel AA under WUI_TK_FONT_AA_RGB while regular ASCII
  * keeps subpixel coverage. */
@@ -588,7 +588,7 @@ int main(void) {
     bool fc_retained = wui_tk_test_fc_retain();
     test_classification_and_geometry();
     test_grid_rendering_1x_and_2x();
-#if !defined(_WIN32) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(_WIN32) && !defined(WUI_TK_USE_CORETEXT)
     test_powerline_extra_suppresses_lcd_subpx();
 #endif
     wui_tk_test_fc_release(fc_retained);

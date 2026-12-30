@@ -5,11 +5,7 @@
 
 #include "font/internal/cell_font.h"
 
-#if !defined(WUI_TK_USE_DIRECTWRITE)
 #  include <hb.h>
-#else
-typedef struct hb_face_t hb_face_t;
-#endif
 
 typedef struct wui_tk_cell_font_handle wui_tk_cell_font_handle;
 
@@ -63,9 +59,6 @@ typedef struct wui_tk_cell_font_backend {
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
 extern const wui_tk_cell_font_backend wui_tk_cell_backend_coretext;
 #  define WUI_TK_CELL_BACKEND (&wui_tk_cell_backend_coretext)
-#elif defined(_WIN32) && defined(WUI_TK_USE_DIRECTWRITE)
-extern const wui_tk_cell_font_backend wui_tk_cell_backend_dwrite;
-#  define WUI_TK_CELL_BACKEND (&wui_tk_cell_backend_dwrite)
 #else
 extern const wui_tk_cell_font_backend wui_tk_cell_backend_freetype;
 #  define WUI_TK_CELL_BACKEND (&wui_tk_cell_backend_freetype)

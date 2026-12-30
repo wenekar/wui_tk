@@ -117,6 +117,11 @@ typedef struct wui_tk_font_blob {
     struct wui_tk_font_blob *next;
 } wui_tk_font_blob;
 
+/* Opens immutable font bytes from a UTF-8 path. The caller owns the blob. */
+wui_tk_status wui_tk_font_blob_open_file(const char *path, wui_tk_font_blob **out);
+/* Releases the sole remaining reference to a private font blob. */
+void wui_tk_font_blob_free_storage(wui_tk_font_blob *blob);
+
 /* Reference-counted backend face handle and cached table metrics shared across roles. */
 typedef struct wui_tk_font_shared_face {
     wui_tk_font_blob *blob;

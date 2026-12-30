@@ -556,7 +556,7 @@ static void test_repeated_sessions(wui_tk_font_session **session_slot) {
 }
 
 static void assert_fc_unmapped(void) {
-#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE) && \
+#if defined(__linux__) && !defined(WUI_TK_USE_CORETEXT) && \
     !defined(__SANITIZE_ADDRESS__)
 #  if defined(__has_feature)
 #    if !__has_feature(address_sanitizer)

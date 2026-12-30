@@ -3,7 +3,7 @@
 #define _GNU_SOURCE
 #include "font/internal/cell_font.h"
 #include "font/internal/session.h"
-#if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(WUI_TK_USE_CORETEXT)
 #  include "font/internal/fc_dl.h"
 #  include "font/internal/freetype.h"
 #  include FT_LCD_FILTER_H
@@ -18,7 +18,7 @@
 #  define wui_tk_strcasecmp strcasecmp
 #endif
 
-#if !defined(WUI_TK_USE_CORETEXT) && !defined(WUI_TK_USE_DIRECTWRITE)
+#if !defined(WUI_TK_USE_CORETEXT)
 
 _Static_assert((int)FT_LCD_FILTER_DEFAULT == 1,
                "api.c initializes hinting.lcd_filter to FT_LCD_FILTER_DEFAULT (1)");
@@ -246,7 +246,7 @@ bool wui_tk_font_hinting_has_auto_axis(const wui_tk_font_session *session) {
     return session->hinting.current_style == WUI_TK_FONT_HINT_AUTO ||
            session->hinting.current_aa == WUI_TK_FONT_AA_AUTO;
 }
-#endif /* !WUI_TK_USE_CORETEXT && !WUI_TK_USE_DIRECTWRITE */
+#endif /* !WUI_TK_USE_CORETEXT */
 
 /* Canonical raster mode names: the first entry of each enum value is its canonical
  * name and later entries with the same value are accepted aliases, which

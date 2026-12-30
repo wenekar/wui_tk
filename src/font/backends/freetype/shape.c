@@ -107,7 +107,7 @@ void wui_tk_ft_shape_slot_reset(wui_tk_ft_tls_slot *ts) {
 }
 
 enum { RASTER_OBLIQUE = 4, RASTER_EMBOLDEN = 8, RASTER_NO_SUBPX = 16 };
-_Static_assert((WUI_TK_FONT_STYLE_VARIANT_MASK &
+_Static_assert(((unsigned)WUI_TK_FONT_STYLE_VARIANT_MASK &
                 (RASTER_OBLIQUE | RASTER_EMBOLDEN | RASTER_NO_SUBPX)) == 0,
                "the synthesis bits sit above the variant bits");
 
@@ -304,8 +304,8 @@ wui_tk_font_shape_result wui_tk_ft_shape(wui_tk_font_session *session,
         for (unsigned k = 0u; k < count; k++) {
             uint32_t cp = cps[k];
             uint32_t gid;
-            if (__builtin_expect(cp < 128u, 1)) {
-                if (__builtin_expect(!ascii_gid, 0)) {
+            if (WUI_TK_EXPECT(cp < 128u, 1)) {
+                if (WUI_TK_EXPECT(!ascii_gid, 0)) {
                     ascii_gid = wui_tk_ft_ascii_gids(ts, slot, variant, ft_face);
                 }
                 gid = ascii_gid[cp];
