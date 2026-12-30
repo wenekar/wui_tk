@@ -1,4 +1,4 @@
-/* Windows OS platform stub/implementation for wui_tk. */
+/* Windows desktop platform services for wui_tk. */
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -8,27 +8,42 @@
 #include "wui_tk/platform.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 
 int wui_tk_platform_eventfd(int *wr_fd) {
-    if (wr_fd) {
-        *wr_fd = -1;
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    int fd = event ? HandleToLong(event) : -1;
+    if (fd < 0) {
+        if (event) CloseHandle(event);
+        errno = EMFILE;
+        fd = -1;
     }
-    errno = ENOSYS;
-    return -1;
+    if (wr_fd) *wr_fd = fd;
+    return fd;
 }
 
 int wui_tk_platform_exe_path(char *out, size_t n) {
-    (void)out;
-    (void)n;
-    return -1;
+    if (!out || !n) return -1;
+    wchar_t path[32768];
+    DWORD len = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+    if (!len || len >= ARRAYSIZE(path)) return -1;
+    int used = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, -1, out,
+                                   n > INT_MAX ? INT_MAX : (int)n, NULL, NULL);
+    if (!used) return -1;
+    for (int i = 0; i < used; ++i)
+        if (out[i] == '\\') out[i] = '/';
+    return 0;
 }
 
 int wui_tk_platform_resource_dir(char *out, size_t n) {
-    (void)out;
-    (void)n;
-    return -1;
+    if (wui_tk_platform_exe_path(out, n) != 0) return -1;
+    char *slash = strrchr(out, '/');
+    if (!slash) return -1;
+    slash[slash == out + 2 && out[1] == ':' ? 1 : 0] = '\0';
+    return 0;
 }
 
 void wui_tk_platform_locale_default(char *out, size_t n) {

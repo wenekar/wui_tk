@@ -466,7 +466,34 @@ static void test_ub_and_boundary_guards(void) {
     assert(wui_tk_utf8_sanitize_dup(wui_tk_str_from("a", SIZE_MAX)) == NULL);
 }
 
+#ifdef _WIN32
+#include <windows.h>
+#include "wui_tk/platform.h"
+
+static void test_win32_wakeup_and_paths(void) {
+    int writer = -1;
+    int reader = wui_tk_platform_eventfd(&writer);
+    assert(reader >= 0 && reader == writer);
+    HANDLE event = LongToHandle(reader);
+    assert(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+    assert(SetEvent(LongToHandle(writer)));
+    assert(WaitForSingleObject(event, 0) == WAIT_OBJECT_0);
+    assert(WaitForSingleObject(event, 0) == WAIT_OBJECT_0);
+    assert(ResetEvent(event));
+    assert(WaitForSingleObject(event, 0) == WAIT_TIMEOUT);
+    wui_tk_proc_eventfd_close(reader, writer);
+    char exe[4096], dir[4096];
+    assert(wui_tk_platform_exe_path(exe, 1) == -1);
+    assert(wui_tk_platform_exe_path(exe, sizeof(exe)) == 0 && !strchr(exe, '\\'));
+    assert(wui_tk_platform_resource_dir(dir, sizeof(dir)) == 0);
+    assert(*dir && !strncmp(exe, dir, strlen(dir)) && strchr(exe, '/'));
+}
+#endif
+
 int main(void) {
+#ifdef _WIN32
+    test_win32_wakeup_and_paths();
+#endif
     test_version_and_status();
     test_poisoned_empty_slices();
     test_color_and_wcag();

@@ -262,6 +262,8 @@ const char *wui_tk_proc_home_dir(void) {
 
 #else
 
+#include <windows.h>
+
 void wui_tk_proc_child_unblock_signals(void) {}
 void wui_tk_proc_spawn_detached(char *const argv[]) { (void)argv; }
 int wui_tk_proc_nonblocking_pipe(int fds[2]) {
@@ -269,7 +271,10 @@ int wui_tk_proc_nonblocking_pipe(int fds[2]) {
     errno = ENOSYS;
     return -1;
 }
-void wui_tk_proc_eventfd_close(int rd_fd, int wr_fd) { (void)rd_fd; (void)wr_fd; }
+void wui_tk_proc_eventfd_close(int rd_fd, int wr_fd) {
+    if (rd_fd >= 0) CloseHandle(LongToHandle(rd_fd));
+    if (wr_fd >= 0 && wr_fd != rd_fd) CloseHandle(LongToHandle(wr_fd));
+}
 int wui_tk_proc_spawn(char *const argv[], wui_tk_proc_child *child) {
     (void)argv;
     if (child) *child = (wui_tk_proc_child){0};

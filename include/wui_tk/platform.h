@@ -351,8 +351,10 @@ WUI_TK_EXPORT void wui_tk_proc_child_close(wui_tk_proc_child *child);
 #  define WUI_TK_MAP_ANONYMOUS MAP_ANONYMOUS
 #endif
 
-/* Creates a nonblocking wakeup descriptor, returns the readable descriptor, and stores the writable descriptor
- * in *wr_fd when wr_fd is not NULL. Returns -1 and stores -1 in *wr_fd when wr_fd is not NULL and creation fails. */
+/* Returns the readable wakeup descriptor and stores the writable one in *wr_fd
+ * if supplied. On Windows both are the same manual-reset event. Convert with
+ * LongToHandle and call SetEvent or ResetEvent. Close the pair with
+ * wui_tk_proc_eventfd_close. Both values are -1 on failure. */
 WUI_TK_EXPORT int wui_tk_platform_eventfd(int *wr_fd);
 /* Writes the NUL-terminated path of the running executable into out with size n. Returns 0 on success and -1
  * when out is NULL, n is 0, the path is unavailable, or n is too small. */
