@@ -14,7 +14,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#else
 #include <strings.h>
+#endif
 
 #include "host/yasl/internal.h"
 #include "wui_tk/input.h"
@@ -680,7 +684,11 @@ void wui_tk_yasl_window_native_input(
         int ime_end = clamp_ime_offset(in->ime.end);
         free(w->ime_preedit);
         if (in->text && in->length > 0) {
-            w->ime_preedit = strndup(in->text, in->length);
+            w->ime_preedit = malloc(in->length + 1);
+            if (w->ime_preedit) {
+                memcpy(w->ime_preedit, in->text, in->length);
+                w->ime_preedit[in->length] = '\0';
+            }
             w->ime_begin = ime_begin;
             w->ime_end = ime_end;
             w->ime_revision = in->ime.revision;

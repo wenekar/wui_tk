@@ -1,3 +1,16 @@
+#ifdef _WIN32
+#include "host/yasl/debug_internal.h"
+
+bool wui_tk_yasl_debug_server_start(struct yasl_loop *loop, wui_tk_yasl_host *host, const char *path)
+{
+    (void)loop;
+    (void)host;
+    (void)path;
+    return false;
+}
+
+void wui_tk_yasl_debug_server_stop(void) {}
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -720,3 +733,4 @@ void wui_tk_yasl_debug_server_stop(void)
     }
     srv = (struct dbg_server){ .listen_fd = -1, .listen_watch = -1 };
 }
+#endif

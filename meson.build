@@ -186,7 +186,7 @@ has_sdl3 = sdl3_dep.found()
 yasl_opt = get_option('host_yasl')
 has_yasl = false
 yasl_dep = disabler()
-if yasl_opt.allowed() and (system == 'linux' or system == 'darwin')
+if yasl_opt.allowed() and (system in ['linux', 'darwin'] or (system == 'windows' and yasl_opt.enabled()))
     yasl_dep = dependency(
         'yasl',
         fallback: ['yasl', 'yasl_dep'],
@@ -195,7 +195,7 @@ if yasl_opt.allowed() and (system == 'linux' or system == 'darwin')
     )
     has_yasl = yasl_dep.found()
 elif yasl_opt.enabled()
-    error('YASL host adapter is supported on Linux and macOS')
+    error('YASL host adapter is supported on Linux, macOS, and Windows')
 endif
 
 a11y_opt = get_option('accessibility')

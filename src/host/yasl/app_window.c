@@ -424,6 +424,9 @@ static wui_tk_status yasl_app_open(
         case YASL_BACKEND_WAYLAND: window->platform = "Wayland"; break;
         case YASL_BACKEND_X11: window->platform = "X11"; break;
         case YASL_BACKEND_COCOA: window->platform = "Cocoa"; break;
+#ifdef _WIN32
+        case YASL_BACKEND_WIN32: window->platform = "Win32"; break;
+#endif
         default: window->platform = "YASL"; break;
     }
 #ifdef WUI_TK_ENABLE_METAL

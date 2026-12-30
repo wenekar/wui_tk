@@ -25,8 +25,10 @@ struct dbg_cmd {
     char err[512];
 };
 
+#if defined(__GNUC__)
 static enum dbg_status cmd_fail(struct dbg_cmd *cmd, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
+#endif
 
 static enum dbg_status cmd_fail(struct dbg_cmd *cmd, const char *fmt, ...)
 {

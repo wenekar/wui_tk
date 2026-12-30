@@ -1,4 +1,19 @@
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef SRWLOCK observer_mutex;
+static int observer_init(observer_mutex *m) { InitializeSRWLock(m); return 0; }
+static void observer_destroy(observer_mutex *m) { (void)m; }
+static void observer_lock(observer_mutex *m) { AcquireSRWLockExclusive(m); }
+static void observer_unlock(observer_mutex *m) { ReleaseSRWLockExclusive(m); }
+#else
 #include <pthread.h>
+typedef pthread_mutex_t observer_mutex;
+static int observer_init(observer_mutex *m) { return pthread_mutex_init(m, NULL); }
+static void observer_destroy(observer_mutex *m) { pthread_mutex_destroy(m); }
+static void observer_lock(observer_mutex *m) { pthread_mutex_lock(m); }
+static void observer_unlock(observer_mutex *m) { pthread_mutex_unlock(m); }
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +29,7 @@
  * display-thread presentation callbacks. Detach acquires lock before clearing
  * active, guaranteeing that caller userdata is never read after detach returns. */
 struct wui_tk_yasl_observer_box {
-    pthread_mutex_t lock;
+    observer_mutex lock;
     _Atomic unsigned refs;
     bool active;
     wui_tk_host_observer observer;
@@ -30,7 +45,7 @@ static wui_tk_yasl_observer_box *observer_box_new(
     if (!box) {
         return NULL;
     }
-    if (pthread_mutex_init(&box->lock, NULL) != 0) {
+    if (observer_init(&box->lock) != 0) {
         free(box);
         return NULL;
     }
@@ -52,7 +67,7 @@ wui_tk_yasl_observer_box *wui_tk_yasl_observer_box_ref(
 void wui_tk_yasl_observer_box_unref(wui_tk_yasl_observer_box *box)
 {
     if (box && atomic_fetch_sub_explicit(&box->refs, 1u, memory_order_acq_rel) == 1u) {
-        pthread_mutex_destroy(&box->lock);
+        observer_destroy(&box->lock);
         free(box);
     }
 }
@@ -62,10 +77,10 @@ static void observer_box_detach(wui_tk_yasl_observer_box *box)
     if (!box) {
         return;
     }
-    pthread_mutex_lock(&box->lock);
+    observer_lock(&box->lock);
     box->active = false;
     box->observer = (wui_tk_host_observer){0};
-    pthread_mutex_unlock(&box->lock);
+    observer_unlock(&box->lock);
     wui_tk_yasl_observer_box_unref(box);
 }
 
@@ -74,10 +89,10 @@ uint64_t wui_tk_yasl_observer_box_begin_present(wui_tk_yasl_observer_box *box)
     if (!box) {
         return 0u;
     }
-    pthread_mutex_lock(&box->lock);
+    observer_lock(&box->lock);
     uint64_t (*fn)(void *) = box->active ? box->observer.begin_present : NULL;
     void *ud = box->observer.userdata;
-    pthread_mutex_unlock(&box->lock);
+    observer_unlock(&box->lock);
     return fn ? fn(ud) : 0u;
 }
 
@@ -88,11 +103,11 @@ void wui_tk_yasl_observer_box_on_presented(
     if (!box || !info) {
         return;
     }
-    pthread_mutex_lock(&box->lock);
+    observer_lock(&box->lock);
     if (box->active && box->observer.on_presented) {
         box->observer.on_presented(box->observer.userdata, info);
     }
-    pthread_mutex_unlock(&box->lock);
+    observer_unlock(&box->lock);
 }
 
 void wui_tk_yasl_host_set_observer(
