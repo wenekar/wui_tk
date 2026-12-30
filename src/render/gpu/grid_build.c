@@ -1,6 +1,7 @@
 /* Internal CPU-side frame builder for GPU cell-grid and pixel-space UI rendering. */
 
 #include "render/gpu/grid_build.h"
+#include "render/internal/ink.h"
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
 #include "render/cpu/decor.h"
@@ -3371,6 +3372,16 @@ static int16_t gpu_rclip_resolve(
     return (int16_t)idx;
 }
 
+/* The swapchain and offscreen paths clip each repaint to the canvas. */
+static inline bool region_touches_ink(const wui_tk_damage *region, wui_tk_rect2i ink) {
+    for (int32_t i = 0; i < region->count; ++i) {
+        if (!wui_tk_render_ink_outside(ink, region->rects[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static wui_tk_rect2i gpu_op_vis(
     const wui_tk_scene *s, const wui_tk_scene_op *op,
     wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
@@ -3756,7 +3767,18 @@ static bool build_scene(
         return false;
     }
 
+    /* Pixel scenes have one clipped ink box per operation. Reject misses
+     * before loading the operation. Empty boxes include clip pushes and
+     * pops, which must still update the stack. */
+    const wui_tk_damage *region = b->region;
+    const wui_tk_scene_op_key *keys = region && !wui_tk_damage_is_all(region) &&
+        scene->op_key_count == scene->op_count && wui_tk_rect2i_eq(clip, canvas_rect)
+        ? scene->op_keys : NULL;
     for (uint32_t i = 0u; i < scene->op_count && !b->failed && !b->atlas.full; i++) {
+        bool tracked = keys && keys[i].ink.width > 0;
+        if (tracked && (keys[i].ink.height <= 0 || !region_touches_ink(region, keys[i].ink))) {
+            continue;
+        }
         const wui_tk_scene_op *op = &scene->ops[i];
         if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
             if (allow_mixed_instances) {
@@ -3765,8 +3787,8 @@ static bool build_scene(
             b->failed = true;
             break;
         }
-        if (b->region && op->kind > WUI_TK_OP_POP_XFORM &&
-            !wui_tk_damage_intersects(b->region, gpu_op_vis(scene, op, clip, canvas_rect))) {
+        if (!tracked && region && op->kind > WUI_TK_OP_POP_XFORM &&
+            !wui_tk_damage_intersects(region, gpu_op_vis(scene, op, clip, canvas_rect))) {
             continue;
         }
         switch (op->kind) {

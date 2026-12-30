@@ -3,7 +3,7 @@
 #include "render/cpu/blend.h"
 #include "render/cpu/cell_cache.h"
 #include "render/cpu/decor.h"
-#include "render/cpu/ink.h"
+#include "render/internal/ink.h"
 #include "render/cpu/kernels.h"
 #include "render/cpu/raster.h"
 #include "render/internal/grid_walk.h"
@@ -769,7 +769,7 @@ static void test_ink_overlap(void) {
         for (size_t j = 0; j < n; ++j) {
             for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
                 wui_tk_rect2i ink = wui_tk_rect2i_make(edges[i], edges[j], sizes[k], sizes[k]);
-                assert(wui_tk_cpu_ink_outside(ink, small) == !wui_tk_rect2i_overlaps(ink, small));
+                assert(wui_tk_render_ink_outside(ink, small) == !wui_tk_rect2i_overlaps(ink, small));
             }
         }
     }

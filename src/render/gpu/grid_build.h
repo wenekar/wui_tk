@@ -210,7 +210,8 @@ struct wui_tk_gpu_build {
     wui_tk_vec2f *poly_pts;
     int *poly_idx;
     /* When not NULL, a scene build skips the ops that draw nothing inside these rectangles. The
-     * caller sets it for one build and then restricts drawing to the same rectangles. */
+     * caller supplies nonempty rectangles clipped to the canvas for one build and
+     * then restricts drawing to the same rectangles. */
     const wui_tk_damage *region;
     uint64_t image_clock;
     int cap_clips;

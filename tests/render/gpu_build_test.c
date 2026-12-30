@@ -123,6 +123,52 @@ static void test_float_rect_paths_and_gpu_images_build(wui_tk_font_session *font
     puts("PASS: float rect, paths, and GPU images build; rotated gradient falls back cleanly");
 }
 
+static void test_partial_ui_build(void) {
+    const wui_tk_vec2i size = { CANVAS_W, CANVAS_H };
+    const wui_tk_color color = wui_tk_rgb(22, 65, 42);
+    wui_tk_scene scene = {0};
+    const wui_tk_rect2i canvas = { 0, 0, CANVAS_W, CANVAS_H };
+    const wui_tk_rect2i left = { 8, 0, 16, 16 };
+    const wui_tk_rect2i right = { 94, 8, 8, 32 };
+    assert(wui_tk_scene_push_clip_px(&scene, left) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, canvas, color) == WUI_TK_OK);
+    assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, right, color) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(50, 8, 2, 8), color) == WUI_TK_OK);
+    assert(scene.op_key_count == scene.op_count);
+
+    struct wui_tk_gpu_build b = {0};
+    assert(wui_tk_gpu_build_init(&b));
+    wui_tk_gpu_grid_frame frame = { .ui = &scene };
+    wui_tk_damage d = { .rects = { { 24, 1, 1, 1 }, { 101, 8, 1, 1 } } };
+    b.region = &d;
+    for (int pass = 0; pass < 2; ++pass) {
+        d.count = 0;
+        d.rects[0].x = 24;
+        assert(wui_tk_gpu_build_frame(&b, &frame, size));
+        assert(!ui_glyph(&b, 0u));
+        wui_tk_gpu_build_commit(&b);
+
+        /* The first pixel touches the clip's outer edge. The second is
+         * inside a rectangle that follows the pop. */
+        d.count = 2;
+        assert(wui_tk_gpu_build_frame(&b, &frame, size));
+        assert(ui_glyph(&b, 0u) && ui_glyph(&b, 0u)->rect[0] == right.x);
+        assert(!ui_glyph(&b, 1u));
+        wui_tk_gpu_build_commit(&b);
+
+        d.rects[0].x = 23;
+        assert(wui_tk_gpu_build_frame(&b, &frame, size));
+        assert(ui_glyph(&b, 0u) && ui_glyph(&b, 0u)->rect[0] == left.x);
+        assert(ui_glyph(&b, 1u) && ui_glyph(&b, 1u)->rect[0] == right.x);
+        assert(!ui_glyph(&b, 2u));
+        wui_tk_gpu_build_commit(&b);
+        scene.op_key_count = 0u;
+    }
+    wui_tk_gpu_build_release(&b);
+    wui_tk_scene_destroy(&scene);
+}
+
 static void test_rounded_stroke_batching(void) {
     const wui_tk_rect2i canvas = { 0, 0, CANVAS_W, CANVAS_H };
     const int radius = 8;
@@ -331,6 +377,7 @@ int main(void) {
     assert(wui_tk_font_instance_default(fonts) != NULL);
     test_scene_kinds_build(fonts);
     test_float_rect_paths_and_gpu_images_build(fonts);
+    test_partial_ui_build();
     test_rounded_stroke_batching();
     test_text_rows(fonts);
     test_pixels_rects_and_pack();
