@@ -1318,9 +1318,28 @@ static bool frame_begin(wui_tk_gpu_context *ctx, wui_tk_vk_frame_slot *slot) {
     return ctx->vk.BeginCommandBuffer(slot->cmd, &info) == VK_SUCCESS;
 }
 
+/* A solid, unclipped background replaces every pixel inside the damage
+ * scissor. The previous contents outside the damage must still be loaded. */
+static bool begins_with_opaque_background(
+    const struct wui_tk_gpu_build *b, wui_tk_vec2i canvas) {
+    if (!b->n_cmds) {
+        return false;
+    }
+    const struct wui_tk_gpu_cmd *c = &b->cmds[0];
+    if (!c->count || c->kind != WUI_TK_GPU_CMD_GLYPH || c->stream != WUI_TK_GPU_ST_UI ||
+        c->rclip >= 0 || !wui_tk_rect2i_eq(c->scissor, wui_tk_rect2i_make(0, 0, canvas.x, canvas.y))) {
+        return false;
+    }
+    const struct wui_tk_gpu_glyph_inst *in =
+        (const struct wui_tk_gpu_glyph_inst *)(const void *)b->streams[c->stream].data + c->start;
+    return in->mode == WUI_TK_GPU_MODE_SOLID && in->blend == WUI_TK_GPU_BLEND_PREMUL &&
+           in->color[3] == 1.0f && in->rect[0] == 0.0f && in->rect[1] == 0.0f &&
+           in->rect[2] == (float)canvas.x && in->rect[3] == (float)canvas.y;
+}
+
 /* Begins rendering into image, which is in layout from. VK_IMAGE_LAYOUT_UNDEFINED discards its
  * pixels and fills it with clear, unless clear is NULL. Any other layout keeps the pixels; region
- * then lists the rectangles to fill with clear. */
+ * then lists the rectangles to clear unless an opaque background covers them. */
 static void pass_begin_view(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g, VkCommandBuffer cmd,
     VkImage image, VkImageView view, VkImageLayout from, VkExtent2D extent, wui_tk_vec2i canvas,
@@ -1359,7 +1378,8 @@ static void pass_begin_view(
         .pColorAttachments = &color,
     };
     ctx->vk.CmdBeginRendering(cmd, &rendering);
-    if (keep && clear && region && region->count > 0) {
+    if (keep && clear && region && region->count > 0 &&
+        !begins_with_opaque_background(&g->build, canvas)) {
         const VkClearAttachment fill = {
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .clearValue.color = *clear,

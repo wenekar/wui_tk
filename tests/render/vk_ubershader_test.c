@@ -709,6 +709,58 @@ static void redraw_add_op(wui_tk_scene *s, uint32_t seed) {
     assert(ok == WUI_TK_OK);
 }
 
+static PFN_vkCmdClearAttachments real_clear;
+static unsigned clear_calls;
+
+static VKAPI_ATTR void VKAPI_CALL count_clear(
+    VkCommandBuffer cmd, uint32_t count, const VkClearAttachment *attachments,
+    uint32_t n, const VkClearRect *rects) {
+    ++clear_calls;
+    real_clear(cmd, count, attachments, n, rects);
+}
+
+static void test_background_clear(wui_tk_gpu_context *ctx, bool dual_src) {
+    enum { width = 64, height = 32 };
+    uint32_t kept[width * height], full[width * height];
+    const wui_tk_vec2i sz = { width, height };
+    const wui_tk_rect2i bounds = { 0, 0, width, height };
+    wui_tk_damage region = {0};
+    wui_tk_damage_add(&region, wui_tk_rect2i_make(0, 0, 12, 11));
+    wui_tk_damage_add(&region, wui_tk_rect2i_make(width - 8, height - 6, 8, 6));
+    ctx->test_disable_dual_src = !dual_src;
+    real_clear = ctx->vk.CmdClearAttachments;
+    ctx->vk.CmdClearAttachments = count_clear;
+    enum { opaque, translucent, clipped, rounded, additive, empty };
+    for (int mode = opaque; mode <= empty; ++mode) {
+        wui_tk_scene scene = {0};
+        if (mode == rounded) {
+            assert(wui_tk_scene_push_rounded_clip_px(&scene, bounds, 8) == WUI_TK_OK);
+        }
+        if (mode != empty) {
+            wui_tk_rect2i r = bounds;
+            if (mode == clipped) r.width--;
+            wui_tk_color color = wui_tk_rgba(31, 77, 110, mode == translucent ? 220 : 255);
+            assert(wui_tk_scene_add_rect_px(&scene, r, color) == WUI_TK_OK);
+            if (mode == additive) scene.ops[0].blend = WUI_TK_BLEND_ADDITIVE;
+        }
+        if (mode == rounded) assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        const wui_tk_gpu_grid_frame frame = { .ui = &scene, .base = 0xff282010u };
+        assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, sz, full, sizeof(full)) == WUI_TK_OK);
+        for (int i = 0; i < width * height; ++i) kept[i] = 0xff601070u;
+        clear_calls = 0;
+        assert(wui_tk_gpu_grid_redraw_offscreen(
+                   ctx, &frame, &region, sz, kept, sizeof(kept)) == WUI_TK_OK);
+        assert(clear_calls == (mode == opaque ? 0u : 1u));
+        for (int i = 0; i < width * height; ++i) {
+            wui_tk_rect2i pixel = { i % width, i / width, 1, 1 };
+            bool changed = wui_tk_damage_intersects(&region, pixel);
+            assert(kept[i] == (changed ? full[i] : 0xff601070u));
+        }
+        wui_tk_scene_destroy(&scene);
+    }
+    ctx->vk.CmdClearAttachments = real_clear;
+}
+
 /* Redrawing only the tracked damage of random edits over the previous frame results in the same
  * pixels as drawing the whole frame, for every primitive and clip. One sequence uses one blend
  * path, because the two paths can round a blended channel differently. */
@@ -836,6 +888,8 @@ int main(void) {
     test_clipped_scrollview_batching_and_parity(ctx, fonts);
     test_steady_state_build_reuse(fonts);
     test_repeated_strip(ctx, fonts);
+    test_background_clear(ctx, true);
+    test_background_clear(ctx, false);
     test_redraw_region(ctx, fonts, true);
     test_redraw_region(ctx, fonts, false);
 
