@@ -713,6 +713,12 @@ static void scene_text_run_test(void) {
     const wui_tk_scene_op *op = &s.ops[0];
     assert(op->kind == WUI_TK_OP_TEXT_RUN && (op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS));
     assert(wui_tk_str_eq(wui_tk_scene_op_text(&s, op), WUI_TK_LIT("Hello")));
+    assert(op->data_count == 5u && op->font_role == style.role && wui_tk_color_eq(op->color0, style.color));
+    assert(op->param0 == style.size_px && op->param1 == style.wrap_width_px &&
+           op->param2 == style.line_height_px);
+    wui_tk_scene_op invalid = *op;
+    invalid.data_count = UINT32_MAX;
+    assert(wui_tk_scene_op_text(&s, &invalid).len == 0u);
     assert(wui_tk_scene_op_draws(op));
     /* The ink box extends the bounds by the font size on every side. */
     assert(wui_tk_rect2i_eq(wui_tk_scene_bounds_px(&s), r_at(4 - 16, 6 - 16, 50 + 32, 20 + 32)));

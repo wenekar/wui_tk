@@ -343,6 +343,7 @@ static int case_damage(void) {
         assert(wui_tk_scene_add_text_run_px(&scene, box, wui_tk_str_from(text, strlen(text)),
                                             &style) == WUI_TK_OK);
         assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        assert(scene.ops[2].kind == WUI_TK_OP_TEXT_RUN && scene.ops[2].text_change_from == 0u);
         wui_tk_font_prepare_text_damage(s, &scene);
         wui_tk_damage_track(&tracker, &scene, &damage);
         render_cpu(s, &scene, ref);

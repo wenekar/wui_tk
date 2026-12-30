@@ -1687,7 +1687,7 @@ static const struct wui_tk_scene_text_run *px_text_run_record(
         return NULL;
     }
     const struct wui_tk_scene_text_run *r = &s->text_runs[op->data_offset];
-    if (r->text_offset > s->text_len || r->text_len > s->text_len - r->text_offset ||
+    if (r->text_offset > s->text_len || op->data_count > s->text_len - r->text_offset ||
         r->family_offset > s->text_len || r->family_len > s->text_len - r->family_offset) {
         return NULL;
     }
@@ -1700,19 +1700,19 @@ static inline uint64_t px_hash_text_run(uint64_t h, const wui_tk_scene *s,
                                         const wui_tk_scene_op *op,
                                         const struct wui_tk_scene_text_run *r) {
     uint64_t header = (uint64_t)op->kind | ((uint64_t)r->italic << 8) |
-                      ((uint64_t)r->weight << 16) | ((uint64_t)r->role << 32);
+                      ((uint64_t)r->weight << 16) | ((uint64_t)op->font_role << 32);
     const float metrics[] = {
-        r->size_px, r->line_height_px, r->wrap_width_px, r->center_y_offset_px,
+        op->param0, op->param2, op->param1, r->center_y_offset_px,
     };
     h = px_hash_u64(h, header);
     h = px_hash_bytes(h, &op->bounds_px, sizeof(op->bounds_px));
-    h = px_hash_bytes(h, &r->color, sizeof(r->color));
+    h = px_hash_bytes(h, &op->color0, sizeof(op->color0));
     h = px_hash_bytes(h, metrics, sizeof(metrics));
-    h = px_hash_u64(h, (uint64_t)r->family_len << 32 | r->text_len);
+    h = px_hash_u64(h, (uint64_t)r->family_len << 32 | op->data_count);
     if (r->family_len) {
         h = px_hash_bytes(h, s->text_buf + r->family_offset, r->family_len);
     }
-    return px_hash_bytes(h, s->text_buf + r->text_offset, r->text_len);
+    return px_hash_bytes(h, s->text_buf + r->text_offset, op->data_count);
 }
 
 static uint64_t px_hash_op(uint64_t h, const wui_tk_scene *s, const wui_tk_scene_op *op) {
@@ -2615,35 +2615,29 @@ wui_tk_status wui_tk_scene_add_text_run_px_aligned(
     *r = (struct wui_tk_scene_text_run){
         .family_offset = family_offset,
         .family_len = (uint32_t)family_len,
-        .role = (uint32_t)st->role,
         .weight = (uint16_t)st->weight,
-        .size_px = st->size_px,
-        .line_height_px = st->line_height_px,
-        .wrap_width_px = st->wrap_width_px,
         .center_y_offset_px = center_y_offset_px,
-        .color = st->color,
         .italic = st->italic,
     };
     if (extra) {
         memcpy(scene->text_buf + scene->text_len, st->family, extra);
     }
     r->text_offset = scene->text_len + (uint32_t)extra;
-    r->text_len = (uint32_t)utf8.len;
     memcpy(scene->text_buf + r->text_offset, utf8.data, utf8.len);
-    scene->text_len = r->text_offset + r->text_len;
+    scene->text_len = r->text_offset + (uint32_t)utf8.len;
 
     op->color0 = st->color;
     op->color1 = st->color;
     op->opacity = st->color.a;
     op->font_role = (uint8_t)st->role;
-    op->param0 = r->size_px;
-    op->param1 = r->wrap_width_px;
-    op->param2 = r->line_height_px;
-    if (r->wrap_width_px > 0.0f) {
+    op->param0 = st->size_px;
+    op->param1 = st->wrap_width_px;
+    op->param2 = st->line_height_px;
+    if (st->wrap_width_px > 0.0f) {
         op->flags |= WUI_TK_OP_FLAG_TEXT_WRAP;
     }
     op->data_offset = scene->text_run_count++;
-    op->data_count = r->text_len;
+    op->data_count = (uint32_t)utf8.len;
     return px_commit_op(scene, op);
 }
 
@@ -2668,19 +2662,19 @@ bool wui_tk_scene_text_run_get(
         return false;
     }
     ainfo->text = wui_tk_str_from(
-        (r->text_len > 0u && scene->text_buf) ? scene->text_buf + r->text_offset : "",
-        r->text_len);
+        (op->data_count > 0u && scene->text_buf) ? scene->text_buf + r->text_offset : "",
+        op->data_count);
     ainfo->family = wui_tk_str_from(
         (r->family_len > 0u && scene->text_buf) ? scene->text_buf + r->family_offset : "",
         r->family_len);
-    ainfo->role = r->role;
+    ainfo->role = op->font_role;
     ainfo->weight = r->weight;
     ainfo->italic = r->italic;
-    ainfo->size_px = r->size_px;
-    ainfo->line_height_px = r->line_height_px;
-    ainfo->wrap_width_px = r->wrap_width_px;
+    ainfo->size_px = op->param0;
+    ainfo->line_height_px = op->param2;
+    ainfo->wrap_width_px = op->param1;
     ainfo->center_y_offset_px = r->center_y_offset_px;
-    ainfo->color = r->color;
+    ainfo->color = op->color0;
     return true;
 }
 

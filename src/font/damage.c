@@ -57,7 +57,7 @@ static bool same_glyph(
 static void record_change(
     wui_tk_font_session *fonts, wui_tk_scene *scene, uint32_t run,
     uint32_t index, uint64_t previous_hash) {
-    const wui_tk_scene_op *op = &scene->ops[index];
+    wui_tk_scene_op *op = &scene->ops[index];
     wui_tk_scene_text_run_info info;
     wui_tk_font_text_run_layout layout;
     if (!wui_tk_scene_text_run_get(scene, op, &info) ||
@@ -98,8 +98,8 @@ static void record_change(
                                         end - start);
         wui_tk_rect2i change = wui_tk_rect2i_union(a, b);
         if (change.width < INT32_MAX && change.height < INT32_MAX) {
-            scene->text_runs[run].change_from = previous_hash;
-            scene->text_runs[run].change = change;
+            op->text_change_from = previous_hash;
+            op->text_change = change;
         }
     }
     if (layout.glyph_count > sizeof(cache->runs[0].glyphs) / sizeof(*glyphs)) {

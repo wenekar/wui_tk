@@ -1,6 +1,6 @@
 /* Incremental damage diff tracker across frames: scopes first, then the ops of changed scopes. */
 
-#include "scene/spi/text_run.h"
+#include "wui_tk/scene.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -255,12 +255,10 @@ static bool damage_replacements(
         uint32_t index = (uint32_t)pair[k].after;
         if (scene->op_count == scene->op_key_count && scene->ops && a->hash &&
             scene->ops[index].kind == WUI_TK_OP_TEXT_RUN &&
-            scene->ops[index].data_offset < scene->text_run_count) {
-            const struct wui_tk_scene_text_run *r = &scene->text_runs[scene->ops[index].data_offset];
-            if (r->change_from == a->hash) {
-                damage_add_ink(out, r->change);
-                continue;
-            }
+            (scene->ops[index].flags & WUI_TK_OP_FLAG_PIXEL_COORDS) &&
+            scene->ops[index].text_change_from == a->hash) {
+            damage_add_ink(out, scene->ops[index].text_change);
+            continue;
         }
         damage_add_ink(out, a->ink);
         if (!wui_tk_rect2i_eq(a->ink, scene->op_keys[index].ink)) {

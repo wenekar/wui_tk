@@ -302,13 +302,19 @@ typedef struct wui_tk_scene_op {
     wui_tk_color border_color0;
     wui_tk_color border_color1;
     float corner_radii[4];
-    wui_tk_image_handle image;
-    /* GRID_TEXT selects grid_text. IMAGE selects uv_px with IMAGE_CPU_PIXELS
-     * and normalized uv otherwise. Other operations omit this payload. */
+    /* IMAGE selects image and either normalized uv or uv_px for CPU pixels.
+     * GRID_TEXT selects grid_text. A pixel TEXT_RUN can reuse this space for
+     * glyph damage. text_change applies only to the nonzero previous operation
+     * hash text_change_from. Other frames use the full ink bounds. */
+    union {
+        wui_tk_image_handle image;
+        uint64_t text_change_from;
+    };
     union {
         wui_tk_rect2f uv;
         wui_tk_rect2i uv_px;
         wui_tk_grid_text_style grid_text;
+        wui_tk_rect2i text_change;
     };
 } wui_tk_scene_op;
 
