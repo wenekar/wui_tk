@@ -122,18 +122,26 @@ wui_tk_paint_box_style wui_tk_paint_box_style_of(
     if (!style) {
         return out;
     }
+    if (style->border_radius.val != 0.0f) {
+        out.radius = wui_tk_css_resolve_int(style->border_radius, 0.0f, 0.0f, scale, true);
+    }
+    if (!(style->has_flags & (WUI_TK_CSS_HAS_BG_COLOR | WUI_TK_CSS_HAS_BORDER_COLOR |
+                              WUI_TK_CSS_HAS_SHADOW))) {
+        return out;
+    }
     float opacity = wui_tk_css_effective_opacity(style);
     if ((style->has_flags & WUI_TK_CSS_HAS_BG_COLOR) != 0u) {
         out.bg_color = wui_tk_color_opacity(style->bg_color, opacity);
     }
     if ((style->has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) != 0u) {
         out.border_color = wui_tk_color_opacity(style->border_color, opacity);
+        out.border_insets = wui_tk_css_border_insets(style, scale);
+        out.border_width = border_insets_max(out.border_insets);
     }
-    out.border_insets = wui_tk_css_border_insets(style, scale);
-    out.border_width = wui_tk_css_border_width(style, scale);
-    out.radius = wui_tk_css_resolve_int(style->border_radius, 0.0f, 0.0f, scale, true);
-    (void)wui_tk_paint_shadow_style_of(style, scale, out.radius, &out);
-    out.shadow_color = wui_tk_color_opacity(out.shadow_color, opacity);
+    if (style->has_flags & WUI_TK_CSS_HAS_SHADOW) {
+        (void)wui_tk_paint_shadow_style_of(style, scale, out.radius, &out);
+        out.shadow_color = wui_tk_color_opacity(out.shadow_color, opacity);
+    }
     return out;
 }
 
@@ -148,7 +156,8 @@ bool wui_tk_paint_box(
     if (!paint || !style || !paint->scene || paint->scene->overflow) {
         return false;
     }
-    if (wui_tk_rect2i_is_empty(local)) {
+    if (wui_tk_rect2i_is_empty(local) ||
+        (!out_fill && !style->border_color.a && !style->bg_color.a)) {
         return true;
     }
     if (!paint_box_border(paint, local, style, true)) {
@@ -285,23 +294,27 @@ static void paint_tree(const struct wui_tk_widget *widget, wui_tk_scene *scene) 
     bool clip = wui_tk_widget_clips(widget) && visible_children(widget);
     wui_tk_paint_box_style box_style = { 0 };
     wui_tk_insets2i border_insets = { 0 };
+    bool clipped_box = clip && wui_tk_widget_is_box(widget);
     bool defer_box_border = false;
     if (clip) {
         box_style = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
         border_insets = resolved_border_insets(&box_style);
         bool has_border = border_insets_has_any(border_insets) && box_style.border_color.a > 0u;
-        defer_box_border = wui_tk_widget_is_box(widget) && has_border && box_style.radius > 0;
+        defer_box_border = clipped_box && has_border && box_style.radius > 0;
     }
     if (defer_box_border) {
         (void)paint_box_fill(&paint, wui_tk_paint_bounds(&paint), &box_style, NULL);
+    } else if (clipped_box) {
+        (void)wui_tk_paint_box(&paint, wui_tk_paint_bounds(&paint), &box_style, NULL);
     } else if (widget->ops && widget->ops->paint) {
         wui_tk_canvas canvas = { .bounds = wui_tk_custom_bounds(widget), .pixels = &paint };
         widget->ops->paint(widget, &canvas);
     } else if (widget->ops && widget->ops->paint_px) {
         widget->ops->paint_px(widget, &paint);
     }
-    wui_tk_rect2i clip_rect = wui_tk_widget_clip_rect(widget);
+    wui_tk_rect2i clip_rect = { 0 };
     if (clip) {
+        clip_rect = wui_tk_widget_clip_rect(widget);
         wui_tk_rect2i local_clip = wui_tk_rect2i_translate(
             clip_rect,
             wui_tk_vec2i_sub(wui_tk_vec2i_make(0, 0), wui_tk_rect2i_pos(widget->bounds)));

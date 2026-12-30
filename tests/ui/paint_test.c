@@ -316,6 +316,15 @@ static void paint_box_and_stroke_test(void) {
     assert((wui_tk_color_to_argb32(ba.bg_color) >> 24) == 0x80u &&
            (wui_tk_color_to_argb32(ba.border_color) >> 24) == 0x80u);
     assert(bb.border_width == 0 && wui_tk_color_to_argb32(bb.bg_color) == 0xFF112233u);
+    /* A transparent container can still clip its children to rounded corners. */
+    wui_tk_css_style clip = { .border_radius = a.border_radius };
+    wui_tk_css_scale_ctx scale = { .dpi_scale = 2.0f };
+    wui_tk_paint_box_style bc = wui_tk_paint_box_style_of(&clip, &scale);
+    assert(bc.radius == 10 && !bc.border_color.a && !bc.bg_color.a);
+    wui_tk_rect2i local = wui_tk_rect2i_make(1, 2, 20, 30);
+    wui_tk_rect2i fill = {0};
+    assert(wui_tk_paint_box(&pctx, local, &bc, &fill));
+    assert(wui_tk_rect2i_eq(fill, local));
 
     wui_tk_css_sheet_clear(&sheet);
     wui_tk_scene_destroy(&scene);
@@ -354,6 +363,7 @@ static void per_edge_border_box_test(void) {
     wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("sides"), (wui_tk_str){0}, (wui_tk_str){0}, 0u, &st);
     probe.box = wui_tk_paint_box_style_of(&st, NULL);
     assert(probe.box.border_insets.left == 3 && probe.box.border_insets.right == 1);
+    assert(probe.box.border_width == 3);
     assert(build_scene(&w, &scene));
     assert(wui_tk_rect2i_eq(probe.fill, wui_tk_rect2i_make(3, 0, 46, 20)));
     assert(scene.op_count == 3u);
@@ -363,6 +373,7 @@ static void per_edge_border_box_test(void) {
 
     wui_tk_css_style_resolve(&sheet, WUI_TK_LIT("transparent-border"), (wui_tk_str){0}, (wui_tk_str){0}, 0u, &st);
     probe.box = wui_tk_paint_box_style_of(&st, NULL);
+    assert(probe.box.border_width == 2 && !probe.box.border_color.a);
     assert(build_scene(&w, &scene));
     assert(wui_tk_rect2i_eq(probe.fill, wui_tk_rect2i_make(0, 0, 50, 20)));
     assert(scene.op_count == 1u && scene.ops[0].corner_radii[0] == 6.0f);
