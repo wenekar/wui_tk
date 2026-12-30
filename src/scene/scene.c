@@ -12,6 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+struct wui_tk_scene_pixel_clip {
+    wui_tk_rect2i bounds;
+    uint64_t hash;
+};
+
 /* Style record of a pixel-space text run. The text and the family list live in the scene's
  * text buffer. */
 struct wui_tk_scene_text_run {
@@ -1808,11 +1813,22 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
     wui_tk_rect2i ink = px_op_ink(s, op);
     uint64_t h = WUI_TK_FNV1A64_BASIS;
     if (s->pixel_clip_depth > 0u) {
-        wui_tk_rect2i clip = s->pixel_clips[s->pixel_clip_depth - 1u];
-        h = px_hash_bytes(h, &clip, sizeof(clip));
-        ink = wui_tk_rect2i_intersect(ink, clip);
+        const struct wui_tk_scene_pixel_clip *clip = &s->pixel_clips[s->pixel_clip_depth - 1u];
+        h = clip->hash;
+        ink = wui_tk_rect2i_intersect(ink, clip->bounds);
     }
     h = px_hash_op(h, s, op);
+    if (op->kind == WUI_TK_OP_PUSH_CLIP) {
+        /* Descendants inherit the complete shape, including rounded corners
+         * that the rectangular intersection alone cannot describe. */
+        struct wui_tk_scene_pixel_clip *clip = &s->pixel_clips[s->pixel_clip_depth];
+        clip->hash = h;
+        clip->bounds = op->bounds_px;
+        if (s->pixel_clip_depth) {
+            clip->bounds = wui_tk_rect2i_intersect(clip->bounds, clip[-1].bounds);
+        }
+        ++s->pixel_clip_depth;
+    }
     sc->ops_hash = px_hash_u64(sc->ops_hash, h);
     h = px_hash_u64(h, (uint64_t)sc->children);
     sc->hash = px_hash_u64(sc->hash, h);
@@ -1963,16 +1979,7 @@ wui_tk_status wui_tk_scene_push_rounded_clip_radii_px(
         }
         op->corner_mask = mask;
     }
-    wui_tk_status st = px_commit_op(scene, op);
-    if (st != WUI_TK_OK) {
-        return st;
-    }
-    wui_tk_rect2i clip = op->bounds_px;
-    if (scene->pixel_clip_depth > 0u) {
-        clip = wui_tk_rect2i_intersect(clip, scene->pixel_clips[scene->pixel_clip_depth - 1u]);
-    }
-    scene->pixel_clips[scene->pixel_clip_depth++] = clip;
-    return WUI_TK_OK;
+    return px_commit_op(scene, op);
 }
 
 wui_tk_status wui_tk_scene_pop_clip_px(wui_tk_scene *scene) {

@@ -452,7 +452,8 @@ typedef struct wui_tk_scene {
     uint32_t cpu_image_count;
     uint32_t cpu_image_cap;
 
-    wui_tk_rect2i *pixel_clips;
+    /* Internal stack of pixel clip bounds and damage hashes. */
+    struct wui_tk_scene_pixel_clip *pixel_clips;
     uint32_t pixel_clip_depth;
     uint32_t pixel_clip_cap;
 

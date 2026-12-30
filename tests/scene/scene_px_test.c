@@ -218,6 +218,38 @@ static void scene_clip_damage_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+static void scene_rounded_clip_damage_test(void) {
+    static int outer, inner;
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    wui_tk_damage d = {0};
+    wui_tk_rect2i corner = r_at(0, 0, 12, 12);
+    wui_tk_rect2i sibling = r_at(50, 0, 8, 8);
+    const int radii[] = { 0, 10, 4, 4, 0 };
+    for (int pass = 0; pass < 5; ++pass) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &outer, wui_tk_vec2i_splat(0)) == WUI_TK_OK);
+        assert(wui_tk_scene_push_rounded_clip_px(&s, r_at(0, 0, 40, 40), radii[pass]) == WUI_TK_OK);
+        assert(wui_tk_scene_push_clip_px(&s, corner) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &inner, wui_tk_vec2i_splat(0)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, corner, argb(0xFF00FF00u)) == WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&s) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&s) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, sibling, argb(0xFF00FF00u)) == WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        wui_tk_damage_track(&t, &s, &d);
+        if (pass == 3) {
+            assert(wui_tk_damage_is_empty(&d));
+        } else if (pass > 0) {
+            assert(damage_covers(&d, corner));
+            assert(!damage_touches(&d, sibling));
+        }
+    }
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 static void scene_damage_empty_scene_test(void) {
     static int owner;
     wui_tk_scene s = {0};
@@ -1126,6 +1158,7 @@ int main(void) {
     damage_overflow_test();
     scene_part_damage_test();
     scene_clip_damage_test();
+    scene_rounded_clip_damage_test();
     scene_damage_empty_scene_test();
     scene_damage_shifted_scope_test();
     scene_damage_changed_sibling_test();
