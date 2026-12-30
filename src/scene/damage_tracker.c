@@ -162,6 +162,37 @@ static uint32_t damage_op_slot(
     return s;
 }
 
+/* A short gap between highlighted rows costs less to repaint than a
+ * separate clip. Never bridge the gap into another dirty region, since
+ * that would widen the entire column to the width of an intersecting row. */
+static void damage_add_ink(wui_tk_damage *out, wui_tk_rect2i ink) {
+    if (ink.height >= 10 && ink.width > 0) {
+        for (int32_t i = out->count; i-- > 0;) {
+            wui_tk_rect2i r = out->rects[i];
+            int64_t gap = r.y < ink.y
+                ? (int64_t)ink.y - r.y - r.height
+                : (int64_t)r.y - ink.y - ink.height;
+            if (gap <= 0 || gap > wui_tk_min_i32(r.height, ink.height) / 10) {
+                continue;
+            }
+            wui_tk_rect2i u = wui_tk_rect2i_union(r, ink);
+            int32_t w = wui_tk_min_i32(r.width, ink.width);
+            if (u.width == INT32_MAX || u.height == INT32_MAX || u.width - w > w / 3) {
+                continue;
+            }
+            int32_t j = 0;
+            while (j < out->count && (j == i || !wui_tk_rect2i_touches(u, out->rects[j]))) {
+                ++j;
+            }
+            if (j == out->count) {
+                out->rects[i] = u;
+                return;
+            }
+        }
+    }
+    wui_tk_damage_add(out, ink);
+}
+
 /* Within a stable tree each scope can compare its own operations. When
  * a child appears or disappears, a parent's operations can cross surviving
  * children, so compare both complete paint sequences in that case. */
@@ -211,8 +242,8 @@ static WUI_TK_DT_COLD void damage_diff_ops(
         n--;
     }
     if (m <= 1 && n <= 1) {
-        if (m) wui_tk_damage_add(out, was[old_ids[0]].ink);
-        if (n) wui_tk_damage_add(out, now[new_ids[0]].ink);
+        if (m) damage_add_ink(out, was[old_ids[0]].ink);
+        if (n) damage_add_ink(out, now[new_ids[0]].ink);
         return;
     }
 
@@ -262,16 +293,16 @@ static WUI_TK_DT_COLD void damage_diff_ops(
     int32_t keep = len > 0 ? tails[len - 1] : -1;
     for (int32_t j = n - 1; j >= 0; j--) {
         if (j != keep) {
-            wui_tk_damage_add(out, now[new_ids[j]].ink);
+            damage_add_ink(out, now[new_ids[j]].ink);
             continue;
         }
         while (--m > match[j]) {
-            wui_tk_damage_add(out, was[old_ids[m]].ink);
+            damage_add_ink(out, was[old_ids[m]].ink);
         }
         keep = prev[j];
     }
     while (--m >= 0) {
-        wui_tk_damage_add(out, was[old_ids[m]].ink);
+        damage_add_ink(out, was[old_ids[m]].ink);
     }
 }
 

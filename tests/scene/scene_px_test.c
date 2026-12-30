@@ -1046,6 +1046,45 @@ static void emit_editor(wui_tk_scene *s, int edited, const char *text, int caret
     assert(wui_tk_scene_end_scope(s) == WUI_TK_OK);
 }
 
+static void scene_damage_columns_test(void) {
+    static int owner;
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    wui_tk_damage d = {0};
+    for (int pass = 0; pass < 3; ++pass) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+        if (pass == 1) {
+            for (int i = 0; i < 64; ++i) {
+                for (int x = 100; x <= 200; x += 100) {
+                    assert(wui_tk_scene_add_rect_px(
+                        &s, r_at(x, 42 * i, 56, 40), argb(0x80555555u)) == WUI_TK_OK);
+                }
+            }
+            assert(wui_tk_scene_add_rect_px(
+                &s, r_at(100, 42 * 65, 56, 40), argb(0x80555555u)) == WUI_TK_OK);
+            assert(wui_tk_scene_add_rect_px(
+                &s, r_at(20, 41 * 10, 840, 60), argb(0xFFFFFFFFu)) == WUI_TK_OK);
+        }
+        assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        wui_tk_damage_track(&t, &s, &d);
+        if (pass > 0) {
+            assert(!wui_tk_damage_is_all(&d) && d.count <= 6);
+            for (int i = 0; i < 64; ++i) {
+                assert(damage_covers(&d, r_at(100, i * 42, 56, 40)));
+                assert(damage_covers(&d, r_at(200, i * 42, 56, 40)));
+            }
+            assert(damage_covers(&d, r_at(100, 42 * 65, 56, 40)));
+            assert(damage_covers(&d, r_at(20, 410, 840, 60)));
+            assert(!damage_touches(&d, r_at(156, 0, 44, 350)));
+            assert(!damage_touches(&d, r_at(156, 510, 44, 42 * 50)));
+            assert(!damage_touches(&d, r_at(100, 42 * 64, 56, 40)));
+        }
+    }
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 static void scene_damage_op_diff_test(void) {
     const wui_tk_rect2i caret = r_at(300, 100, 2, 16);
     const wui_tk_rect2i moved = r_at(320, 100, 2, 16);
@@ -1092,6 +1131,7 @@ int main(void) {
     scene_damage_changed_sibling_test();
     scene_damage_reordered_groups_test();
     scene_damage_many_scopes_test();
+    scene_damage_columns_test();
     scene_damage_op_diff_test();
     scene_damage_op_diff_random_test();
     scene_px_misc_ops_test();
