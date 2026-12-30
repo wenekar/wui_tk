@@ -593,10 +593,31 @@ int yasl_surface_request_frame(yasl_surface *s)
     return 0;
 }
 
+static bool native_surface(yasl_surface *s)
+{
+    return yasl_public_connected(s) && s->presenter != YASL_PRIVATE_PRESENTER_CPU &&
+           s->presenter != YASL_PRIVATE_PRESENTER_GL;
+}
+
+bool yasl_surface_defer_present(yasl_surface *s)
+{
+    if (!native_surface(s)) return false;
+    const struct yasl_backend_ops *ops = s->display->ops;
+    if (!ops->surface_prepare_fifo || !ops->surface_frame_in_flight(s)) return false;
+    /* The outstanding callback wakes the loop and answers this request. */
+    s->frame_requested = true;
+    return true;
+}
+
+void yasl_surface_prepare_fifo(yasl_surface *s)
+{
+    if (native_surface(s) && s->display->ops->surface_prepare_fifo)
+        s->display->ops->surface_prepare_fifo(s);
+}
+
 void yasl_surface_note_present(yasl_surface *s)
 {
-    if (yasl_public_connected(s) && s->presenter != YASL_PRIVATE_PRESENTER_CPU &&
-        s->presenter != YASL_PRIVATE_PRESENTER_GL && s->display->ops->surface_note_present)
+    if (native_surface(s) && s->display->ops->surface_note_present)
         s->display->ops->surface_note_present(s);
 }
 

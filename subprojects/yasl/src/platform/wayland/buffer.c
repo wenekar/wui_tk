@@ -117,8 +117,9 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
     }
     if (gl) pthread_mutex_unlock(&w->gl_state_mutex);
     yasl_private_surface_notify_frame_shown(&w->base);
-    if (w->base.presenter != YASL_PRIVATE_PRESENTER_CPU) yasl_private_surface_notify_refresh(&w->base);
-    else if (w->want_draw) wayland_surface_schedule_redraw(&w->base);
+    if (gl) yasl_private_surface_notify_refresh(&w->base);
+    else if (w->base.presenter == YASL_PRIVATE_PRESENTER_CPU && w->want_draw)
+        wayland_surface_schedule_redraw(&w->base);
 }
 
 static const struct wl_callback_listener frame_listener = { .done = frame_done };
@@ -133,7 +134,10 @@ bool wayland_surface_arm_frame(struct wayland_surface *w)
     if (wl_callback_add_listener(w->frame_cb, &frame_listener, w) < 0) {
         wl_callback_destroy(w->frame_cb); w->frame_cb = NULL; return false;
     }
-    atomic_store(&w->frame_in_flight, true);
+    /* A native present can fail without committing this callback. */
+    if (w->base.presenter == YASL_PRIVATE_PRESENTER_CPU ||
+        w->base.presenter == YASL_PRIVATE_PRESENTER_GL)
+        atomic_store(&w->frame_in_flight, true);
     return true;
 }
 

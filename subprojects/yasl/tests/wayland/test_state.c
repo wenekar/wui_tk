@@ -737,7 +737,9 @@ static void test_hidden_native_window(void)
     assert(s != NULL);
     assert(mc_wait_toplevel(mc, 0, 0, &si));
     (void)sync_and_drain(s);
+    yasl_surface_prepare_fifo(s);
     yasl_surface_note_present(s);
+    assert(!yasl_surface_defer_present(s));
     (void)sync_and_drain(s);
     assert(wait_frame_callback(mc, si.surface_id, 0) == 0);
     assert(yasl_surface_destroy(s) == 0);
@@ -745,8 +747,52 @@ static void test_hidden_native_window(void)
     mc_stop(mc);
 }
 
+static void test_native_fifo_without_protocol(void)
+{
+    struct mc *mc = mc_start(&(struct mc_config){ .no_fifo = true, .manual_frame_done = true });
+    assert(mc && mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "fifo", .width = 320, .height = 240, .type = YASL_SURFACE_NATIVE,
+    });
+    struct mc_surface_info si = {0};
+    assert(s && mc_wait_toplevel(mc, 0, 0, &si));
+    (void)sync_and_drain(s);
+
+    /* A failed present leaves an uncommitted callback. A retry can draw immediately. */
+    assert(!yasl_surface_defer_present(s));
+    yasl_surface_prepare_fifo(s);
+    (void)sync_and_drain(s);
+    uint32_t first = wait_frame_callback(mc, si.surface_id, 0);
+    assert(first && !yasl_surface_defer_present(s));
+    yasl_surface_prepare_fifo(s);
+    yasl_surface_note_present(s);
+    assert(yasl_surface_defer_present(s));
+    assert(yasl_surface_defer_present(s));
+    assert(sync_and_drain(s).refresh_count == 0);
+    assert(wait_frame_callback(mc, si.surface_id, first) == 0);
+    yasl_event ev;
+    assert(yasl_wait_event(&ev, 50) == 0);
+    assert(mc_send_frame_done(mc, first, 1));
+    assert(sync_and_drain(s).refresh_count == 1);
+    assert(!yasl_surface_defer_present(s));
+
+    /* An idle window has no draw to retry. */
+    yasl_surface_prepare_fifo(s);
+    yasl_surface_note_present(s);
+    (void)sync_and_drain(s);
+    uint32_t second = wait_frame_callback(mc, si.surface_id, 0);
+    assert(second && mc_send_frame_done(mc, second, 2));
+    assert(sync_and_drain(s).refresh_count == 0);
+    assert(!yasl_surface_defer_present(s));
+    assert(mc_protocol_errors(mc) == 0);
+    assert(yasl_surface_destroy(s) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
+    test_native_fifo_without_protocol();
     test_hidden_native_window();
     test_toplevel_states_decor_and_close();
     test_floating_size_and_requests();

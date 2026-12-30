@@ -51,6 +51,15 @@ static uint64_t probe_timeout(void *ud, yasl_private_timer_id id, uint64_t inter
     return 0;
 }
 
+/* Mesa waits inside the next present for a frame callback when the compositor
+ * lacks wp_fifo_v1. Request our own callback on the same commit so the owner
+ * thread can process other events while this surface is hidden. */
+void wayland_surface_prepare_fifo(struct yasl_surface *s)
+{
+    struct wayland_surface *w = (struct wayland_surface *)s;
+    if (!w->conn->fifo_mgr) (void)wayland_surface_arm_frame(w);
+}
+
 /* xdg-shell.xml (xdg_toplevel.state.suspended): version 6 reports hidden windows itself.
  * wayland.xml (wl_surface.frame): the callback applies to the next commit, which the next
  * successful present makes. The timer starts only then, because a window that presents
@@ -58,6 +67,7 @@ static uint64_t probe_timeout(void *ud, yasl_private_timer_id id, uint64_t inter
 void wayland_surface_note_present(struct yasl_surface *s)
 {
     struct wayland_surface *w = (struct wayland_surface *)s;
+    if (w->frame_cb) atomic_store(&w->frame_in_flight, true);
     if (!w->toplevel || !w->configured || w->closed || w->probe_hidden || w->probe_timer ||
         xdg_toplevel_get_version(w->toplevel) >= XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION)
         return;

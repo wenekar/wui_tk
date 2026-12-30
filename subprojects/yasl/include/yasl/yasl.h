@@ -181,6 +181,17 @@ YASL_API int yasl_surface_client_to_screen(const yasl_surface *surface, double x
  * present, or REFRESH when it lacks a display callback. A request never draws
  * immediately, so it cannot outrun the display. Requests coalesce. */
 YASL_API int yasl_surface_request_frame(yasl_surface *surface);
+/** Native surfaces support deferring a draw while a FIFO present waits for the compositor. */
+#define YASL_HAS_FIFO_PACING 1
+
+/** Before drawing to a native surface, returns true if the previous FIFO present still
+ * waits for a frame callback. In that case skip the draw and retry on REFRESH. Repeated
+ * requests coalesce. Returns false on other surfaces and backends without this wait. */
+YASL_API bool yasl_surface_defer_present(yasl_surface *surface);
+/** Arms a frame callback before vkQueuePresentKHR() in FIFO mode on Wayland without
+ * the FIFO protocol. Call yasl_surface_note_present() only on success. A failed present
+ * leaves the callback available for the next commit and does not defer drawing. */
+YASL_API void yasl_surface_prepare_fifo(yasl_surface *surface);
 /** Reports that the application presented a frame to a YASL_SURFACE_NATIVE surface. Call it
  * on the owner thread after each successful vkQueuePresentKHR(), and not after a failed one.
  * Such a present does not always wait while the window is hidden, so on a Wayland compositor

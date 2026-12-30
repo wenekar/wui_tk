@@ -581,6 +581,8 @@ bool wayland_surface_start_interactive_move_resize(struct yasl_surface *s, unsig
 void wayland_surface_set_title(struct yasl_surface *s, const char *title);
 void wayland_surface_schedule_redraw(struct yasl_surface *s);
 bool wayland_surface_frame_in_flight(const struct yasl_surface *s);
+/* Arms the compositor callback that paces native FIFO presents without wp_fifo_v1. */
+void wayland_surface_prepare_fifo(struct yasl_surface *s);
 void wayland_surface_note_present(struct yasl_surface *s);
 bool wayland_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_framebuffer *out);
 bool wayland_surface_cpu_commit(struct yasl_surface *s, const struct yasl_private_framebuffer *fb,
