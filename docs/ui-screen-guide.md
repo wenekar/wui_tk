@@ -1,6 +1,6 @@
 # Build a window screen
 
-Use this guide to build and mount a retained screen inside a YASL host window using the declarative view API (`wui_tk/view.h`, `wui_tk/widgets.h`) and the YASL multi-window host (`wui_tk/host_yasl.h`). The `ui` module never includes `yasl` headers; only host and application code opens windows and mounts window content. For a single-window application that does not require a multi-window YASL host, pass a retained constructor-owned widget tree to `wui_tk_app_run()` (`wui_tk/app.h`), as in `examples/counter.c`.
+A retained screen mounts a declarative widget view (`wui_tk/view.h`, `wui_tk/widgets.h`) into a YASL host window (`wui_tk/host_yasl.h`). The `ui` module never includes `yasl` headers; only host and application code opens windows and mounts window content. Single-window applications can pass a constructor-owned retained widget tree directly to `wui_tk_app_run()` (`wui_tk/app.h`), as in `examples/counter.c`.
 
 | Header | Application API |
 |---|---|
@@ -129,26 +129,26 @@ A `WUI_TK_NODE_MENU` node owns a `wui_tk_menu` and its `wui_tk_menu_layer`. Use 
 
 The view registers a destroy observer on every widget it owns. If external code destroys a view-owned widget, the view clears its internal pointer and the current typed slot if the slot still contains the handle. A subsequent `wui_tk_view_update()` can recreate the node.
 
-When `wui_tk_view_mount()` or `wui_tk_view_update()` fails with a non-NULL `out_diag`, the diagnostic records an error code (`wui_tk_view_error`), a detail slice (`detail`), and, when applicable, a borrowed `node` pointer into the input descriptor tree. Read `diagnostic.node` before the descriptor tree leaves scope, and call `wui_tk_view_error_message()` for a static description of the error code. A `WUI_TK_NODE_DROPDOWN` opens its popup on the surface overlay layer so the popup can extend outside scrollviews. `wui_tk_view_root()` returns the root `wui_tk_widget` of the mounted view.
+When `wui_tk_view_mount()` or `wui_tk_view_update()` fails with a non-`NULL` `out_diag`, the diagnostic records an error code (`wui_tk_view_error`), a detail slice (`detail`), and, when applicable, a borrowed `node` pointer into the input descriptor tree. Read `diagnostic.node` before the descriptor tree leaves scope, and call `wui_tk_view_error_message()` for a static description of the error code. A `WUI_TK_NODE_DROPDOWN` opens its popup on the surface overlay layer so the popup can extend outside scrollviews. `wui_tk_view_root()` returns the root `wui_tk_widget` of the mounted view.
 
 ## Client-side window decorations
 
-The YASL host does not draw a title bar for you. On Linux, set `wui_tk_yasl_open_spec.client_decorations` to request a window without a system frame. Read `yasl_surface_get_info(wui_tk_yasl_window_surface(window)).state` after configuration and when the window state changes. The compositor can select a different mode from the request.
+The YASL host does not draw a title bar. On Linux, set `wui_tk_yasl_open_spec.client_decorations` to request a window without a system frame. Read `yasl_surface_get_info(wui_tk_yasl_window_surface(window)).state` after configuration and when the window state changes. The compositor can select a different mode from the request.
 
 | State or operation | Application responsibility |
 |---|---|
 | `YASL_STATE_CSD` | Draw the controls. `wui_tk_chrome_detect_layout()` reports the platform style, side, and button order. Hide duplicate controls when the system supplies a frame. |
 | Draggable title area | After layout, pass the noninteractive title rectangles in device pixels to `wui_tk_yasl_window_set_titlebar_areas()`. Exclude buttons, menus, and inputs. A count of zero disables these gestures. |
-| Mounted Linux window with client decorations | With an area registered, the host starts a system move on a primary mouse press in the title, toggles maximize on a double-click, and handles resize edges and cursors. Menus, modals, and pointer capture take precedence. |
+| Mounted Linux window with client decorations | With an area registered, the host starts a system move on a primary mouse press in the title, toggles maximize on a double-click, and drives resize edges and resize cursors. Menus, modals, and pointer capture take precedence. |
 | Maximized, tiled, or fullscreen | Use square corners. The host disables edge resizing. Hide client window controls in fullscreen mode. |
 | Floating Wayland window | For rounded corners, leave the host background transparent and clip content to the rounded root. Vulkan requests premultiplied alpha when the surface supports it. |
-| macOS title bar overlay | Set `titlebar_overlay` instead and reserve the native controls' device-pixel bounds from `wui_tk_yasl_window_titlebar()`. Do not paint duplicate buttons. |
+| macOS title bar overlay | Set `titlebar_overlay` instead and reserve the native control bounds in device pixels from `wui_tk_yasl_window_titlebar()`. Do not paint duplicate buttons. |
 
 For native geometry, `wui_tk_yasl_ui_display_scale(window, &viewport_px)` returns the number of device pixels per logical pixel and writes the viewport size in device pixels. Pass native dimensions directly to `wui_tk_widget_set_fixed_size_px()` to avoid scaling them twice.
 
 ## Actions and state
 
-The source widget's generic action handler runs first. If the handler is absent or returns `false`, the source's matching typed callback consumes the action. If neither consumes it, the action bubbles to generic ancestor handlers until a handler returns `true`. Each `wui_tk_action` carries a kind, an integer `id`, an item `index`, an extra `arg`, a `pos` coordinate, and a `WUI_TK_UI_MOD_*` `modifiers` mask, with each widget populating the fields relevant to its action; see [Actions](ui-library-state.md#actions) for the action kinds.
+The source widget's generic action handler runs first. If the handler is absent or returns `false`, the source's matching typed callback consumes the action. If neither consumes it, the action bubbles to generic ancestor handlers until a handler returns `true`. Each `wui_tk_action` carries a kind, an integer `id`, an item `index`, an extra `arg`, a `pos` coordinate, and a `WUI_TK_UI_MOD_*` `modifiers` mask, with each widget populating the fields relevant to its action ([Actions](ui-library-state.md#actions)).
 
 An enabled `wui_tk_input` emits `WUI_TK_ACTION_CHANGE` for user and accessibility edits. The initial, unmodified Enter press outside IME composition emits `WUI_TK_ACTION_ACTIVATE` with the input's action ID, even if the ID is zero and no `wui_tk_input_on_submit()` callback is registered. A form can consume the action and move focus without triggering a duplicate `WUI_TK_ACTION_COMMIT`. If no handler consumes the action, the input preserves the pending edit for commit on focus loss. If a handler already moved focus, the input commits the unchanged edit before Enter bubbles as a key event.
 
@@ -181,7 +181,7 @@ Give a control a tooltip with the descriptor's `tooltip` field, or call `wui_tk_
   .props.button = { .text = WUI_TK_LIT("Apply") } },
 ```
 
-A theme sheet recolors tooltips through `--tooltip-bg`, `--tooltip-fg`, and `--tooltip-border`. See [Tooltips](ui-library-state.md#tooltips) for timing, hide rules, region callbacks for custom-painted widgets, and placement.
+A theme sheet recolors tooltips through `--tooltip-bg`, `--tooltip-fg`, and `--tooltip-border`; [Tooltips](ui-library-state.md#tooltips) specifies timing, hide rules, region callbacks for custom-painted widgets, and placement.
 
 ## Style and inspect
 
@@ -208,16 +208,18 @@ Set the screen font with CSS on the root widget class. The font properties inher
 
 The YASL host attaches the host font session (`wui_tk_yasl_host_set_fonts()`) to every window and popup menu surface and starts a font frame before building each UI frame, so screen text renders proportionally without further setup; a fontless host keeps cell-metric text. `wui_tk_app_run()` attaches its session the same way. An application that drives a `wui_tk_surface` from its own event loop attaches a session with `wui_tk_surface_set_fonts()` and follows the per-frame order in [Text and fonts](ui-library-state.md#text-and-fonts).
 
-See [Flex layout](ui-library-state.md#flex-layout) for sizing, wrapping, alignment, and spacing rules.
+[Flex layout](ui-library-state.md#flex-layout) specifies sizing, wrapping, alignment, and spacing rules.
 
-Make any container scroll with CSS instead of a scroll-view widget. A column that grows to the window height and scrolls its rows vertically needs one rule; the toolkit clamps the offset, paints overlay scrollbars, and handles the wheel, scrollbar dragging, Page Up and Page Down, and focus reveal:
+Enable scrolling on any container with CSS instead of a scroll-view widget. A column that grows to the window height and scrolls its rows vertically requires one rule; the toolkit clamps the offset, paints overlay scrollbars, and processes wheel input, scrollbar dragging, Page Up and Page Down, and focus reveal:
 
 ```css
 .results { flex-direction: column; height: grow; overflow-y: auto; }
 .results .scrollbar-thumb { background: var(--accent); }
 ```
 
-As in CSS, the x axis of that list computes to `auto`. Its rows receive at most the list's width (all of it with `align-items: stretch`) unless a row sets a larger `width` or `min-width`, so labels wrap and a flex row shrinks its items to fit; the list scrolls horizontally only when content extends past that width, such as a row with a fixed width wider than the list or a row of fixed-width cells. Set `min-width: max-content` on the rows to scroll them horizontally at their full width instead. The rows keep their content height and the list scrolls them, while a child with `height: grow` and `overflow-y: auto` takes the space that its siblings leave and scrolls on its own. A label in a scrolling row keeps its unwrapped width, because wui_tk has no CSS min-content size; set `min-width: 0` or a `max-width` on the label to let it shrink and wrap. Use `overflow: hidden` for a box that clips and that only the application and focus reveal scroll, and `overflow: clip` for a box that never scrolls. Read or set the offset with `wui_tk_widget_scroll_offset()` and `wui_tk_widget_set_scroll_offset()`, reveal a row with `wui_tk_widget_scroll_into_view()`, and handle `WUI_TK_ACTION_SCROLL` in an action handler to follow user scrolling. See [Scrolling](ui-library-state.md#scrolling) for the scrollbar parts, input rules, and the virtual-content hook for widgets that paint their own long content. Parse stylesheets with `wui_tk_css_parse_with_diagnostics()` to receive diagnostics for unknown properties, invalid values, syntax errors, and unsupported selectors via `wui_tk_css_diagnostic_fn`; `wui_tk_css_parse()` ignores non-fatal diagnostics while still returning `WUI_TK_ERR_VALIDATION` when validation errors occur.
+As in CSS, the x axis of that list computes to `auto`. Its rows receive at most the list's width (all of it with `align-items: stretch`) unless a row sets a larger `width` or `min-width`, so labels wrap and a flex row shrinks its items to fit; the list scrolls horizontally only when content extends past that width, such as a row with a fixed width wider than the list or a row of fixed-width cells. Set `min-width: max-content` on the rows to scroll them horizontally at their full width instead. The rows keep their content height and the list scrolls them, while a child with `height: grow` and `overflow-y: auto` takes the space that its siblings leave and scrolls on its own. A label in a scrolling row keeps its unwrapped width, because `wui_tk` does not compute a CSS min-content size; set `min-width: 0` or a `max-width` on the label to let it shrink and wrap. Use `overflow: hidden` for a box that clips and that only the application and focus reveal scroll, and `overflow: clip` for a box that never scrolls. Read or set the offset with `wui_tk_widget_scroll_offset()` and `wui_tk_widget_set_scroll_offset()`, reveal a row with `wui_tk_widget_scroll_into_view()`, and intercept `WUI_TK_ACTION_SCROLL` in an action handler to follow user scrolling. [Scrolling](ui-library-state.md#scrolling) specifies scrollbar parts, input rules, and the virtual-content hook for widgets that paint their own long content.
+
+Parse stylesheets with `wui_tk_css_parse_with_diagnostics()` to receive diagnostics for unknown properties, invalid values, syntax errors, and unsupported selectors via `wui_tk_css_diagnostic_fn`; `wui_tk_css_parse()` ignores non-fatal diagnostics while still returning `WUI_TK_ERR_VALIDATION` when validation errors occur.
 
 To inspect a live YASL host application, start the inspector server in host code with `wui_tk_yasl_debug_server_start(loop, host, socket_path)` (`wui_tk/host_yasl_inspector.h`), or evaluate inspector commands in-process with `wui_tk_yasl_debug_eval()`. Consumer applications such as `wsap_term` expose this socket via a CLI flag and helper script:
 
@@ -236,11 +238,11 @@ wsap-debug lint -w N
 wsap-debug screenshot -w N ./example.png
 ```
 
-`tree` reports widget bounds, flags, pending invalidation, and the scroll offset of scroll containers. `widget` reports resolved CSS styles and `debug_parts` sub-regions, including the `scrollbar` and `scrollbar-thumb` parts of a scroll container. Run `lint` on every modified screen and confirm zero findings before finishing. Consumers such as `wsap_term` also document headless inspection, input injection, and scene capture workflows built on `wui_tk/host_yasl_inspector.h`.
+`tree` reports widget bounds, flags, pending invalidation, and the scroll offset of scroll containers. `widget` reports resolved CSS styles and `debug_parts` sub-regions, including the `scrollbar` and `scrollbar-thumb` parts of a scroll container. Run `lint` on modified screens to verify zero findings. Consumers such as `wsap_term` also document headless inspection, input injection, and scene capture workflows built on `wui_tk/host_yasl_inspector.h`.
 
 ## Custom widgets in a view
 
-Use `WUI_TK_NODE_WIDGET` to embed a widget that you initialize yourself. This color swatch leaves a gap of 2 logical pixels around the fill. It shows a tooltip over the fill but not in the gap. `wui_tk_custom_contains()` tests the edges that the canvas rounds to device pixels, so the tooltip matches the fill at fractional scales.
+Use `WUI_TK_NODE_WIDGET` to embed a caller-initialized custom widget. This color swatch leaves a gap of 2 logical pixels around the fill. It shows a tooltip over the fill but not in the gap. `wui_tk_custom_contains()` tests the edges that the canvas rounds to device pixels, so the tooltip matches the fill at fractional scales.
 
 ```c
 #include "wui_tk/custom.h"
@@ -281,9 +283,9 @@ const wui_tk_node_desc control = {
 };
 ```
 
-The caller owns the custom widget's backing storage and keeps it alive through `wui_tk_view_destroy()`. If mounting fails, the caller destroys the detached widget. Look up a mounted widget with `wui_tk_view_find_key(view, WUI_TK_LIT("custom"))`. Pass NUL-terminated class strings to `wui_tk_widget_set_class()` or supply classes, an ID, and a tag with `wui_tk_widget_set_style_identity()`. The toolkit copies the strings and preserves the widget's built-in classes. See [Custom widgets](ui-library-state.md#custom-widgets) and [Lifetime](ui-library-state.md#lifetime).
+The caller owns the custom widget's backing storage and keeps it alive through `wui_tk_view_destroy()`. If mounting fails, the caller destroys the detached widget. Look up a mounted widget with `wui_tk_view_find_key(view, WUI_TK_LIT("custom"))`. Pass NUL-terminated class strings to `wui_tk_widget_set_class()` or supply classes, an ID, and a tag with `wui_tk_widget_set_style_identity()`. The toolkit copies the strings and preserves the widget's built-in classes. Related contracts: [Custom widgets](ui-library-state.md#custom-widgets) and [Lifetime](ui-library-state.md#lifetime).
 
-For a scrollable viewport, prefer CSS `overflow: auto` to a custom wheel handler. For a custom scrolling model, call `wui_tk_scroll_delta(event, wui_tk_vec2f_splat(48))` in `.event` to move by 48 logical pixels per wheel notch or line and by the actual distance for touchpad gestures. Add both components to the content offset. See [Custom scroll handlers](ui-library-state.md#custom-scroll-handlers) for pixel and cell-based targets.
+For a scrollable viewport, prefer CSS `overflow: auto` to a custom wheel handler. For a custom scrolling model, call `wui_tk_scroll_delta(event, wui_tk_vec2f_splat(48))` in `.event` to move by 48 logical pixels per wheel notch or line and by the actual distance for touchpad gestures. Add both components to the content offset. [Custom scroll handlers](ui-library-state.md#custom-scroll-handlers) covers device-pixel and cell-based targets.
 
 ## Run a single window
 

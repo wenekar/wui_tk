@@ -1,7 +1,5 @@
 # API and platform backends
 
-This guide covers YASL public headers, rendering surface types, client-side window move and resize rules, and platform backends.
-
 ## Public headers
 
 | Header | Contents |
@@ -10,7 +8,7 @@ This guide covers YASL public headers, rendering surface types, client-side wind
 | `include/yasl/keycodes.h` | Physical US keyboard positions independent of layout (`enum yasl_key`) |
 | `include/yasl/vulkan.h` | Vulkan window surfaces for applications managing their own devices and swapchains |
 
-Meson installs `yasl.h` and `keycodes.h` when `install` is enabled, and installs `vulkan.h` only when the `vulkan` dependency is found at configure time.
+Meson installs `yasl.h` and `keycodes.h` when `install` is enabled, and installs `vulkan.h` only when Meson finds the `vulkan` dependency at configure time.
 
 ## Surface types
 
@@ -28,7 +26,7 @@ Set `yasl_surface_options.undecorated` to request a window without a system fram
 |---|---|
 | `0` | Move the window |
 | One `YASL_EDGE_*` bit | Resize from that edge |
-| Two adjacent edge bits (for example `YASL_EDGE_BOTTOM \| YASL_EDGE_RIGHT`) | Resize from the corner |
+| Two adjacent edge bits (such as `YASL_EDGE_BOTTOM \| YASL_EDGE_RIGHT`) | Resize from the corner |
 
 `yasl_surface_begin_move_resize()` returns `0` on success, `-EINVAL` for invalid edges or popups, `-ESTALE` when no active press is available, and `-ENOTSUP` for an unsupported backend or window manager.
 

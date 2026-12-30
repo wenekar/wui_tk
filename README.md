@@ -14,8 +14,18 @@ meson test -C build-meson --print-errorlogs
 
 ## Documentation
 
-See the [documentation index](docs/README.md) for [architecture](docs/architecture.md), [build options](docs/build.md), [integration and bindings](docs/integration.md), [examples](docs/examples.md), the [UI library](docs/ui-library-state.md), the [screen guide](docs/ui-screen-guide.md), the [font API](docs/font-api.md), and [presentation feedback](docs/presentation-feedback.md).
+| Guide | Contents |
+|---|---|
+| [Architecture](docs/architecture.md) | Module dependencies, lifetime guarantees, scene tracking, and dynamic runtime libraries |
+| [Build and verification](docs/build.md) | Meson and CMake options, renderer selection, and test commands |
+| [Integration and bindings](docs/integration.md) | Meson wrap, CMake FetchContent and packages, and C17, C++20, Zig, and Rust examples |
+| [Single-window applications and examples](docs/examples.md) | `wui_tk_app_run()`, example targets, and launch variables |
+| [UI library](docs/ui-library-state.md) | Widgets, actions, layout, scrolling, CSS properties, and ownership |
+| [Build a window screen](docs/ui-screen-guide.md) | Screen creation, mounting, SVG buttons, client-side decorations, custom widgets, and debugging |
+| [Font API](docs/font-api.md) | Glyph ownership, caches, shaping, and thread rules |
+| [Presentation feedback](docs/presentation-feedback.md) | Presentation timestamps, report sources, frame pacing, and D3D12 plug-in point |
+| [YASL](subprojects/yasl/README.md) | Vendored native windowing library and platform backends |
 
 ## License
 
-[MIT](LICENSE). See [third-party notices](LICENSES/NOTICE.md).
+[MIT](LICENSE). Third-party notices: [LICENSES/NOTICE.md](LICENSES/NOTICE.md).

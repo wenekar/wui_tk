@@ -12,7 +12,7 @@ On macOS, a Metal drawable that Core Animation releases without invoking its pre
 
 ## Report sources
 
-**Status:** as of 2026-12-06. The table lists the frame sources that `wui_tk_app_run()` and the YASL window host track, the thread that runs `on_presented`, and the origin of `WUI_TK_HOST_PRESENT_VSYNC`.
+**Status:** as of 2026-12-06.
 
 | Frames | Platform | Report source | Report thread | `WUI_TK_HOST_PRESENT_VSYNC` origin |
 |---|---|---|---|---|
@@ -29,7 +29,7 @@ YASL also reports OpenGL frames that an application presents with a nonzero toke
 
 Window hosts pass each presentation report to a per-window frame pacer through `wui_tk_host_note_presentation()`, and `wui_tk_host_plan_frame()` computes the start time and display target for the next frame (both declared in `include/wui_tk/host_spi.h`). A continuous frame, such as an animation frame or streaming output, starts just in time for the next achievable refresh when recent reports provide a refresh phase, and at most once per refresh interval otherwise; an on-demand or unpaced frame starts immediately. On X11, hosts reset the pacer with `WUI_TK_HOST_PACER_FIXED_RATE_ONLY` so the pacer assumes a fixed refresh rate and derives the refresh grid from `WUI_TK_HOST_PRESENT_ESTIMATED` Present timestamps.
 
-The two hosts classify frames differently. In `wui_tk_app_run()`, a frame triggered by an animation deadline or a UI frame request within two refresh intervals of the previous frame start is continuous (measured at request time so waiting for a late report does not demote an animation), and widget input counts because widgets request a frame; a frame triggered by a window event, a platform redraw request, or `wui_tk_app_request_frame()` starts on demand without a target. The YASL window host paces continuous redraws and pointer motion within two refresh intervals of the previous frame. On native GPU surfaces that advertise `WUI_TK_GPU_PRESENT_CAP_FIFO`, it also combines input within one refresh interval. The first input after a pause still draws immediately.
+The two hosts classify frames differently. In `wui_tk_app_run()`, a frame triggered by an animation deadline or a UI frame request within two refresh intervals of the previous frame start is continuous (measured at request time so waiting for a late report does not demote an animation), and widget input counts because widgets request a frame; a frame triggered by a window event, a platform redraw request, or `wui_tk_app_request_frame()` starts on demand without a target. The YASL window host paces continuous redraws and pointer motion within two refresh intervals of the previous frame. On native GPU surfaces that advertise `WUI_TK_GPU_PRESENT_CAP_FIFO`, the YASL window host also combines input within one refresh interval. The first input after a pause still draws immediately.
 
 Vulkan clients can set `WUI_TK_GPU_FLAG_PREFER_FEWER_IMAGES` in `wui_tk_gpu_desc.flags`. When `MAILBOX` requires more swapchain images than the compatible `FIFO` and `IMMEDIATE` modes together, the renderer can use `FIFO` for synced frames and `IMMEDIATE` for unpaced frames and resize transactions. The renderer still prefers `FIFO_LATEST_READY` where available.
 

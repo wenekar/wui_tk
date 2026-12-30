@@ -1,7 +1,5 @@
 # Integration and language bindings
 
-This guide covers integrating `wui_tk` into Meson and CMake projects and calling the toolkit from C17, C++20, Zig, and Rust.
-
 ## Meson wrap integration
 
 Place `subprojects/wui_tk.wrap` in the consuming Meson project:
@@ -16,7 +14,7 @@ depth = 1
 dependency_names = wui_tk, wui_tk-base, wui_tk-scene, wui_tk-font, wui_tk-render, wui_tk-ui, wui_tk-host-common, wui_tk-host-yasl, wui_tk-host-sdl3, wui_tk-app
 ```
 
-`wui_tk/meson.build` registers those names through `meson.override_dependency()`. Meson registers `wui_tk-host-sdl3` when `host_sdl3` is enabled and `wui_tk-app` when `host_yasl` or `host_sdl3` is enabled. Reference `dependency('wui_tk')` for the umbrella library, or request individual module dependencies such as `dependency('wui_tk-ui')` or `dependency('wui_tk-app')`, in the parent `meson.build`:
+`wui_tk/meson.build` registers the provided dependency names through `meson.override_dependency()`. Meson registers `wui_tk-host-sdl3` when `host_sdl3` is enabled and `wui_tk-app` when `host_yasl` or `host_sdl3` is enabled. Reference `dependency('wui_tk')` for the umbrella library, or request individual module dependencies such as `dependency('wui_tk-ui')` or `dependency('wui_tk-app')`, in the parent `meson.build`:
 
 ```meson
 wui_tk_dep = dependency('wui_tk', default_options: ['tests=false', 'host_yasl=disabled'])

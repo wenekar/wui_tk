@@ -1,7 +1,5 @@
 # Documentation
 
-This index links to the architecture, build, API, and integration guides for `wui_tk`.
-
 | Guide | Contents |
 |---|---|
 | [Architecture](architecture.md) | Module dependencies, lifetime guarantees, scene tracking, and dynamic runtime libraries |

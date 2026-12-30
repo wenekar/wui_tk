@@ -32,7 +32,7 @@ On Linux, `accessibility` loads `libaccesskit-c-0.23.so.0` lazily via `dlopen()`
 | `metal` or `metal,cpu` | macOS | Metal and CPU | `YES`, `NO`, `YES` |
 | `vulkan` or `vulkan,cpu` | Non-macOS with Vulkan headers 1.4.353+ and `glslc` | Vulkan and CPU | `YES`, `YES`, `NO` |
 
-The Meson summary reports the requested value as `Renderer option`. Every configuration compiles the CPU rasterizer, including an explicit GPU name on its own. Under `auto`, Vulkan is probed non-fatally on non-macOS hosts; explicit `metal` and `vulkan` requests require the matching platform and dependencies. The build rejects an empty list, `auto` combined with another value, more than one GPU renderer, `metal` on a non-macOS host, `vulkan` on macOS, and an explicit `vulkan` request whose dependencies are missing. Subprojects expose `enabled_renderers`, `has_cpu_render`, `has_metal`, and `has_vulkan` through `subproject.get_variable()`; the boolean variables report the effective build values.
+The Meson summary reports the requested value as `Renderer option`. Every configuration compiles the CPU rasterizer, including an explicit GPU name on its own. Under `auto`, Meson probes Vulkan non-fatally on non-macOS hosts; explicit `metal` and `vulkan` requests require the matching platform and dependencies. The build rejects an empty list, `auto` combined with another value, more than one GPU renderer, `metal` on a non-macOS host, `vulkan` on macOS, and an explicit `vulkan` request whose dependencies are missing. Subprojects expose `enabled_renderers`, `has_cpu_render`, `has_metal`, and `has_vulkan` through `subproject.get_variable()`; the boolean variables report the effective build values.
 
 ## CMake options
 

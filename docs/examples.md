@@ -1,7 +1,5 @@
 # Single-window applications and examples
 
-This guide covers the single-window `wui_tk_app_run()` runner, example executables, and runtime launch overrides.
-
 ## Single-window runner
 
 Include `wui_tk/app.h` and link `dependency('wui_tk-app', fallback: ['wui_tk', 'wui_tk_app_dep'])` in Meson or `wui_tk::app` in CMake. The runner links enabled host adapters and opens a window through `wui_tk_app_run()`. Applications that manage their own windows can link the core modules and host adapter directly.
@@ -17,7 +15,7 @@ Enable `-Dexamples=true` in Meson or `-DWUI_TK_BUILD_EXAMPLES=ON` in CMake. Meso
 | `wui_tk_example_counter` | [`examples/counter.c`](../examples/counter.c) | Parent-owned widget tree and typed callbacks |
 | `wui_tk_example_widgets` | [`examples/widgets_demo.c`](../examples/widgets_demo.c) | Theme switching, radio groups, collapsible sliders, editable single-line and selectable multiline text, and split-pane pointer capture |
 
-The widget gallery replaces the former immediate-mode demo. Its divider, sample tile, and drag pad implement pointer capture in example-local retained widgets. Pass `--cpu` (`build/examples/wui_tk_example_widgets --cpu`) to select CPU rendering unless `WUI_TK_RENDERER` overrides the backend.
+The widget gallery divider, sample tile, and drag pad implement pointer capture in example-local retained widgets. Pass `--cpu` (`build/examples/wui_tk_example_widgets --cpu`) to select CPU rendering unless `WUI_TK_RENDERER` overrides the backend.
 
 ## Widget gallery timing
 
