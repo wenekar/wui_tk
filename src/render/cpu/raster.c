@@ -1403,7 +1403,7 @@ static inline WUI_TK_ALWAYS_INLINE void compose_single(
                     }
                 } else if (!preserve) {
                     wui_tk_srgb_ensure_luts();
-                    struct wui_tk_blend_pair_ctx pctx;
+                    struct wui_tk_blend_pair_ctx pctx = {0};
                     wui_tk_blend_pair_init(&pctx, fg, bg);
 #if defined(WUI_TK_KERNEL_NEON)
                     if (isa == WUI_TK_ISA_NEON) {
@@ -1860,7 +1860,7 @@ static inline WUI_TK_ALWAYS_INLINE void spill_blend(int isa, const struct row_ct
             const uint32_t *lut = NULL;
             uint32_t lut_bg = 0u;
             bool l0_probed = false;
-            struct wui_tk_blend_pair_ctx pctx;
+            struct wui_tk_blend_pair_ctx pctx = {0};
             bool have_pctx = false;
             int fg_l = 0;
             bool have_fg_l = false;

@@ -10,6 +10,27 @@ bool wui_tk_yasl_debug_server_start(struct yasl_loop *loop, wui_tk_yasl_host *ho
 }
 
 void wui_tk_yasl_debug_server_stop(void) {}
+
+/* Only the Unix socket server can enqueue frame captures. */
+bool wui_tk_yasl_debug_wants_pixels(const wui_tk_yasl_window *w, int surface)
+{
+    (void)w;
+    (void)surface;
+    return false;
+}
+
+void wui_tk_yasl_debug_presented(wui_tk_yasl_window *w, int surface,
+                                  const wui_tk_yasl_frame *frame)
+{
+    (void)w;
+    (void)surface;
+    (void)frame;
+}
+
+void wui_tk_yasl_debug_destroy(wui_tk_yasl_window *w)
+{
+    wui_tk_yasl_debug_free(w);
+}
 #else
 #define _GNU_SOURCE
 #include <errno.h>

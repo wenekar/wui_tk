@@ -583,8 +583,16 @@ bool wui_tk_menu_open(
     return true;
 }
 
-static const wui_tk_widget_ops LAYER_OPS;
 static void layer_prepare(wui_tk_widget *widget);
+static bool layer_event(wui_tk_widget *widget, const wui_tk_ui_event *event);
+static void layer_destroy(wui_tk_widget *widget);
+
+static const wui_tk_widget_ops LAYER_OPS = {
+    .name = "menu-layer",
+    .prepare = layer_prepare,
+    .event_px = layer_event,
+    .destroy = layer_destroy,
+};
 
 void wui_tk_menu_close(wui_tk_menu *m) {
     if (!wui_tk_menu_is_open(m)) {
@@ -737,13 +745,6 @@ static void layer_destroy(wui_tk_widget *widget) {
         wui_tk_menu_destroy(layer->state.menu);
     }
 }
-
-static const wui_tk_widget_ops LAYER_OPS = {
-    .name = "menu-layer",
-    .prepare = layer_prepare,
-    .event_px = layer_event,
-    .destroy = layer_destroy,
-};
 
 void wui_tk_menu_layer_init(wui_tk_menu_layer *layer, wui_tk_menu *menu) {
     if (!layer) {

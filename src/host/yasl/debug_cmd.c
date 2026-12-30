@@ -109,9 +109,10 @@ static void write_widget_ref(
 
 static bool parse_int(const char *s, int *out)
 {
+    if (!s || !*s) return false;
     char *end;
-    long v = s ? strtol(s, &end, 10) : 0;
-    if (!s || !*s || *end || v < -1000000 || v > 1000000) {
+    long v = strtol(s, &end, 10);
+    if (*end || v < -1000000 || v > 1000000) {
         return false;
     }
     *out = (int)v;
@@ -214,7 +215,7 @@ static enum dbg_status cmd_tree(struct dbg_cmd *cmd, wui_tk_json_writer *j)
 static enum dbg_status cmd_widget(struct dbg_cmd *cmd, wui_tk_json_writer *j)
 {
     wui_tk_debug_view view;
-    const wui_tk_widget *w;
+    const wui_tk_widget *w = NULL;
     enum dbg_status st = view_of(cmd, &view);
     if (st == DBG_OK) {
         st = find(cmd, &view, cmd->argc > 1 ? cmd->argv[1] : "/", &w);
@@ -231,7 +232,7 @@ static enum dbg_status cmd_hit(struct dbg_cmd *cmd, wui_tk_json_writer *j)
         return cmd_fail(cmd, "usage: hit X Y");
     }
     wui_tk_debug_view view;
-    wui_tk_vec2i p;
+    wui_tk_vec2i p = {0};
     enum dbg_status st = view_of(cmd, &view);
     if (st == DBG_OK) {
         st = int_arg(cmd, cmd->argv[1], &p.x);

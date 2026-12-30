@@ -144,7 +144,7 @@ static void button_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     }
     float y_off = 0.0f;
     /* Text beside an icon starts at the left edge, like the text of an input field. */
-    int32_t indent = icon_w > 0 ? 0 : wui_tk_half_up((int64_t)content.width - width);
+    int64_t indent = icon_w > 0 ? 0 : wui_tk_half_up((int64_t)content.width - width);
     wui_tk_rect2i trect = wui_tk_rect2i_make(
         wui_tk_sat_i32((int64_t)content.x + indent),
         wui_tk_ui_text_center_y_offset(&font, content.y, content.height, true, &y_off),

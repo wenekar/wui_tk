@@ -1009,12 +1009,20 @@ static void write_bind_slots(const wui_tk_view_node *node) {
 
 /* Retired widgets can still be on the dispatch stack after a post destroys the
  * surface. Allocate the retirement link with the nodes so cleanup cannot fail. */
+#ifdef _MSC_VER
+/* MSVC diagnoses even a standard C flexible array member at /W4. */
+#pragma warning(push)
+#pragma warning(disable: 4200)
+#endif
 struct view_storage {
     struct wui_tk_retired_storage retired;
     struct wui_tk_view *view;
     size_t count;
     wui_tk_view_node nodes[];
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 static void free_view_storage(struct wui_tk_retired_storage *retired) {
     struct view_storage *storage = WUI_TK_CONTAINER_OF(retired, struct view_storage, retired);

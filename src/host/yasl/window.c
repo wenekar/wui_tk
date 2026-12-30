@@ -15,19 +15,19 @@
 #include "wui_tk/font.h"
 #include "wui_tk/platform.h"
 
-WUI_TK_STATIC_ASSERT((int)WUI_TK_YASL_CLIPBOARD == (int)YASL_CLIPBOARD &&
-                     (int)WUI_TK_YASL_PRIMARY == (int)YASL_PRIMARY,
+WUI_TK_STATIC_ASSERT((int64_t)WUI_TK_YASL_CLIPBOARD == (int64_t)YASL_CLIPBOARD &&
+                     (int64_t)WUI_TK_YASL_PRIMARY == (int64_t)YASL_PRIMARY,
                      "wui_tk_yasl_selection must match yasl_selection");
 
-WUI_TK_STATIC_ASSERT((int)WUI_TK_YASL_TITLEBAR_SYSTEM == (int)YASL_TITLEBAR_SYSTEM &&
-                     (int)WUI_TK_YASL_TITLEBAR_TRANSPARENT == (int)YASL_TITLEBAR_TRANSPARENT &&
-                     (int)WUI_TK_YASL_TITLEBAR_BUTTONS == (int)YASL_TITLEBAR_BUTTONS,
+WUI_TK_STATIC_ASSERT((int64_t)WUI_TK_YASL_TITLEBAR_SYSTEM == (int64_t)YASL_TITLEBAR_SYSTEM &&
+                     (int64_t)WUI_TK_YASL_TITLEBAR_TRANSPARENT == (int64_t)YASL_TITLEBAR_TRANSPARENT &&
+                     (int64_t)WUI_TK_YASL_TITLEBAR_BUTTONS == (int64_t)YASL_TITLEBAR_BUTTONS,
                      "wui_tk_yasl_titlebar_style must match yasl_titlebar_style");
 
-WUI_TK_STATIC_ASSERT((int)WUI_TK_YASL_DROP_OVER == (int)YASL_DROP_OVER &&
-                     (int)WUI_TK_YASL_DROP_LEAVE == (int)YASL_DROP_LEAVE &&
-                     (int)WUI_TK_YASL_DROP_RELEASE == (int)YASL_DROP_RELEASE &&
-                     (int)WUI_TK_YASL_DROP_CANCEL == (int)YASL_DROP_CANCEL,
+WUI_TK_STATIC_ASSERT((int64_t)WUI_TK_YASL_DROP_OVER == (int64_t)YASL_DROP_OVER &&
+                     (int64_t)WUI_TK_YASL_DROP_LEAVE == (int64_t)YASL_DROP_LEAVE &&
+                     (int64_t)WUI_TK_YASL_DROP_RELEASE == (int64_t)YASL_DROP_RELEASE &&
+                     (int64_t)WUI_TK_YASL_DROP_CANCEL == (int64_t)YASL_DROP_CANCEL,
                      "wui_tk_yasl_drop_action must match yasl_drop_action");
 
 WUI_TK_STATIC_ASSERT(sizeof(wui_tk_yasl_geometry_info) == sizeof(struct yasl_surface_info) &&
