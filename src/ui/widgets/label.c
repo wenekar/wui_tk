@@ -157,7 +157,7 @@ static bool scan_line(label_scan *it, wui_tk_label_line *line) {
         }
         it->segment = true;
     }
-    *line = (wui_tk_label_line){ .start = it->off };
+    *line = (wui_tk_label_line){ .start = (unsigned)it->off, .paint_width = -1 };
     wui_tk_str rest = wui_tk_str_from(text + it->off, it->end - it->off);
     int32_t used = 0;
     size_t probe_len = rest.len;
@@ -180,7 +180,7 @@ static bool scan_line(label_scan *it, wui_tk_label_line *line) {
         pos = wui_tk_utf8_cluster_next(wui_tk_str_from(text, it->end), pos, NULL);
         used = wui_tk_ui_text_width(it->font, wui_tk_str_from(text + it->off, pos - it->off));
     }
-    line->len = pos - it->off;
+    line->len = (unsigned)(pos - it->off);
     line->width = used;
     if (pos == it->end || wrap >= WUI_TK_LABEL_CLIP) {
         it->done = (it->next == len) && (it->end == len || text[len - 1u] != '\n');
@@ -359,7 +359,7 @@ static void paint_line(
     const wui_tk_ui_font *font,
     wui_tk_paint_context *paint,
     wui_tk_rect2i rect,
-    const wui_tk_label_line *line,
+    wui_tk_label_line *line,
     wui_tk_color color,
     float y_off) {
     wui_tk_str text = wui_tk_str_from(wui_tk_label_text(label) + line->start, line->len);
@@ -388,8 +388,15 @@ static void paint_line(
         wui_tk_rect2i tail = rect;
         tail.x = wui_tk_sat_i32((int64_t)tail.x + after);
         paint_span(label, font, paint, tail, hi, end, color, y_off);
-    } else {
-        paint_span(label, font, paint, rect, line->start, end, color, y_off);
+    } else if (text.len) {
+        /* Kerning at a wrap can change the isolated span's width. Keep
+         * its measured width separate from the advance used for fitting. */
+        if (line->paint_width < 0) {
+            line->paint_width = wui_tk_ui_text_width(font, text);
+        }
+        wui_tk_rect2i span = rect;
+        span.width = line->paint_width;
+        wui_tk_ui_text_draw_offset(font, paint->scene, span, color, text, y_off);
     }
     if (line->ellipsis > 0) {
         wui_tk_rect2i marker = rect;
@@ -443,16 +450,15 @@ static void label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     if (!wui_tk_paint_push_clip(paint, clip)) {
         return;
     }
-    label_iter it = line_iter(label, &font, content.width);
-    wui_tk_label_line line = {0};
-    int32_t row = 0;
-    while (next_line(&it, &line)) {
+    const wui_tk_label_lines *lines = lines_for(label, &font, content.width);
+    for (size_t row = 0; row < lines->count; ++row) {
+        wui_tk_label_line *line = &lines->items[row];
         float y_off = 0.0f;
-        wui_tk_rect2i rect = line_rect_offset(label, &font, content, &line, row++, &y_off);
+        wui_tk_rect2i rect = line_rect_offset(label, &font, content, line, (int32_t)row, &y_off);
         if ((int64_t)rect.y + rect.height > (int64_t)content.y + content.height) {
             break;
         }
-        paint_line(label, &font, paint, rect, &line, color, y_off);
+        paint_line(label, &font, paint, rect, line, color, y_off);
     }
     wui_tk_paint_pop_clip(paint);
     if (!wui_tk_widget_is_disabled(&label->widget) && wui_tk_widget_focus_visible(widget)) {

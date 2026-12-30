@@ -251,12 +251,18 @@ static void wrapping_and_blank_lines_test(void) {
     expect_text(&f, 0, "alpha ");
     expect_text(&f, 1, "beta");
     expect_text(&f, 2, "\xE4\xB8\xAD\xC3\xA9");
+    assert(f.label.state.lines.items[0].paint_width == 48);
+    assert(f.label.state.lines.items[1].paint_width == 32);
+    build(&f);
+    assert(text_op(&f, 0)->bounds_px.width == 48);
+    assert(text_op(&f, 1)->bounds_px.width == 32);
     assert(wui_tk_label_widget(&f.label)->measured_size.y == 80);
     assert(text_op(&f, 2)->bounds_px.y > text_op(&f, 1)->bounds_px.y + 16);
     wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(128, 96));
     build(&f);
     assert(text_count(&f) == 2);
     expect_text(&f, 0, "alpha beta");
+    assert(text_op(&f, 0)->bounds_px.width == 80);
     destroy(&f);
 
     init(&f, "\xC3\xA9\xE4\xB8\xAD" "a\xCC\x81" "b", wui_tk_vec2i_make(16, 64));

@@ -37,10 +37,13 @@ struct wui_tk_button {
 };
 
 typedef struct wui_tk_label_line {
-    size_t start;
-    size_t len;
+    /* Labels accept at most INT_MAX bytes. */
+    unsigned start;
+    unsigned len;
     /* Advance width of the line text in physical pixels. */
     int32_t width;
+    /* Width of this span shaped on its own, or -1 before its first paint. */
+    int32_t paint_width;
     /* Width of the trailing ellipsis in physical pixels, or 0 for a line without one. */
     int32_t ellipsis;
 } wui_tk_label_line;
