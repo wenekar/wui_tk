@@ -280,42 +280,39 @@ typedef struct wui_tk_scene_op {
     uint8_t kind;
     uint8_t blend;
     uint8_t corner_mask;
-    uint8_t easing;
+    uint8_t opacity;
     uint16_t flags;
     uint16_t xform_slot;
     uint16_t clip_slot;
-    uint16_t reserved;
+    uint8_t font_role;
 
-    wui_tk_rect2f bounds;
+    /* The first 64 bytes suffice to cull pixel operations and locate text runs. */
+    wui_tk_rect2i bounds_px;
     wui_tk_color color0;
     wui_tk_color color1;
-    wui_tk_color border_color0;
-    wui_tk_color border_color1;
-
-    float corner_radii[4];
+    uint32_t data_offset;
+    uint32_t data_count;
     float stroke_width;
     float param0;
     float param1;
     float param2;
     float param3;
 
-    wui_tk_rect2f uv;
+    wui_tk_rect2f bounds;
+    wui_tk_color border_color0;
+    wui_tk_color border_color1;
+    float corner_radii[4];
     wui_tk_image_handle image;
-
-    uint32_t data_offset;
-    uint32_t data_count;
-    uint32_t anim_start_ms;
-    uint16_t anim_duration_ms;
-    uint8_t font_role;
-    uint8_t opacity;
-
-    float delta_x;
-    float delta_y;
-
-    wui_tk_rect2i bounds_px;
-    wui_tk_rect2i uv_px;
-    wui_tk_grid_text_style grid_text;
+    /* GRID_TEXT selects grid_text. IMAGE selects uv_px with IMAGE_CPU_PIXELS
+     * and normalized uv otherwise. Other operations omit this payload. */
+    union {
+        wui_tk_rect2f uv;
+        wui_tk_rect2i uv_px;
+        wui_tk_grid_text_style grid_text;
+    };
 } wui_tk_scene_op;
+
+WUI_TK_STATIC_ASSERT(sizeof(wui_tk_scene_op) <= 128, "Scene operations must fit in 128 bytes");
 
 /* Per-glyph visual/ink box recorded onto a slice for sub-pixel centering audits. */
 typedef struct wui_tk_slice_glyph_audit {

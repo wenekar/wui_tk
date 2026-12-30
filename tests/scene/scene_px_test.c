@@ -503,26 +503,39 @@ static void scene_copy_test(void) {
     assert(wui_tk_scene_add_rect_px(&src, r_at(0, 0, 10, 10), argb(0xFF112233u)) == WUI_TK_OK);
     assert(wui_tk_scene_add_grid_text_px(
         &src, r_at(0, 0, 10, 10), style, argb(0xFFFFFFFFu), WUI_TK_LIT("test")) == WUI_TK_OK);
+    const uint32_t pixels[6] = {0};
+    const wui_tk_image_ref ref = { .pixels = pixels, .size = { 3, 2 }, .gen = 1u };
+    const wui_tk_cpu_image_options crop = { .uv = { 1, 0, 2, 2 } };
+    assert(wui_tk_scene_add_cpu_image_rect_px(&src, r_at(2, 2, 8, 8), &ref, &crop) == WUI_TK_OK);
+    const wui_tk_image_handle handle = { .index = 2u, .generation = 5u };
+    assert(wui_tk_scene_add_image_px(
+        &src, r_at(3, 3, 8, 8), handle, wui_tk_rect2f_make(0.5f, 0.0f, 0.5f, 1.0f),
+        argb(0xFFFFFFFFu), 2, true) == WUI_TK_OK);
 
     static int owner;
     assert(wui_tk_scene_begin_node(&dst, &owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
     assert(wui_tk_scene_add_rect_px(&dst, r_at(5, 5, 20, 20), argb(0xFF445566u)) == WUI_TK_OK);
 
     assert(wui_tk_scene_copy(&dst, &src) == WUI_TK_OK);
-    assert(dst.op_count == 2u && wui_tk_scene_is_valid(&dst));
-    assert(memcmp(dst.ops, src.ops, 2u * sizeof(*dst.ops)) == 0);
+    assert(dst.op_count == 4u && wui_tk_scene_is_valid(&dst));
+    assert(memcmp(dst.ops, src.ops, src.op_count * sizeof(*dst.ops)) == 0);
     wui_tk_str text = wui_tk_scene_op_text(&dst, &dst.ops[1]);
     assert(wui_tk_str_eq(text, WUI_TK_LIT("test")));
 
     assert(wui_tk_scene_reset(&src, (wui_tk_rect2f){0}) == WUI_TK_OK);
     assert(wui_tk_scene_add_grid_text_px(
         &src, r_at(0, 0, 10, 10), style, argb(0xFF000000u), WUI_TK_LIT("gone")) == WUI_TK_OK);
-    assert(dst.op_count == 2u && wui_tk_color_eq(dst.ops[0].color0, argb(0xFF112233u)));
+    assert(dst.op_count == 4u && wui_tk_color_eq(dst.ops[0].color0, argb(0xFF112233u)));
+    assert(dst.ops[1].grid_text.advance == style.advance && dst.ops[1].grid_text.cell_h == style.cell_h);
+    assert(wui_tk_rect2i_eq(dst.ops[2].uv_px, crop.uv));
+    const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(&dst, &dst.ops[2]);
+    assert(img && img->pixels == pixels);
+    assert(dst.ops[3].uv.x == 0.5f && dst.ops[3].image.generation == handle.generation);
     text = wui_tk_scene_op_text(&dst, &dst.ops[1]);
     assert(wui_tk_str_eq(text, WUI_TK_LIT("test")));
 
     assert(wui_tk_scene_copy(&dst, &dst) == WUI_TK_OK);
-    assert(dst.op_count == 2u && wui_tk_color_eq(dst.ops[0].color0, argb(0xFF112233u)));
+    assert(dst.op_count == 4u && wui_tk_color_eq(dst.ops[0].color0, argb(0xFF112233u)));
 
     wui_tk_scene_destroy(&src);
     wui_tk_scene_destroy(&dst);
