@@ -607,24 +607,25 @@ static void *mock_server_main(void *arg)
     }
     atomic_store(&s->initial_done, true);
 
-    /* Drive phase commands from the main thread while also rejecting any extra
-     * connections from accesskit_unix's background zbus thread immediately so
-     * adapter teardown never stalls waiting on our mock listener. */
+    /* Keep the bus alive until the test requests shutdown. Loading
+     * AccessKit can leave it idle for several seconds. Reject extra
+     * connections from its worker so teardown can finish. */
+    struct pollfd pfds[3] = {
+        { .fd = s->ctrl_pipe[0], .events = POLLIN },
+        { .fd = s->listen_fd, .events = POLLIN },
+        { .fd = cfd, .events = POLLIN },
+    };
     for (;;) {
-        struct pollfd pfds[3] = {
-            { .fd = s->ctrl_pipe[0], .events = POLLIN },
-            { .fd = s->listen_fd, .events = POLLIN },
-            { .fd = cfd, .events = POLLIN },
-        };
-        int pr = poll(pfds, 3, 5000);
-        if (pr <= 0)
-            break;
+        int pr = poll(pfds, 3, -1);
+        if (pr < 0 && errno == EINTR)
+            continue;
+        assert(pr > 0);
         if (pfds[1].revents & POLLIN) {
             int extra = accept(s->listen_fd, NULL, NULL);
             if (extra >= 0)
                 close(extra);
         }
-        if (pfds[2].revents & POLLIN) {
+        if (pfds[2].revents & (POLLIN | POLLHUP | POLLERR)) {
             struct parsed_call extra_call;
             if (!read_method_call(cfd, &extra_call)) {
                 pfds[2].fd = -1;
@@ -632,7 +633,7 @@ static void *mock_server_main(void *arg)
                 send_reply_empty(cfd, extra_call.serial, srv_serial++);
             }
         }
-        if (pfds[0].revents & POLLIN) {
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             char cmd = 0;
             ssize_t n = read(s->ctrl_pipe[0], &cmd, 1u);
             if (n <= 0 || cmd == 'Q')
