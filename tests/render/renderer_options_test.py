@@ -16,8 +16,9 @@ MAC = sys.platform == 'darwin'
 
 
 def meson(program, *args):
+    command = [sys.executable, program] if program.endswith('.py') else [program]
     result = subprocess.run(
-        [program, *args], cwd=ROOT, text=True, capture_output=True, timeout=180
+        [*command, *args], cwd=ROOT, text=True, capture_output=True, timeout=180
     )
     return result.returncode, result.stdout + result.stderr
 
