@@ -302,6 +302,7 @@ set(WUI_TK_FONT_SOURCES
     src/font/cell_draw.c
     src/font/cell_font.c
     src/font/cell_resolver.c
+    src/font/damage.c
     src/font/fc_dl.c
     src/font/font.c
     src/font/glyph/cache.c
@@ -1180,7 +1181,7 @@ if(WUI_TK_BUILD_TESTS)
         target_include_directories(wui_tk_test_render_text_run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         target_link_libraries(wui_tk_test_render_text_run PRIVATE wui_tk::render ${WUI_TK_MATH_LIB})
         wui_tk_apply_test_flags(wui_tk_test_render_text_run)
-        foreach(text_run_case cpu-pixels clip layout dpr color-lcd atlas-churn atlas-saturation
+        foreach(text_run_case cpu-pixels clip damage layout dpr color-lcd atlas-churn atlas-saturation
                 atlas-partial-repaint epoch-repaint gpu-build vulkan-parity)
             string(REPLACE "-" "_" text_run_name "${text_run_case}")
             add_test(NAME wui_tk_render_text_run_${text_run_name}
