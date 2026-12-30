@@ -141,6 +141,7 @@ if has_yasl or has_sdl3
     app_run_test = executable(
         'wui_tk_test_app_run',
         files('app/run_test.c'),
+        include_directories: src_inc,
         dependencies: [wui_tk_app_dep, thread_dep],
         c_args: test_assert_args + (has_sdl3 ? ['-DWUI_TK_TEST_HAS_SDL3=1'] : []),
         override_options: ['werror=true'],

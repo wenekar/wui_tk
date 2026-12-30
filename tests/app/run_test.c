@@ -3,6 +3,7 @@
 #endif
 
 #include "wui_tk/app.h"
+#include "app/testing.h"
 
 #include <assert.h>
 #include <stdatomic.h>
@@ -310,6 +311,8 @@ typedef struct presented_test {
     bool wayland;
     bool x11_vulkan;
     bool x11_cpu;
+    bool rendered_vulkan;
+    bool feedback;
     atomic_uint reports;
     atomic_uint shown;
     _Atomic uint64_t display_ns;
@@ -368,9 +371,9 @@ static void presented_report(void *userdata, const wui_tk_host_presentation *inf
 static uint64_t presented_tick(wui_tk_widget *root, uint64_t now_ms) {
     presented_test *test = root->userdata;
     test->frame_start_ns = wui_tk_time_now_ns();
+    wui_tk_app_info info = {0};
+    wui_tk_app_get_info(NULL, &info);
     if (test->frames == 0u) {
-        wui_tk_app_info info = {0};
-        wui_tk_app_get_info(NULL, &info);
         test->wayland = info.platform.len == 7u &&
                         (!memcmp(info.platform.data, "Wayland", 7u) ||
                          !memcmp(info.platform.data, "wayland", 7u));
@@ -380,6 +383,8 @@ static uint64_t presented_tick(wui_tk_widget *root, uint64_t now_ms) {
         test->x11_vulkan = x11 && info.renderer == WUI_TK_APP_RENDERER_VULKAN;
         test->x11_cpu = x11 && info.renderer == WUI_TK_APP_RENDERER_CPU;
     }
+    test->rendered_vulkan |= info.renderer == WUI_TK_APP_RENDERER_VULKAN && info.frame_index > 0u;
+    test->feedback |= wui_tk_app_test_has_gpu_feedback();
     if (++test->frames >= PRESENTED_FRAMES || atomic_load(&test->shown) >= PRESENTED_SHOWN) {
         wui_tk_app_request_quit(NULL);
         return 0u;
@@ -425,7 +430,11 @@ static wui_tk_status run_presented(void) {
             "%.2f ms refresh\n", test.frames, test.begins, reports, shown, (double)display_ns / 1e6,
             (double)interval_ns / 1e6, (double)refresh_ns / 1e6);
     assert(reports == test.begins);
-    if (expect && !strcmp(expect, "none")) {
+    /* A Vulkan driver without VK_EXT_present_timing can submit every frame
+     * but cannot give the observer a presentation timestamp. */
+    if (test.rendered_vulkan && !test.feedback) {
+        assert(test.frames == PRESENTED_FRAMES && !test.begins && !reports && !shown);
+    } else if (expect && !strcmp(expect, "none")) {
         assert(test.begins == 0u);
     } else if (expect && !strcmp(expect, "shown")) {
         assert(test.begins > 0u);

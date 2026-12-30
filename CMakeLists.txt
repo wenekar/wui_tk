@@ -1446,6 +1446,7 @@ if(WUI_TK_BUILD_TESTS)
 
         if(NOT WIN32)
             add_executable(wui_tk_test_app_run tests/app/run_test.c)
+            target_include_directories(wui_tk_test_app_run PRIVATE src)
             target_link_libraries(wui_tk_test_app_run PRIVATE wui_tk::app Threads::Threads)
             if(WUI_TK_ENABLE_HOST_SDL3)
                 target_compile_definitions(wui_tk_test_app_run PRIVATE WUI_TK_TEST_HAS_SDL3=1)

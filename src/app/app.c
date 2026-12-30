@@ -329,6 +329,10 @@ static const window_candidate window_candidates[] = {
 #endif
 };
 
+bool wui_tk_app_test_has_gpu_feedback(void) {
+    return g_current_app && (g_current_app->present_caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK);
+}
+
 static const wui_tk_app_window_ops *g_test_window_ops;
 
 void wui_tk_app_set_test_window_ops(const wui_tk_app_window_ops *ops) {
@@ -414,7 +418,7 @@ static void close_window(wui_tk_app *app) {
 
 static wui_tk_status try_window(
     wui_tk_app *app, const window_candidate *candidate, wui_tk_app_renderer backend,
-    const wui_tk_app_desc *desc, wui_tk_surface *ui, bool present_immediate) {
+    const wui_tk_app_desc *desc, wui_tk_surface *ui, bool present_immediate, bool force_vulkan) {
     app->ops = candidate->ops;
     bool cpu = backend == WUI_TK_APP_RENDERER_CPU;
 #ifndef WUI_TK_ENABLE_CPU_RENDER
@@ -433,6 +437,9 @@ static wui_tk_status try_window(
     bool fake_gpu = false;
 #endif
     app->window.renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        /* An explicit Vulkan request also accepts a software ICD. Auto mode
+         * prefers the CPU renderer when there is no hardware device. */
+        .gpu.allow_software_vulkan = force_vulkan,
         .disable_gpu = cpu || fake_gpu,
         .fonts = app->fonts,
     });
@@ -523,7 +530,7 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
         window_candidate test = { WUI_TK_APP_SURFACE_YASL, g_test_window_ops };
         return try_window(app, &test,
                           renderer == WUI_TK_APP_RENDERER_AUTO ? WUI_TK_APP_RENDERER_CPU : renderer,
-                          desc, ui, present_immediate);
+                          desc, ui, present_immediate, renderer == WUI_TK_APP_RENDERER_VULKAN);
     }
     wui_tk_app_renderer backends[] = {
 #if defined(WUI_TK_ENABLE_VULKAN)
@@ -548,7 +555,8 @@ static wui_tk_status open_window(wui_tk_app *app, const wui_tk_app_desc *desc, w
         }
         matched_surface = true;
         for (size_t j = 0u; j < count; ++j) {
-            status = try_window(app, candidate, choices[j], desc, ui, present_immediate);
+            status = try_window(app, candidate, choices[j], desc, ui, present_immediate,
+                                renderer == WUI_TK_APP_RENDERER_VULKAN);
             if (status == WUI_TK_OK || status == WUI_TK_ERR_OUT_OF_MEMORY) {
                 return status;
             }
