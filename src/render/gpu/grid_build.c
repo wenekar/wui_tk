@@ -2530,6 +2530,41 @@ static const struct wui_tk_gpu_atlas_entry *atlas_pack_cpu_image(
     return atlas_find(&b->atlas, id, ver, SPACE_IMAGE);
 }
 
+/* A few solid spans can share the UI draw call and avoid a texture upload
+ * for a changing strip. Bound both the scan and the extra instance count. */
+static bool emit_repeated_strip(
+    struct wui_tk_gpu_build *b, const wui_tk_image_ref *image, wui_tk_rect2i dst,
+    wui_tk_rect2i r, wui_tk_rect2i scissor) {
+    const uint32_t *px = image->pixels;
+    int w = image->size.x, h = image->size.y;
+    if (memcmp(px, px + w, (size_t)(h - 1) * (size_t)w * sizeof(*px))) {
+        return false;
+    }
+    px += r.x - dst.x;
+    enum { MAX_SPANS = 16 };
+    struct { int first, width; } spans[MAX_SPANS];
+    int count = 0;
+    for (int x = 0; x < r.width;) {
+        int first = x++;
+        while (x < r.width && px[x] == px[first]) x++;
+        if (!(px[first] >> 24)) continue;
+        if (count == MAX_SPANS) return false;
+        spans[count].first = first;
+        spans[count++].width = x - first;
+    }
+    for (int i = 0; i < count; i++) {
+        int first = spans[i].first;
+        wui_tk_rect2i rect = { r.x + first, r.y, spans[i].width, r.height };
+        /* The image stores premultiplied channels. The solid shader expects
+         * straight RGB and multiplies by alpha after color conversion. */
+        float color[4];
+        gpu_color_lut(px[first], 1.0f, color);
+        for (int j = 0; j < 3; j++) color[j] /= color[3];
+        emit_solid(b, rect, color, WUI_TK_GPU_BLEND_PREMUL, scissor);
+    }
+    return true;
+}
+
 static void scene_image(
     struct wui_tk_gpu_build *b, const wui_tk_scene *s, const wui_tk_scene_op *op,
     wui_tk_rect2i clip, wui_tk_rect2i canvas_rect) {
@@ -2556,6 +2591,15 @@ static void scene_image(
 
     wui_tk_rect2i eff_clip = wui_tk_rect2i_intersect(clip, canvas_rect);
     uint32_t tint = wui_tk_color_to_argb32(op->color0);
+    if (!b->cache_shape_masks && image->size.y <= 8 &&
+        image->size.x >= 16 && image->size.x <= 512 &&
+        radius == 0 && !(op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) &&
+        op->opacity == 255u && (tint == 0u || tint == 0xFFFFFFFFu) &&
+        dst.width == image->size.x && dst.height == image->size.y &&
+        uv.x == 0 && uv.y == 0 && uv.width == dst.width && uv.height == dst.height &&
+        emit_repeated_strip(b, image, dst, r, choose_scissor(b, r, eff_clip, canvas_rect))) {
+        return;
+    }
     /* Pack small 1:1 untinted nearest-sampled cached icons and thin dot strips
      * directly into the shared atlas so they batch into the main UI draw call. */
     if (b->cache_shape_masks && radius == 0 && !(op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) &&

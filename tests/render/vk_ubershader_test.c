@@ -784,6 +784,37 @@ static void test_redraw_region(
     wui_tk_scene_destroy(&scene);
 }
 
+/* One texel outside the clip distinguishes a repeated strip from a texture.
+ * Both paths must blend the visible pixels identically. */
+static void test_repeated_strip(wui_tk_gpu_context *ctx, wui_tk_font_session *fonts) {
+    enum { W = 124, H = 4 };
+    const wui_tk_vec2i size = { W, H };
+    const uint32_t colors[] = { 0xff0080ffu, 0, 0x7a250362u, 0x10021003u, 0xff234567u };
+    uint32_t strip[W * H], result[2][2][W * H];
+    for (int i = 0; i < W * H; i++) strip[i] = colors[(i % W) / 25];
+    struct wui_tk_gpu_build b = {0};
+    assert(wui_tk_gpu_build_init(&b));
+    for (int texture = 0; texture < 2; texture++) {
+        if (texture) strip[W * H - 1] = 0;
+        wui_tk_scene scene = {0};
+        wui_tk_image_ref image = { .pixels = strip, .size = size, .gen = 1u + texture };
+        assert(wui_tk_scene_push_clip_px(&scene, (wui_tk_rect2i){ 1, 1, W - 4, H - 1 }) == WUI_TK_OK);
+        assert(wui_tk_scene_add_cpu_image_px(&scene, (wui_tk_vec2i){ -1, 0 }, &image) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        wui_tk_gpu_grid_frame frame = { .ui = &scene, .fonts = fonts, .base = 0xff1b2530u };
+        assert(wui_tk_gpu_build_frame(&b, &frame, size));
+        assert(b.n_images == texture);
+        if (!texture) assert(b.streams[WUI_TK_GPU_ST_UI].n == 4u && !b.atlas.n_uploads);
+        wui_tk_gpu_build_commit(&b);
+        wui_tk_vk_grid_stats dual, fallback;
+        render_both_paths(ctx, &frame, size, result[texture][0], result[texture][1], &dual, &fallback);
+        wui_tk_scene_destroy(&scene);
+    }
+    assert(result[0][0][W + 3] != result[0][0][W + 30]);
+    assert(!memcmp(result[0], result[1], sizeof(result[0])));
+    wui_tk_gpu_build_release(&b);
+}
+
 int main(void) {
     wui_tk_srgb_build_luts();
     wui_tk_gpu_context *ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){
@@ -804,6 +835,7 @@ int main(void) {
     test_all_primitives_dual_vs_fallback_parity(ctx, fonts);
     test_clipped_scrollview_batching_and_parity(ctx, fonts);
     test_steady_state_build_reuse(fonts);
+    test_repeated_strip(ctx, fonts);
     test_redraw_region(ctx, fonts, true);
     test_redraw_region(ctx, fonts, false);
 
