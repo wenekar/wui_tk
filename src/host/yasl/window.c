@@ -135,6 +135,11 @@ static void window_present_prepare(
 {
     wui_tk_yasl_window *w = userdata;
     w->present_caps = info->caps;
+#ifdef YASL_HAS_FIFO_PACING
+    if ((info->caps & WUI_TK_GPU_PRESENT_CAP_FIFO) && !w->unpaced && !w->refreshing) {
+        yasl_surface_prepare_fifo(w->surface);
+    }
+#endif
     if (!(info->caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK)) {
         return;
     }
@@ -827,6 +832,14 @@ void wui_tk_yasl_window_native_draw(
         return;
     }
     bool is_main = (s == w->surface);
+#ifdef YASL_HAS_FIFO_PACING
+    /* A hidden Wayland surface can withhold a frame callback indefinitely.
+     * Leave the input and frame plan intact until the compositor replies. */
+    if (is_main && n->gpu_layer && (w->present_caps & WUI_TK_GPU_PRESENT_CAP_FIFO) &&
+        yasl_surface_defer_present(s)) {
+        return;
+    }
+#endif
     if (is_main) {
         window_frame_begin(w);
         wui_tk_yasl_frame_stats_tick(&w->stats);
