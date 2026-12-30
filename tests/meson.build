@@ -258,7 +258,7 @@ if system != 'windows'
     test('wui_tk_input', test_input)
 endif
 
-if has_yasl
+if has_yasl and system != 'windows'
     test_watch = executable(
         'wui_tk_test_watch',
         files('loop/watch_test.c'),
@@ -277,6 +277,9 @@ if has_yasl
     )
     test('wui_tk_worker', test_worker)
 
+endif
+
+if has_yasl
     host_yasl_test_names = [
         'host_registry',
         'host_veto',

@@ -320,11 +320,8 @@ static void document_make(synthetic_document *document, size_t lines) {
     document->bytes[document->length] = '\0';
 }
 
-static double elapsed_ms(struct timespec *start) {
-    struct timespec end;
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    return (double)(end.tv_sec - start->tv_sec) * 1000.0 +
-           (double)(end.tv_nsec - start->tv_nsec) / 1000000.0;
+static double elapsed_ms(uint64_t start) {
+    return (double)(wui_tk_time_now_ns() - start) / 1000000.0;
 }
 
 static void large_document_ranges(void) {
@@ -340,8 +337,7 @@ static void large_document_ranges(void) {
 
     enum { TIMING_ROUNDS = 5 };
     wui_tk_accessibility_tree before = {0};
-    struct timespec start;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t start = wui_tk_time_now_ns();
     for (int i = 0; i < TIMING_ROUNDS; i++) {
         wui_tk_accessibility_node_spec whole = {
             .id = 1u,
@@ -357,9 +353,9 @@ static void large_document_ranges(void) {
         }
         wui_tk_accessibility_tree_destroy(&tree);
     }
-    double whole_ms = elapsed_ms(&start);
+    double whole_ms = elapsed_ms(start);
 
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    start = wui_tk_time_now_ns();
     wui_tk_accessibility_node_spec spec = {
         .id = 1u,
         .role = WUI_TK_ACCESSIBILITY_ROLE_TERMINAL,
@@ -375,7 +371,7 @@ static void large_document_ranges(void) {
     assert(!node->caret_offset && !node->selection_start && !node->selection_end);
     assert(wui_tk_accessibility_node_text_length(node) == viewport);
     assert(document.reads == 0u);
-    double add_ms = elapsed_ms(&start);
+    double add_ms = elapsed_ms(start);
 
     wui_tk_accessibility_tree after = {0};
     spec.text_offset = document.line_length;
@@ -388,14 +384,14 @@ static void large_document_ranges(void) {
     assert(node->caret_offset == viewport - 3u);
     assert(node->selection_start == 5u && node->selection_end == 9u);
 
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    start = wui_tk_time_now_ns();
     wui_tk_accessibility_publish_set published = {0};
     for (int i = 0; i < TIMING_ROUNDS; i++) {
         assert(wui_tk_accessibility_publish_set_build(&before, &after, &published));
         assert(published.count == 1u);
         assert(wui_tk_accessibility_publish_set_has(&published, 1u));
     }
-    double publish_ms = elapsed_ms(&start) / (double)TIMING_ROUNDS;
+    double publish_ms = elapsed_ms(start) / (double)TIMING_ROUNDS;
     assert(document.reads == 0u);
 
     node = wui_tk_accessibility_tree_find(&after, 1u);

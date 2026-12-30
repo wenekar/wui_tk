@@ -538,7 +538,7 @@ static void css_helpers_match_text_test(void) {
     for (int i = 0; i < 3; i++) {
         const wui_tk_widget *w = wui_tk_label_widget(labels[i]);
         const wui_tk_css_style *style = wui_tk_widget_resolved_style(w);
-        wui_tk_scene_text_run_info info;
+        wui_tk_scene_text_run_info info = {0};
         assert(style && find_run(&f, classes[i], &info));
         /* The fixture cell height is 16 pixels, so resolving em or rem against it would
          * give 32 and 24 pixels instead. */

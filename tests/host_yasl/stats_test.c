@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "../common/temp_path.h"
 
 #define SPIKE_NS 10000000ull
 #define QUIET_LIMIT_US 5000.0
@@ -26,7 +26,10 @@ static void print_line(wui_tk_yasl_frame_stats *st, char *line, size_t size)
 {
     fflush(stdout);
     int saved = dup(STDOUT_FILENO);
-    FILE *cap = tmpfile();
+    char path[PATH_MAX];
+    int fd = wui_tk_test_temp_file(path, sizeof(path), "yasl-stats-XXXXXX");
+    assert(fd >= 0);
+    FILE *cap = fdopen(fd, "w+b");
     assert(saved >= 0 && cap);
     dup2(fileno(cap), STDOUT_FILENO);
     wui_tk_yasl_frame_stats_print(st);
@@ -36,6 +39,7 @@ static void print_line(wui_tk_yasl_frame_stats *st, char *line, size_t size)
     rewind(cap);
     size_t n = fread(line, 1, size - 1, cap);
     fclose(cap);
+    assert(!unlink(path));
     line[n] = '\0';
 }
 

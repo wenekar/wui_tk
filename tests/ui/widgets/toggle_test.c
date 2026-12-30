@@ -77,8 +77,7 @@ static void accessibility(struct fixture *f, wui_tk_accessibility_role role) {
         }
         found = true;
         bool checked = wui_tk_toggle_is_checked(&f->toggle);
-        assert((tree.nodes[i].states & WUI_TK_ACCESSIBILITY_STATE_CHECKED) ==
-               (checked ? WUI_TK_ACCESSIBILITY_STATE_CHECKED : 0));
+        assert(((tree.nodes[i].states & WUI_TK_ACCESSIBILITY_STATE_CHECKED) != 0) == checked);
         assert(!strcmp(tree.nodes[i].name, "Wrap lines"));
     }
     assert(found);

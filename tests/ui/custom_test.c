@@ -248,10 +248,10 @@ static void check_scroll_units(void) {
     /* A terminal row is exactly forty one-pixel updates in either direction. */
     for (int sign = -1; sign <= 1; sign += 2) {
         for (int n = 1; n < 40; n++) {
-            assert(wui_tk_scroll_accumulate_steps(&fraction, sign, 40) == 0);
+            assert(wui_tk_scroll_accumulate_steps(&fraction, (float)sign, 40) == 0);
         }
-        assert(wui_tk_scroll_accumulate_steps(&fraction, sign, 0) == 0);
-        assert(wui_tk_scroll_accumulate_steps(&fraction, sign, 40) == sign);
+        assert(wui_tk_scroll_accumulate_steps(&fraction, (float)sign, 0) == 0);
+        assert(wui_tk_scroll_accumulate_steps(&fraction, (float)sign, 40) == sign);
         assert(fraction == 0.0f);
     }
 }

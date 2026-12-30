@@ -830,7 +830,7 @@ static void test_font_lengths_and_helpers(void) {
     };
     for (size_t i = 0u; i < sizeof(parsed) / sizeof(parsed[0]); i++) {
         wui_tk_css_style st = resolve_class(&sheet, parsed[i].cls);
-        assert(st.line_height.unit == parsed[i].unit && st.line_height.val == parsed[i].val);
+        assert(st.line_height.unit == (uint32_t)parsed[i].unit && st.line_height.val == parsed[i].val);
     }
     wui_tk_css_style st = resolve_class(&sheet, "normal");
     assert((st.has_flags & WUI_TK_CSS_HAS_LINE_HEIGHT) && st.line_height.unit == WUI_TK_CSS_UNIT_AUTO);

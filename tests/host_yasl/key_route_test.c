@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <yasl/yasl.h>
 #include "wui_tk/host_yasl.h"

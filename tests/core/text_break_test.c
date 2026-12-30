@@ -221,16 +221,16 @@ static void test_word_breaks(void) {
 }
 
 static void test_invalid_utf8_and_early_stop(void) {
-    const char bad[] = { (char)0xFF, (char)0x80, 'a', (char)0xC3, 'b' };
+    const char bad[] = "\xff\x80" "a" "\xc3" "b";
     struct span_list g = {0};
-    wui_tk_utf8_each_grapheme(wui_tk_str_from(bad, sizeof(bad)), collect_grapheme, &g);
+    wui_tk_utf8_each_grapheme(wui_tk_str_from(bad, sizeof(bad) - 1u), collect_grapheme, &g);
     assert(g.count == 5);
-    assert(gnext(bad, sizeof(bad), 0) == 1);
-    assert(gprev(bad, sizeof(bad), 5) == 4);
+    assert(gnext(bad, sizeof(bad) - 1u, 0) == 1);
+    assert(gprev(bad, sizeof(bad) - 1u, 5) == 4);
 
     uint32_t cp = 0u;
     int32_t cells = 0;
-    assert(wui_tk_utf8_run_next(wui_tk_str_from(bad, sizeof(bad)), &cp, &cells) == 1);
+    assert(wui_tk_utf8_run_next(wui_tk_str_from(bad, sizeof(bad) - 1u), &cp, &cells) == 1);
     assert(cp == 0xFFFDu && cells == 1);
     assert(wui_tk_utf8_run_next(WUI_TK_LIT("\n"), &cp, &cells) == 1);
     assert(cp == 0xFFFDu && cells == 1);

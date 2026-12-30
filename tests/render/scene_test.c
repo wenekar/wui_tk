@@ -190,7 +190,7 @@ static void test_rounded_pixel_coverage(void) {
     assert(wui_tk_shape_rrect_cov(0, 0, 0, 0, 2, 2, 1) == 200);
     for (int y = 0; y < 3; ++y) {
         for (int x = 0; x < 3; ++x) {
-            assert(wui_tk_shape_rrect_cov(x, y, 0, 0, 24, 22, 3) == corner[y][x]);
+            assert(wui_tk_shape_rrect_cov((float)x, (float)y, 0, 0, 24, 22, 3) == corner[y][x]);
         }
     }
     /* The inner arc of the 1 px stroke shares the center of the outer arc. */
@@ -214,8 +214,10 @@ static void test_rounded_pixel_coverage(void) {
                                         wui_tk_rect2i_make(0, 0, 2 * d, d));
         for (int y = 0; y < d; ++y) {
             for (int x = 0; x < d; ++x) {
-                int cov = wui_tk_shape_rrect_cov(x, y, 0, 0, d, d, r);
-                assert(wui_tk_shape_rrect_radii_cov(x, y, 0, 0, d, d, r, r, r, r) == cov);
+                float fx = (float)x, fy = (float)y, dim = (float)d, radius = (float)r;
+                int cov = wui_tk_shape_rrect_cov(fx, fy, 0, 0, dim, dim, radius);
+                assert(wui_tk_shape_rrect_radii_cov(fx, fy, 0, 0, dim, dim,
+                                                     radius, radius, radius, radius) == cov);
                 assert(pixels[y * 2 * d + x] == pixels[y * 2 * d + d + x]);
             }
         }

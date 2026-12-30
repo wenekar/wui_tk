@@ -200,7 +200,7 @@ static void capture_before_label_test(void) {
         .key = WUI_TK_UI_KEY_CHAR,
         .text = 'a',
         .mods = WUI_TK_UI_MOD_CTRL,
-        .edit_command = (uint32_t)wui_tk_edit_command_for_key(
+        .edit_command = (uint8_t)wui_tk_edit_command_for_key(
             WUI_TK_UI_KEY_CHAR, 'a', WUI_TK_UI_MOD_CTRL, WUI_TK_EDIT_BINDINGS_DEFAULT),
     }, 0u);
     wui_tk_widget_set_key_capture(&root.widget, probe_capture, &root);

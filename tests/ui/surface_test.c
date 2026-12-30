@@ -428,7 +428,7 @@ struct retire_on_event {
 
 static bool free_on_event(wui_tk_widget *widget, const wui_tk_ui_event *event) {
     struct retire_on_event *probe = widget->userdata;
-    if (event->kind == probe->kind && probe->victim) {
+    if (event->kind == (uint32_t)probe->kind && probe->victim) {
         wui_tk_widget *victim = probe->victim;
         probe->victim = NULL;
         wui_tk_widget_destroy(victim);

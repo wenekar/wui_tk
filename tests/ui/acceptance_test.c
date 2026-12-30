@@ -184,7 +184,7 @@ static void test_click_after_scroll(void) {
         WUI_TK_WIDGET(&s.scroll)->bounds.x + 2,
         WUI_TK_WIDGET(&s.scroll)->bounds.y + 2);
     wui_tk_ui_event wheel = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_SCROLL, .pos = inside, .scroll_lines = -1.0f,
+        .kind = WUI_TK_POINTER_SCROLL, .pos = inside, .scroll_lines = -1,
     }, 0u);
     assert(wui_tk_surface_dispatch(&surface, &wheel));
     assert(wui_tk_scrollview_offset(&s.scroll) > 0);
