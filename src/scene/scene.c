@@ -1559,7 +1559,6 @@ static bool px_scope_push(wui_tk_scene *s, uint64_t key, const void *owner, wui_
     memset(&sc, 0, sizeof(sc));
     sc.key = key;
     sc.hash = px_hash_bytes(WUI_TK_FNV1A64_BASIS, &ordinal, sizeof(ordinal));
-    sc.ops_hash = sc.hash;
     sc.owner = owner;
     sc.depth = (int32_t)s->scope_depth;
     sc.first_op = (int32_t)s->op_count;
@@ -1570,6 +1569,7 @@ static bool px_scope_push(wui_tk_scene *s, uint64_t key, const void *owner, wui_
     frame.scope = idx;
     frame.clip_base = s->pixel_clip_depth;
     frame.origin = s->scope_origin;
+    frame.last_key = -1;
     s->scope_stack[s->scope_depth++] = frame;
     s->scope_origin = origin;
     return true;
@@ -1818,18 +1818,18 @@ static wui_tk_status px_commit_op(wui_tk_scene *s, wui_tk_scene_op *op) {
         }
         ++s->pixel_clip_depth;
     }
-    sc->ops_hash = px_hash_u64(sc->ops_hash, h);
     h = px_hash_u64(h, (uint64_t)sc->children);
     sc->hash = px_hash_u64(sc->hash, h);
     sc->ink = wui_tk_rect2i_union(sc->ink, ink);
     int32_t key = (int32_t)s->op_key_count++;
     s->op_keys[key] = (wui_tk_scene_op_key){ .hash = h, .ink = ink, .next = -1 };
+    wui_tk_scene_frame *frame = &s->scope_stack[s->scope_depth - 1u];
     if (sc->key_count++ > 0) {
-        s->op_keys[sc->last_key].next = key;
+        s->op_keys[frame->last_key].next = key;
     } else {
         sc->first_key = key;
     }
-    sc->last_key = key;
+    frame->last_key = key;
     sc->end_op = (int32_t)s->op_count;
     if (s->scope_count > 0u) {
         s->scopes[0].end_op = (int32_t)s->op_count;

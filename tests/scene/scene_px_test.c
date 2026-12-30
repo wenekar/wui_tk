@@ -275,6 +275,44 @@ static void scene_damage_empty_scene_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+static void scene_damage_nested_copy_test(void) {
+    static int parent, child;
+    wui_tk_scene s = {0}, copy = {0};
+    wui_tk_damage_tracker t = {0};
+    wui_tk_damage d = {0};
+    const wui_tk_rect2i left = r_at(0, 0, 8, 8);
+    const wui_tk_rect2i right = r_at(80, 0, 8, 8);
+    const wui_tk_rect2i marker = r_at(42, 4, 2, 2);
+    for (int pass = 0; pass < 4; ++pass) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &parent, (wui_tk_vec2i){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, left, argb(0xff223344u)) == WUI_TK_OK);
+        for (int i = 0; i < (pass ? 3 : 2); ++i) {
+            assert(wui_tk_scene_begin_node(&s, &child, (wui_tk_vec2i){0}) == WUI_TK_OK);
+            if (i == 1 && pass != 2) {
+                assert(wui_tk_scene_add_rect_px(&s, marker, argb(0xff885555u)) == WUI_TK_OK);
+            }
+            assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        }
+        /* Appending after the copy must link the two parent operations
+         * across the children's keys without changing the source. */
+        assert(wui_tk_scene_copy(&copy, &s) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&copy, right, argb(0xff445566u)) == WUI_TK_OK);
+        assert(wui_tk_scene_end_scope(&copy) == WUI_TK_OK);
+        assert(s.op_keys[0].next == -1);
+        assert(copy.op_keys[0].next == (int32_t)copy.op_key_count - 1);
+        wui_tk_damage_track(&t, &copy, &d);
+        if (pass) assert(!wui_tk_damage_is_all(&d));
+        if (pass >= 2) {
+            assert(damage_covers(&d, marker));
+            assert(!damage_touches(&d, left) && !damage_touches(&d, right));
+        }
+    }
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&copy);
+    wui_tk_scene_destroy(&s);
+}
+
 static void scene_damage_shifted_scope_test(void) {
     static int parent, part, later;
     wui_tk_scene s = {0};
@@ -1222,6 +1260,7 @@ int main(void) {
     scene_clip_damage_test();
     scene_rounded_clip_damage_test();
     scene_damage_empty_scene_test();
+    scene_damage_nested_copy_test();
     scene_damage_shifted_scope_test();
     scene_damage_changed_sibling_test();
     scene_damage_reordered_groups_test();

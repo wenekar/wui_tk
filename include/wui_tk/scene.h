@@ -253,12 +253,9 @@ typedef struct wui_tk_scene_scope {
     int32_t first_op;
     int32_t end_op;
     int32_t children;
-    /* First and last wui_tk_scene.op_keys entry of the scope's own ops, valid when
-     * key_count > 0. */
+    /* First entry of the scope's own operations in op_keys when key_count > 0. */
     int32_t first_key;
-    int32_t last_key;
     int32_t key_count;
-    uint64_t ops_hash; /* Covers the scope's own ops only. */
 } wui_tk_scene_scope;
 
 /* Damage key of a pixel-space op. The hash covers the content of the op, its clip, and its
@@ -274,6 +271,7 @@ typedef struct wui_tk_scene_frame {
     int32_t scope;
     uint32_t clip_base;
     wui_tk_vec2i origin;
+    int32_t last_key; /* Tail of the open scope's list of operations. */
 } wui_tk_scene_frame;
 
 /* Unified logical scene command for CPU/damage painters and GPU scene builders.
@@ -896,11 +894,8 @@ WUI_TK_EXPORT wui_tk_rect2i wui_tk_scene_grid_text_ink(
 typedef struct wui_tk_damage_record {
     uint64_t key;
     uint64_t hash;
-    wui_tk_rect2i ink;
-    uint64_t ops_hash;
     int32_t first_key;
     int32_t key_count;
-    bool used;
 } wui_tk_damage_record;
 
 /* Incremental damage diff tracker across frames. It compares scopes, and then the ops of each

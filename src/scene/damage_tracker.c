@@ -60,7 +60,7 @@ static int32_t damage_slot_find(wui_tk_damage_tracker *t, uint64_t key) {
             return -1;
         }
         int32_t j = slot - 1;
-        if (!t->records[j].used && t->records[j].key == key) {
+        if (t->records[j].first_key >= 0 && t->records[j].key == key) {
             return j;
         }
         i = (i + 1u) & mask;
@@ -68,7 +68,8 @@ static int32_t damage_slot_find(wui_tk_damage_tracker *t, uint64_t key) {
 }
 
 static int32_t damage_find_record(wui_tk_damage_tracker *t, uint64_t key, int32_t hint) {
-    if (hint >= 0 && hint < t->count && !t->records[hint].used && t->records[hint].key == key) {
+    if (hint >= 0 && hint < t->count && t->records[hint].first_key >= 0 &&
+        t->records[hint].key == key) {
         return hint;
     }
     return damage_slot_find(t, key);
@@ -106,11 +107,8 @@ static WUI_TK_DT_COLD void damage_remember(wui_tk_damage_tracker *t, const wui_t
         t->records[i] = (wui_tk_damage_record){
             .key = s->scopes[i].key,
             .hash = s->scopes[i].hash,
-            .ink = s->scopes[i].ink,
-            .ops_hash = s->scopes[i].ops_hash,
-            .first_key = s->scopes[i].first_key,
+            .first_key = s->scopes[i].key_count ? s->scopes[i].first_key : 0,
             .key_count = s->scopes[i].key_count,
-            .used = false,
         };
     }
     t->valid = true;
@@ -310,7 +308,15 @@ static WUI_TK_DT_COLD void damage_diff_ops(
         if (!rec) {
             wui_tk_damage_add_all(out);
         } else {
-            wui_tk_damage_add(out, rec->ink);
+            /* Usually a single operation disappeared. Only a failed or
+             * oversized diff needs the bounds of a longer list. */
+            wui_tk_rect2i ink = {0};
+            int32_t key = rec->first_key;
+            for (int32_t i = 0; i < m; ++i) {
+                ink = wui_tk_rect2i_union(ink, was[key].ink);
+                key = was[key].next;
+            }
+            wui_tk_damage_add(out, ink);
             wui_tk_damage_add(out, sc->ink);
         }
         return;
@@ -441,13 +447,11 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
                     if (records[i].hash != scopes[i].hash) {
                         damage_diff_ops(tracker, &records[i], scene, &scopes[i], out);
                         records[i].hash = scopes[i].hash;
-                        records[i].ops_hash = scopes[i].ops_hash;
-                        records[i].ink = scopes[i].ink;
                     }
                 }
                 /* A changed op count moves the keys of unchanged scopes as well. */
                 for (i = 0; i < n; i++) {
-                    records[i].first_key = scopes[i].first_key;
+                    records[i].first_key = scopes[i].key_count ? scopes[i].first_key : 0;
                     records[i].key_count = scopes[i].key_count;
                 }
                 if (!damage_remember_ops(tracker, scene)) {
@@ -473,7 +477,10 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
             return;
         }
         last_match = j;
-        tracker->records[j].used = true;
+        /* The whole-scene diff walks the operations in paint order. It no
+         * longer needs each scope's first index, so mark this match until
+         * damage_remember() replaces the records. */
+        tracker->records[j].first_key = -1;
     }
     damage_diff_ops(tracker, NULL, scene, NULL, out);
     damage_remember(tracker, scene);
