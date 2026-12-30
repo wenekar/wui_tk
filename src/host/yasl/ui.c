@@ -240,7 +240,6 @@ void wui_tk_yasl_ui_destroy(wui_tk_yasl_window *w)
     if (ui->spec.destroy) {
         ui->spec.destroy(w);
     }
-    wui_tk_yasl_ui_scene_cache_drop(ui);
     wui_tk_scene_destroy(ui->scene_scratch);
     free(ui->scene_scratch);
     wui_tk_damage_tracker_destroy(&ui->ui_damage);

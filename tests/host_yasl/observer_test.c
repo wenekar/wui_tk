@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <yasl/yasl.h>
@@ -1103,6 +1104,75 @@ static void test_present_native_gpu_cancel_and_ui_frame_request(void)
 }
 #endif /* !__APPLE__ */
 
+static void count_scene_paints(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+{
+    (void)canvas;
+    ++*(unsigned *)widget->userdata;
+}
+
+static void test_window_scene_reuse(void)
+{
+    /* Opening more windows than the old per-thread cache held must not make
+     * the first window rebuild a clean scene. */
+    enum { count = 17 };
+    static const wui_tk_widget_ops ops = { .name = "paint", .paint = count_scene_paints };
+    struct present_fixture *f = calloc(count, sizeof(*f));
+    assert(f);
+    wui_tk_widget roots[count];
+    unsigned paints[count] = {0};
+    wui_tk_yasl_ui_frame frame;
+    for (int i = 0; i < count; ++i) {
+        fixture_init(&f[i], NULL);
+        wui_tk_yasl_window *w = f[i].w;
+        wui_tk_yasl_window_test_set_surface(w, NULL);
+        wui_tk_widget_init(&roots[i], &ops, &paints[i]);
+        assert(wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = &roots[i] }));
+        wui_tk_yasl_window_test_set_surface(w, f[i].surface);
+        wui_tk_surface_resize(&w->ui.screen, wui_tk_vec2i_make(320, 200));
+        wui_tk_yasl_ui_prepare_frame(w, 1u);
+        assert(wui_tk_yasl_ui_build_frame(w, f[i].surface, 1u, &frame));
+        assert(frame.scene && paints[i] == 1u);
+    }
+
+    wui_tk_yasl_window *w = f[0].w;
+    wui_tk_yasl_ui_prepare_frame(w, 2u);
+    assert(wui_tk_yasl_ui_build_frame(w, f[0].surface, 2u, &frame));
+    assert(paints[0] == 1u);
+    wui_tk_scene *scratch = wui_tk_yasl_ui_scene_scratch(w);
+    assert(scratch == frame.scene && !scratch->op_count);
+    assert(wui_tk_yasl_ui_build_frame(w, f[0].surface, 3u, &frame));
+    assert(frame.scene == scratch && paints[0] == 2u);
+    wui_tk_widget_invalidate_flags(&roots[0], WUI_TK_WIDGET_INVALIDATE_PAINT);
+    /* Pointer routing can take this request before frame preparation. */
+    assert(wui_tk_surface_take_frame_request(&w->ui.screen));
+    wui_tk_yasl_ui_prepare_frame(w, 4u);
+    assert(wui_tk_yasl_ui_build_frame(w, f[0].surface, 4u, &frame));
+    assert(paints[0] == 3u);
+
+    /* A hidden overlay keeps its pending layout until it becomes visible. */
+    unsigned overlay_paints = 0;
+    wui_tk_widget overlay;
+    wui_tk_widget_init(&overlay, &ops, &overlay_paints);
+    wui_tk_widget_set_hidden(&overlay, true);
+    assert(wui_tk_surface_add_overlay(&w->ui.screen, &overlay));
+    wui_tk_yasl_ui_prepare_frame(w, 5u);
+    assert(wui_tk_yasl_ui_build_frame(w, f[0].surface, 5u, &frame));
+    wui_tk_yasl_ui_prepare_frame(w, 6u);
+    assert(wui_tk_yasl_ui_build_frame(w, f[0].surface, 6u, &frame));
+    assert(paints[0] == 4u && !overlay_paints);
+    wui_tk_widget_set_hidden(&overlay, false);
+    wui_tk_yasl_ui_prepare_frame(w, 7u);
+    assert(wui_tk_yasl_ui_build_frame(w, f[0].surface, 7u, &frame));
+    assert(paints[0] == 5u && overlay_paints == 1u);
+    wui_tk_surface_remove_overlay(&w->ui.screen, &overlay);
+    wui_tk_widget_destroy(&overlay);
+    for (int i = 0; i < count; ++i) {
+        fixture_done(&f[i]);
+        wui_tk_widget_destroy(&roots[i]);
+    }
+    free(f);
+}
+
 static uint64_t next_widget_tick(wui_tk_widget *widget, uint64_t now_ms)
 {
     (void)widget;
@@ -1155,6 +1225,7 @@ static void test_transition_frame_pacing(void)
 
 int main(void)
 {
+    test_window_scene_reuse();
     test_transition_frame_pacing();
     test_yasl_host_observer();
     test_present_round_trip();

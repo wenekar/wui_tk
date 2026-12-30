@@ -92,6 +92,19 @@ struct wui_tk_yasl_menu_popup {
     bool closing;
 };
 
+/* Inputs that must still match to reuse the main surface's scene. */
+struct wui_tk_yasl_scene_key {
+    wui_tk_widget *root;
+    struct wui_tk_surface_tooltip *tooltip;
+    uint64_t generation;
+    uint64_t font_epoch;
+    size_t overlay_count;
+    wui_tk_vec2i viewport;
+    wui_tk_grid_font ui_font;
+    uint32_t scale_120;
+    uint32_t background;
+};
+
 struct wui_tk_yasl_ui {
     wui_tk_yasl_ui_spec spec;
     const wui_tk_css_sheet *sheet;
@@ -105,6 +118,7 @@ struct wui_tk_yasl_ui {
     struct wui_tk_yasl_debug *debug;
     struct wui_tk_yasl_accessibility *accessibility;
     wui_tk_scene *scene_scratch;
+    struct wui_tk_yasl_scene_key scene_key;
 
     wui_tk_widget root;
     wui_tk_surface screen;
@@ -124,6 +138,7 @@ struct wui_tk_yasl_ui {
     struct yasl_surface *cursor_surface;
     enum yasl_cursor cursor;
     bool mounted;
+    bool scene_valid;
     bool pointer_hidden;
     bool replace_key_text;
     /* The keymap took the last key press or repeat, so its text is
@@ -307,7 +322,6 @@ void wui_tk_yasl_apply_geometry(
 wui_tk_yasl_titlebar wui_tk_yasl_titlebar_of(const struct yasl_surface_info *info);
 void wui_tk_yasl_ui_closing(wui_tk_yasl_window *w);
 void wui_tk_yasl_ui_destroy(wui_tk_yasl_window *w);
-void wui_tk_yasl_ui_scene_cache_drop(struct wui_tk_yasl_ui *ui);
 void wui_tk_yasl_menu_relayout(wui_tk_yasl_window *w);
 void wui_tk_yasl_menu_reap(wui_tk_yasl_window *w);
 wui_tk_surface *wui_tk_yasl_ui_surface_of(
