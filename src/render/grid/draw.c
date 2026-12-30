@@ -1419,6 +1419,38 @@ static bool rect_contains_rect(wui_tk_rect2i outer, wui_tk_rect2i inner) {
            (int64_t)inner.y + inner.height <= (int64_t)outer.y + outer.height;
 }
 
+/* Return a leading opaque fill that covers this repaint. The saved ink
+ * already accounts for rectangular clips. A rounded mask can expose pixels
+ * behind a fill, so stop before the first such mask that overlaps the clip. */
+static uint32_t ui_opaque_start(const wui_tk_scene *scene, wui_tk_rect2i clip) {
+    if (!scene->op_keys || scene->op_key_count != scene->op_count) {
+        return UINT32_MAX;
+    }
+    uint32_t start = UINT32_MAX;
+    for (uint32_t i = 0; i < scene->op_count; ++i) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        wui_tk_rect2i ink = scene->op_keys[i].ink;
+        if (wui_tk_rect2i_is_empty(ink)) {
+            if (op->kind == WUI_TK_OP_PUSH_CLIP && op->corner_mask &&
+                wui_tk_rect2i_overlaps(op->bounds_px, clip)) {
+                break;
+            }
+            continue;
+        }
+        if (!wui_tk_rect2i_overlaps(ink, clip)) {
+            continue;
+        }
+        if (op->kind != WUI_TK_OP_RECT || op->blend != WUI_TK_BLEND_PREMUL ||
+            op->flags != WUI_TK_OP_FLAG_PIXEL_COORDS || op->color0.a != 255u ||
+            op->corner_radii[0] != 0.0f || op->stroke_width != 0.0f ||
+            !rect_contains_rect(ink, clip)) {
+            break;
+        }
+        start = i;
+    }
+    return start;
+}
+
 static bool slot_update_incremental(
     struct wui_tk_grid_renderer *gr, const wui_tk_cpu_image_source *images,
     const wui_tk_grid_frame *frame,
@@ -2447,12 +2479,16 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         if (!wui_tk_rect2i_clip(&q, canvas)) {
             continue;
         }
-        fill_outside(gr, px, stride, q, grid, frame->base);
+        uint32_t start = scene_draws ? ui_opaque_start(scene, q) : UINT32_MAX;
+        if (start == UINT32_MAX) {
+            fill_outside(gr, px, stride, q, grid, frame->base);
+            start = 0;
+        }
         wui_tk_rect2i p = wui_tk_rect2i_intersect(q, bounds);
         if (scene_draws && !wui_tk_rect2i_is_empty(p)) {
             wui_tk_render_scene_cpu_clipped_ex(
                 scene, gr->fonts, &frame->ui_font, images,
-                px, canvas.x, canvas.y, stride, p, 0u, NULL, NULL);
+                px, canvas.x, canvas.y, stride, p, start, NULL, NULL);
         }
     }
 

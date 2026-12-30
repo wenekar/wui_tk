@@ -735,6 +735,54 @@ static void test_draw_grid_cpu_and_cold_warm_raster(void) {
 
 /* A UI-only color change repaints through overlay windows and leaves the same
  * pixels as a full repaint. */
+static void test_clipped_backgrounds(void) {
+    enum { W = 152, H = 96 };
+    wui_tk_renderer *r = create_cpu_renderer(1);
+    struct grid_fb gfb;
+    grid_fb_init(&gfb, W, H);
+    wui_tk_scene s = {0};
+    wui_tk_rect2i full = wui_tk_rect2i_make(0, 0, W, H);
+    wui_tk_rect2i clip = wui_tk_rect2i_make(12, 8, 120, 80);
+    wui_tk_rect2i small = wui_tk_rect2i_make(12, 8, 28, 25);
+    uint32_t reference[W * H];
+    for (int pass = 0; pass < 4; ++pass) {
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, full, from_argb(0xFF243343u)) == WUI_TK_OK);
+        assert(wui_tk_scene_push_rounded_clip_px(&s, clip, pass == 1 ? 16 : 0) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, full, from_argb(0xFFEE1122u)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rounded_rect_px(
+            &s, clip, pass == 2 ? 11 : 0, from_argb(pass == 3 ? 0x80334455u : 0xFF334455u)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, wui_tk_rect2i_make(100, 40, 16, 8),
+                                        from_argb(0xFF4488AAu)) == WUI_TK_OK);
+        assert(wui_tk_scene_pop_clip_px(&s) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&s, wui_tk_rect2i_make(25, 10, 20, 19),
+                                        from_argb(0x88440066u)) == WUI_TK_OK);
+
+        /* Compare with a full traversal that cannot use the saved ink. */
+        wui_tk_scene plain = s;
+        plain.op_key_count = 0;
+        fill_px(reference, W * H, 0xFF112233u);
+        wui_tk_render_scene_cpu_clipped(&plain, g_test_fonts, NULL, reference, W, H, W, full);
+        wui_tk_damage damage = { .rects = { small }, .count = 1 };
+        wui_tk_grid_frame frame = {
+            .ui = &s, .ui_damage = &damage, .base = 0xFF112233u, .cpu_only = true, .repaint = true,
+        };
+        (void)wui_tk_renderer_draw_grid(r, &gfb.fb, &frame);
+        assert(!memcmp(gfb.fb.pixels, reference, sizeof(reference)));
+        gfb.fb.fresh = false;
+        frame.repaint = false;
+        for (int y = small.y; y < small.y + small.height; ++y) {
+            fill_px(gfb.fb.pixels + y * W + small.x, (size_t)small.width, 0u);
+        }
+        wui_tk_grid_result res = wui_tk_renderer_draw_grid(r, &gfb.fb, &frame);
+        assert(!wui_tk_damage_is_all(&res.damage) && res.damage.count == 1);
+        assert(!memcmp(gfb.fb.pixels, reference, sizeof(reference)));
+    }
+    wui_tk_scene_destroy(&s);
+    grid_fb_destroy(&gfb);
+    wui_tk_renderer_destroy(r);
+}
+
 static void test_overlay_only_color_change(void) {
     wui_tk_renderer *r = create_cpu_renderer(2);
     wui_tk_font_instance *fi = default_fi();
@@ -2305,6 +2353,7 @@ int main(void) {
     test_grapheme_rendering();
     test_configured_size_metrics_and_paint();
     test_draw_grid_cpu_and_cold_warm_raster();
+    test_clipped_backgrounds();
     test_overlay_only_color_change();
     test_zero_row_keys_repaint();
     test_row_buffer_failure_repaints();

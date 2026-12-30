@@ -4895,7 +4895,15 @@ static void render_scene_cpu_clipped_images(
     rclip_save.buf = rclip_save.inline_buf;
     rclip_save.cap = sizeof(rclip_save.inline_buf) / sizeof(rclip_save.inline_buf[0]);
 
+    /* For pixel-only scenes the compact damage keys map one-to-one to
+     * operations. Reject offscreen ink before fetching the much larger op.
+     * Empty keys include clip pushes and pops that must still execute. */
+    const wui_tk_scene_op_key *keys = scene->op_key_count == scene->op_count
+        ? scene->op_keys : NULL;
     for (uint32_t i = 0u; i < scene->op_count; i++) {
+        if (keys && keys[i].ink.width > 0 && !wui_tk_rect2i_overlaps(keys[i].ink, target)) {
+            continue;
+        }
         const wui_tk_scene_op *op = &scene->ops[i];
         if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
             continue;
@@ -5132,7 +5140,7 @@ static void render_scene_cpu_clipped_images(
                 break;
             }
             wui_tk_rect2i text_clip =
-                wui_tk_rect2i_intersect(active, wui_tk_scene_grid_text_ink(scene, op));
+                wui_tk_rect2i_intersect(active, keys ? keys[i].ink : wui_tk_scene_grid_text_ink(scene, op));
             if (wui_tk_rect2i_is_empty(text_clip)) {
                 break;
             }
@@ -5158,7 +5166,7 @@ static void render_scene_cpu_clipped_images(
                 break;
             }
             wui_tk_rect2i text_clip =
-                wui_tk_rect2i_intersect(active, wui_tk_scene_text_run_ink(op));
+                wui_tk_rect2i_intersect(active, keys ? keys[i].ink : wui_tk_scene_text_run_ink(op));
             if (wui_tk_rect2i_is_empty(text_clip)) {
                 break;
             }
