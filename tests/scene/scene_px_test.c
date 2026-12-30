@@ -500,6 +500,7 @@ static void damage_overflow_test(void) {
 static void scene_copy_test(void) {
     const wui_tk_grid_text_style style = { .advance = 8, .cell_h = 16 };
     wui_tk_scene src = {0}, dst = {0};
+    assert(wui_tk_scene_reset(&src, (wui_tk_rect2f){0}) == WUI_TK_OK);
     assert(wui_tk_scene_add_rect_px(&src, r_at(0, 0, 10, 10), argb(0xFF112233u)) == WUI_TK_OK);
     assert(wui_tk_scene_add_grid_text_px(
         &src, r_at(0, 0, 10, 10), style, argb(0xFFFFFFFFu), WUI_TK_LIT("test")) == WUI_TK_OK);
@@ -507,6 +508,7 @@ static void scene_copy_test(void) {
     const wui_tk_image_ref ref = { .pixels = pixels, .size = { 3, 2 }, .gen = 1u };
     const wui_tk_cpu_image_options crop = { .uv = { 1, 0, 2, 2 } };
     assert(wui_tk_scene_add_cpu_image_rect_px(&src, r_at(2, 2, 8, 8), &ref, &crop) == WUI_TK_OK);
+    assert(src.scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES);
     const wui_tk_image_handle handle = { .index = 2u, .generation = 5u };
     assert(wui_tk_scene_add_image_px(
         &src, r_at(3, 3, 8, 8), handle, wui_tk_rect2f_make(0.5f, 0.0f, 0.5f, 1.0f),
@@ -518,6 +520,8 @@ static void scene_copy_test(void) {
 
     assert(wui_tk_scene_copy(&dst, &src) == WUI_TK_OK);
     assert(dst.op_count == 4u && wui_tk_scene_is_valid(&dst));
+    assert(!(src.scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES));
+    assert(!(dst.scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES));
     assert(memcmp(dst.ops, src.ops, src.op_count * sizeof(*dst.ops)) == 0);
     wui_tk_str text = wui_tk_scene_op_text(&dst, &dst.ops[1]);
     assert(wui_tk_str_eq(text, WUI_TK_LIT("test")));

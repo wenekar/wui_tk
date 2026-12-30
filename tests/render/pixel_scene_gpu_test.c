@@ -14,6 +14,7 @@
 #include "wui_tk/scene.h"
 
 #ifdef WUI_TK_ENABLE_VULKAN
+#  include "render/gpu/grid_build.h"
 #  include "render/gpu/vulkan/internal.h"
 #endif
 
@@ -552,6 +553,15 @@ static int case_gpu_images(void) {
     assert(wui_tk_gpu_render_offscreen(ctx, &scene, W, H, 1.0f, clear, gpu, BYTES) == WUI_TK_OK);
     assert_rgba_near(gpu, W, 12u, 12u, 220, 40, 40, 255, 1, "gpu_create_image TL red");
 
+#if defined(WUI_TK_ENABLE_VULKAN) && defined(WUI_TK_ENABLE_CELL_GRID)
+    wui_tk_gpu_grid_frame frame = { .ui = &scene, .base = 0xFF152535u };
+    wui_tk_vec2i size = wui_tk_vec2i_make(W, H);
+    uint32_t *kept = (uint32_t *)malloc(BYTES);
+    assert(kept && !(scene.scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES));
+    assert(wui_tk_gpu_grid_render_offscreen(ctx, &frame, size, kept, BYTES) == WUI_TK_OK);
+    assert(kept[12 * W + 12] == 0xFFDC2828u);
+#endif
+
     /* Update to solid cyan. */
     uint8_t cyan_px[4 * 4 * 4];
     for (int i = 0; i < 16; i++) {
@@ -565,6 +575,17 @@ static int case_gpu_images(void) {
     assert(wui_tk_gpu_update_image(ctx, gpu_img, &cyan_desc) == WUI_TK_OK);
     assert(wui_tk_gpu_render_offscreen(ctx, &scene, W, H, 1.0f, clear, gpu, BYTES) == WUI_TK_OK);
     assert_rgba_near(gpu, W, 12u, 12u, 30, 220, 230, 255, 1, "gpu_update_image cyan");
+#if defined(WUI_TK_ENABLE_VULKAN) && defined(WUI_TK_ENABLE_CELL_GRID)
+    struct wui_tk_gpu_slot_history history = {0};
+    wui_tk_damage damage = {0};
+    wui_tk_gpu_external_damage(&history, &frame, size, &damage);
+    assert(damage.count == 1 && wui_tk_rect2i_eq(damage.rects[0], wui_tk_rect2i_make(8, 8, 32, 32)));
+    assert(wui_tk_gpu_grid_redraw_offscreen(ctx, &frame, &damage, size, kept, BYTES) == WUI_TK_OK);
+    assert(kept[12 * W + 12] == 0xFF1EDCE6u);
+    assert(kept[0] == frame.base);
+    wui_tk_gpu_slot_history_release(&history);
+    free(kept);
+#endif
     wui_tk_gpu_retire_image(ctx, gpu_img);
 
     free(gpu);

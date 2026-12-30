@@ -37,6 +37,10 @@ extern "C" {
  * accurately reflects whether scene->ops contains any pixel-space operation. */
 #define WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN 4u
 
+/* Set when no image op in the scene or slice references a mutable GPU image.
+ * When clear, inspect the ops to determine whether any reference a GPU image. */
+#define WUI_TK_SCENE_FLAG_NO_GPU_IMAGES 8u
+
 /* Analytic or sampled GPU primitive kind packed into wui_tk_instance.kind_and_corners. */
 typedef enum wui_tk_primitive_kind {
     WUI_TK_PRIM_SOLID_RECT = 0,

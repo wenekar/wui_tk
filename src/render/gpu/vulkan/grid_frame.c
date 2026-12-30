@@ -1209,12 +1209,6 @@ static const wui_tk_damage *frame_damage(
         !frame->ui || !wui_tk_scene_is_valid(frame->ui)) {
         return NULL;
     }
-    for (uint32_t i = 0u; i < frame->ui->op_count; i++) {
-        const wui_tk_scene_op *op = &frame->ui->ops[i];
-        if (op->kind == WUI_TK_OP_IMAGE && !(op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS)) {
-            return NULL;
-        }
-    }
     return frame->ui_damage;
 }
 
@@ -1235,9 +1229,10 @@ static void image_damage_add_frame(
         changes = NULL;
     }
     wui_tk_damage combined;
-    if (frame->grid_slot_count || d->slots.count) {
+    if (frame->grid_slot_count || d->slots.count ||
+        (changes && !(frame->ui->scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES))) {
         wui_tk_damage_reset(&combined);
-        wui_tk_gpu_slot_damage(&d->slots, frame, fb->size, &combined);
+        wui_tk_gpu_external_damage(&d->slots, frame, fb->size, &combined);
         if (changes) {
             damage_merge(&combined, changes);
             changes = &combined;

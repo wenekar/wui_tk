@@ -302,7 +302,7 @@ static bool stream_ensure_roots(wui_tk_stream_ref s) {
     }
     if ((*s.scene_flags & WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN) == 0u &&
         *s.op_count == 0u) {
-        *s.scene_flags |= WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
+        *s.scene_flags |= WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN | WUI_TK_SCENE_FLAG_NO_GPU_IMAGES;
     }
     if (*s.clip_count == 0u) {
         if (!WUI_TK_GROW(*s.clips, *s.clip_cap, 1u)) {
@@ -335,7 +335,8 @@ static wui_tk_status stream_reset(wui_tk_stream_ref s) {
     *s.current_clip_slot = 0u;
     *s.current_xform_slot = 0u;
     *s.textured_instance_count = 0u;
-    *s.scene_flags = WUI_TK_SCENE_FLAG_TEX_COUNT_VALID | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN;
+    *s.scene_flags = WUI_TK_SCENE_FLAG_TEX_COUNT_VALID | WUI_TK_SCENE_FLAG_PIXEL_OPS_KNOWN |
+                     WUI_TK_SCENE_FLAG_NO_GPU_IMAGES;
     *s.overflow = 0u;
     wui_tk_damage_reset(s.damage);
     if (!stream_ensure_roots(s)) {
@@ -811,6 +812,7 @@ static wui_tk_status stream_add_image(
     op->bounds = rect;
     op->color0 = tint;
     op->color1 = tint;
+    *s.scene_flags &= ~WUI_TK_SCENE_FLAG_NO_GPU_IMAGES;
     op->uv = norm_uv;
     op->image = image;
     op->corner_radii[0] = radius_px > 0.0f ? radius_px : 0.0f;
@@ -1173,6 +1175,9 @@ wui_tk_status wui_tk_slice_commit_translated(
             !WUI_TK_GROW(dst->ops, dst->op_cap, dst->op_count + slice->op_count)) {
             dst->overflow = 1u;
             return WUI_TK_ERR_OUT_OF_MEMORY;
+        }
+        if (!(slice->scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES)) {
+            dst->scene_flags &= ~WUI_TK_SCENE_FLAG_NO_GPU_IMAGES;
         }
         if (slice->clip_count <= 1u && slice->xform_count <= 1u &&
             dst_clip_root == 0u && dst_xform_root == 0u &&
@@ -2792,6 +2797,7 @@ wui_tk_status wui_tk_scene_add_image_px(
     if (!op) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
+    scene->scene_flags &= ~WUI_TK_SCENE_FLAG_NO_GPU_IMAGES;
     op->image = image;
     op->uv = norm_uv;
     op->color0 = tint;

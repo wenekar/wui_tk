@@ -1803,7 +1803,7 @@ static bool slot_changes(
     return true;
 }
 
-void wui_tk_gpu_slot_damage(
+void wui_tk_gpu_external_damage(
     struct wui_tk_gpu_slot_history *history, const wui_tk_gpu_grid_frame *frame,
     wui_tk_vec2i canvas, wui_tk_damage *damage) {
     uint32_t n = frame->grid_slot_count;
@@ -1817,14 +1817,11 @@ void wui_tk_gpu_slot_damage(
         }
         wui_tk_gpu_slot_history_release(history);
     }
-    if (!n) {
-        return;
-    }
-    if (n > WUI_TK_GPU_SLOT_ROW_CACHE_LIMIT || !frame->grid_slots || !frame->fonts ||
-        !frame->ui || !wui_tk_scene_is_valid(frame->ui)) {
+    if (!frame->ui || !wui_tk_scene_is_valid(frame->ui) ||
+        n > WUI_TK_GPU_SLOT_ROW_CACHE_LIMIT || (n && (!frame->grid_slots || !frame->fonts))) {
         goto fail;
     }
-    if (!history->slots) {
+    if (n && !history->slots) {
         history->slots = (struct wui_tk_gpu_slot_rows *)calloc(n, sizeof(*history->slots));
         if (!history->slots) {
             goto fail;
@@ -1834,7 +1831,17 @@ void wui_tk_gpu_slot_damage(
     /* A scene can omit a slot or reference it through several clips. */
     for (uint32_t i = 0u; i < frame->ui->op_count; i++) {
         const wui_tk_scene_op *op = &frame->ui->ops[i];
-        if (op->kind == WUI_TK_OP_GRID_SLOT && op->data_offset < n) {
+        if (op->kind == WUI_TK_OP_IMAGE && !(op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS)) {
+            /* An upload changes the sampled pixels without changing the scene. */
+            if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
+                wui_tk_damage_add_all(damage);
+            } else {
+                wui_tk_rect2i bounds = op->bounds_px;
+                if (wui_tk_rect2i_clip(&bounds, canvas)) {
+                    wui_tk_damage_add(damage, bounds);
+                }
+            }
+        } else if (op->kind == WUI_TK_OP_GRID_SLOT && op->data_offset < n) {
             wui_tk_rect2i clip = op->bounds_px;
             if (wui_tk_rect2i_clip(&clip, canvas)) {
                 struct wui_tk_gpu_slot_rows *rows = &history->slots[op->data_offset];

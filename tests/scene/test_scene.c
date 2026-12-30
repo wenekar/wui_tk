@@ -151,6 +151,7 @@ static void test_scene_and_slice_commit_translated(void) {
         wui_tk_rect2f_make(0, 0, 1, 1), wui_tk_rgb(255, 255, 255), 4.0f, true) == WUI_TK_OK);
     const wui_tk_instance *img_inst = &slice.instances[slice.instance_count - 1u];
     assert(img_inst->anim_start_ms == img_h.index);
+    assert(!(slice.scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES));
 
     assert(wui_tk_slice_pop_xform(&slice) == WUI_TK_OK);
     assert(wui_tk_slice_pop_clip(&slice) == WUI_TK_OK);
@@ -159,10 +160,12 @@ static void test_scene_and_slice_commit_translated(void) {
     /* Commit translated into scene twice at different offsets without modifying slice */
     wui_tk_scene scene = {0};
     assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 1280.0f, 800.0f)) == WUI_TK_OK);
+    assert(scene.scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES);
     assert(wui_tk_slice_commit_translated(
         &scene, &slice, wui_tk_vec2f_make(100.0f, 200.0f),
         wui_tk_rect2f_make(100.0f, 200.0f, 300.0f, 400.0f)) == WUI_TK_OK);
     assert(wui_tk_scene_is_valid(&scene));
+    assert(!(scene.scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES));
     assert(scene.op_count == slice.op_count);
     assert(scene.instance_count == slice.instance_count);
 

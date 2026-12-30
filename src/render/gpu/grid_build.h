@@ -230,9 +230,9 @@ struct wui_tk_gpu_slot_history {
     uint32_t count;
 };
 
-/* Adds embedded grid changes to damage and records the current slot state. On
- * failure, marks this frame and the next frame for complete redraw. */
-void wui_tk_gpu_slot_damage(
+/* Adds mutable GPU images and changed grid rows to damage. Records the current
+ * slot state or forces a full redraw if the history cannot track the slots. */
+void wui_tk_gpu_external_damage(
     struct wui_tk_gpu_slot_history *history, const wui_tk_gpu_grid_frame *frame,
     wui_tk_vec2i canvas, wui_tk_damage *damage);
 

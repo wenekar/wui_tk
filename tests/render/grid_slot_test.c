@@ -368,10 +368,10 @@ static void test_slot_damage(
     frame.grid_slots = views;
     struct wui_tk_gpu_slot_history history = {0};
     wui_tk_damage d = {0};
-    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    wui_tk_gpu_external_damage(&history, &frame, size, &d);
     assert(d.count == 2);
     wui_tk_damage_reset(&d);
-    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    wui_tk_gpu_external_damage(&history, &frame, size, &d);
     assert(!d.count && !wui_tk_damage_is_all(&d));
 
     for (int step = 0; step < 12; step++) {
@@ -386,7 +386,7 @@ static void test_slot_damage(
         case 2:
             /* A dropped frame updates the history while its damage is pending. */
             test_grid_set_row(g0, 3, 'X', 103u);
-            wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+            wui_tk_gpu_external_damage(&history, &frame, size, &d);
             test_grid_set_row(g1, 2, 'Y', 104u);
             break;
         case 3:
@@ -416,7 +416,7 @@ static void test_slot_damage(
             frame.grid_slot_count = 2u;
             break;
         }
-        wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+        wui_tk_gpu_external_damage(&history, &frame, size, &d);
         assert(d.count > 0 && !wui_tk_damage_is_all(&d));
         if (step == 0) {
             assert(d.count == 1 && d.rects[0].y == views[0].rect.y + ch);
@@ -436,11 +436,11 @@ static void test_slot_damage(
     /* Unknown history must also clear previously visible pixels on removal. */
     frame.grid_slots = NULL;
     wui_tk_damage_reset(&d);
-    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    wui_tk_gpu_external_damage(&history, &frame, size, &d);
     assert(wui_tk_damage_is_all(&d));
     frame.grid_slot_count = 0u;
     wui_tk_damage_reset(&d);
-    wui_tk_gpu_slot_damage(&history, &frame, size, &d);
+    wui_tk_gpu_external_damage(&history, &frame, size, &d);
     assert(wui_tk_damage_is_all(&d));
     wui_tk_gpu_slot_history_release(&history);
 }
