@@ -425,6 +425,7 @@ fragment FragOut scene_fragment(
 #define GRID_MODE_LINEAR_GRAD 14u
 #define GRID_MODE_RADIAL_GRAD 15u
 
+#define GRID_BLEND_MULTIPLY 3u
 #define GRID_BLEND_NONE 4u
 
 #define GRID_SHAPE_ROUNDED 1u
