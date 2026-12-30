@@ -296,6 +296,26 @@ static void plan_regions(const struct grid_geom *g, const wui_tk_plan_input *in,
         return;
     }
 
+    int32_t n = wui_tk_clamp_i32(ud->count, 0, WUI_TK_DAMAGE_MAX_RECTS);
+    if (wui_tk_rect2i_is_empty(g->grid)) {
+        /* Preserve adjacent bands when clipping UI damage. The public
+         * planner also accepts arbitrary overlapping input rectangles. */
+        for (int32_t i = 0; i < n; ++i) {
+            wui_tk_rect2i q = ud->rects[i];
+            if (!wui_tk_rect2i_clip(&q, wui_tk_rect2i_size(g->canvas))) continue;
+            int32_t j = 0;
+            while (j < out->ui.count && !wui_tk_rect2i_overlaps(q, out->ui.rects[j])) ++j;
+            if (j == out->ui.count) {
+                out->ui.rects[out->ui.count++] = q;
+            } else {
+                wui_tk_damage_add(&out->ui, q);
+            }
+        }
+        out->damage.count = out->ui.count;
+        memcpy(out->damage.rects, out->ui.rects, (size_t)out->ui.count * sizeof(*out->ui.rects));
+        return;
+    }
+
     for (int32_t r = 0; r < g->rows;) {
         if (out->rows[r].op == WUI_TK_PLAN_KEEP) {
             r++;
@@ -310,7 +330,6 @@ static void plan_regions(const struct grid_geom *g, const wui_tk_plan_input *in,
         add_damage(g, &out->damage, band);
         r = end;
     }
-    int32_t n = ud->count < 0 ? 0 : (ud->count > WUI_TK_DAMAGE_MAX_RECTS ? WUI_TK_DAMAGE_MAX_RECTS : ud->count);
     for (int32_t i = 0; i < n; i++) {
         add_region(g, &out->ui, ud->rects[i]);
         add_damage(g, &out->damage, ud->rects[i]);

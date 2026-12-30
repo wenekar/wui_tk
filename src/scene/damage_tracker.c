@@ -162,6 +162,34 @@ static uint32_t damage_op_slot(
     return s;
 }
 
+/* A thin highlight can cross a tall column of changing text. Keep the
+ * exposed end of the highlight separate so the column stays narrow. */
+static bool damage_split_band(wui_tk_damage *out, wui_tk_rect2i ink) {
+    if (out->count >= WUI_TK_DAMAGE_MAX_RECTS) return false;
+    for (int32_t i = 0; i < out->count; ++i) {
+        wui_tk_rect2i r = out->rects[i];
+        if (r.width > ink.width / 2 || r.height / 4 < ink.height ||
+            r.y > ink.y || (int64_t)r.y + r.height < (int64_t)ink.y + ink.height)
+            continue;
+        int64_t right = (int64_t)r.x + r.width;
+        int64_t end = (int64_t)ink.x + ink.width;
+        if (r.x <= ink.x && ink.x <= right && right < end && right <= INT32_MAX) {
+            ink.x = (int32_t)right;
+            ink.width = (int32_t)(end - right);
+        } else if (ink.x < r.x && r.x <= end && end <= right) {
+            ink.width = (int32_t)((int64_t)r.x - ink.x);
+        } else {
+            continue;
+        }
+        for (int32_t j = 0; j < out->count; ++j) {
+            if (j != i && wui_tk_rect2i_overlaps(ink, out->rects[j])) return false;
+        }
+        out->rects[out->count++] = ink;
+        return true;
+    }
+    return false;
+}
+
 /* A short gap between highlighted rows costs less to repaint than a
  * separate clip. Never bridge the gap into another dirty region, since
  * that would widen the entire column to the width of an intersecting row. */
@@ -242,6 +270,17 @@ static bool damage_replacements(
         }
     }
     return true;
+}
+
+/* Add thin horizontal regions after the columns that cross them.
+ * Their extent is often much wider than the content moving below. */
+static inline void damage_queue_ink(wui_tk_damage *out, wui_tk_damage *bands,
+                                    wui_tk_rect2i ink) {
+    if (ink.width >= 256 && ink.width / 16 >= ink.height && ink.height > 0) {
+        wui_tk_damage_add(bands, ink);
+    } else {
+        damage_add_ink(out, ink);
+    }
 }
 
 /* Within a stable tree each scope can compare its own operations. When
@@ -344,19 +383,26 @@ static WUI_TK_DT_COLD void damage_diff_ops(
         len += lo == len;
     }
 
+    wui_tk_damage bands;
+    wui_tk_damage_reset(&bands);
     int32_t keep = len > 0 ? tails[len - 1] : -1;
     for (int32_t j = n - 1; j >= 0; j--) {
         if (j != keep) {
-            damage_add_ink(out, now[new_ids[j]].ink);
+            damage_queue_ink(out, &bands, now[new_ids[j]].ink);
             continue;
         }
         while (--m > match[j]) {
-            damage_add_ink(out, was[old_ids[m]].ink);
+            damage_queue_ink(out, &bands, was[old_ids[m]].ink);
         }
         keep = prev[j];
     }
     while (--m >= 0) {
-        damage_add_ink(out, was[old_ids[m]].ink);
+        damage_queue_ink(out, &bands, was[old_ids[m]].ink);
+    }
+    for (int32_t i = 0; i < bands.count; ++i) {
+        if (!damage_split_band(out, bands.rects[i])) {
+            damage_add_ink(out, bands.rects[i]);
+        }
     }
 }
 

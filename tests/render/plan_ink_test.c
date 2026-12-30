@@ -143,7 +143,29 @@ static void nonfinite_and_shift_vote_guards_test(void) {
     wui_tk_grid_surface_release(&surf);
 }
 
+static void ui_bands_test(void) {
+    wui_tk_damage damage = {
+        .count = 2,
+        .rects = { { -20, 0, 120, 800 }, { 100, 50, 1000, 10 } },
+    };
+    wui_tk_plan_span old_ui = {0};
+    wui_tk_plan_input in = { .canvas = {1000, 800}, .old_ui = &old_ui, .ui_damage = &damage };
+    wui_tk_plan_output out = {0};
+    wui_tk_grid_plan_frame(&in, &out);
+    assert(out.ui.count == 2 && out.damage.count == 2);
+    assert(wui_tk_rect2i_eq(out.ui.rects[0], wui_tk_rect2i_make(0, 0, 100, 800)));
+    assert(wui_tk_rect2i_eq(out.ui.rects[1], wui_tk_rect2i_make(100, 50, 900, 10)));
+    assert(!wui_tk_damage_intersects(&out.damage, wui_tk_rect2i_make(100, 60, 900, 740)));
+
+    /* Overlapping input requires a single paint for each pixel. */
+    damage.rects[1].x = 99;
+    wui_tk_grid_plan_frame(&in, &out);
+    assert(out.ui.count == 1 && out.damage.count == 1);
+    assert(wui_tk_rect2i_eq(out.ui.rects[0], wui_tk_rect2i_make(0, 0, 1000, 800)));
+}
+
 int main(void) {
+    ui_bands_test();
     image_op_makes_ink_test();
     blend_rect_and_clip_ink_test();
     text_run_ink_test();

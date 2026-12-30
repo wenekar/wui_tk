@@ -1130,6 +1130,36 @@ static void scene_damage_columns_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+static void scene_damage_highlight_test(void) {
+    static int owner;
+    wui_tk_scene scene = {0};
+    for (int x = 0; x <= 900; x += 900) {
+        wui_tk_damage_tracker tracker = {0};
+        for (int frame = 0; frame < 3; ++frame) {
+            assert(wui_tk_scene_reset(&scene, (wui_tk_rect2f){0}) == WUI_TK_OK);
+            assert(wui_tk_scene_begin_node(&scene, &owner, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+            if (frame == 1) {
+                for (int row = 0; row < 40; ++row) {
+                    assert(wui_tk_scene_add_rect_px(
+                        &scene, r_at(x, row * 20, 100, 20), argb(0xFF333333u)) == WUI_TK_OK);
+                }
+                assert(wui_tk_scene_add_rect_px(
+                    &scene, r_at(0, 100, 1000, 20), argb(0x80555555u)) == WUI_TK_OK);
+            }
+            assert(wui_tk_scene_end_scope(&scene) == WUI_TK_OK);
+            wui_tk_damage d;
+            wui_tk_damage_track(&tracker, &scene, &d);
+            if (!frame) continue;
+            assert(!wui_tk_damage_is_all(&d) && d.count == 2);
+            assert(!wui_tk_rect2i_overlaps(d.rects[0], d.rects[1]));
+            assert(damage_covers(&d, r_at(x, 0, 100, 800)));
+            assert(damage_covers(&d, r_at(x ? 0 : 100, 100, 900, 20)));
+        }
+        wui_tk_damage_tracker_destroy(&tracker);
+    }
+    wui_tk_scene_destroy(&scene);
+}
+
 static void scene_damage_shifted_rows_test(void) {
     wui_tk_scene s = {0};
     wui_tk_damage_tracker t = {0};
@@ -1197,6 +1227,7 @@ int main(void) {
     scene_damage_reordered_groups_test();
     scene_damage_many_scopes_test();
     scene_damage_columns_test();
+    scene_damage_highlight_test();
     scene_damage_shifted_rows_test();
     scene_damage_op_diff_test();
     scene_damage_op_diff_random_test();
