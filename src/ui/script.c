@@ -5,6 +5,9 @@
 #    define _POSIX_C_SOURCE 200809L
 #  endif
 #  include <regex.h>
+#else
+#  define PCRE2_CODE_UNIT_WIDTH 8
+#  include <pcre2.h>
 #endif
 
 #include "wui_tk/script.h"
@@ -84,6 +87,17 @@ static bool script_regex_to_ere(wui_tk_str pat, char **out_ere) {
     *out_ere = buf;
     return true;
 }
+#else
+/* Windows has no POSIX regex API. PCRE2 accepts the replay syntax directly. */
+static pcre2_code *script_compile_regex(wui_tk_str pat, char *error, size_t cap) {
+    int code;
+    PCRE2_SIZE offset;
+    pcre2_code *rx = pcre2_compile((PCRE2_SPTR)pat.data, pat.len, 0, &code, &offset, NULL);
+    if (!rx && error && pcre2_get_error_message(code, (PCRE2_UCHAR *)error, cap) < 0) {
+        snprintf(error, cap, "invalid pattern at byte %zu", (size_t)offset);
+    }
+    return rx;
+}
 #endif
 
 static bool script_validate_regex(wui_tk_str pat, char *err_buf, size_t err_cap) {
@@ -108,40 +122,9 @@ static bool script_validate_regex(wui_tk_str pat, char *err_buf, size_t err_cap)
     regfree(&rx);
     return true;
 #else
-    int depth = 0;
-    bool in_cls = false;
-    for (size_t i = 0u; i < pat.len; i++) {
-        char c = pat.data[i];
-        if (c == '\\') {
-            if (i + 1u >= pat.len) {
-                snprintf(err_buf, err_cap, "trailing backslash");
-                return false;
-            }
-            i++;
-            continue;
-        }
-        if (in_cls) {
-            if (c == ']') in_cls = false;
-            continue;
-        }
-        if (c == '[') in_cls = true;
-        else if (c == '(') depth++;
-        else if (c == ')') {
-            depth--;
-            if (depth < 0) {
-                snprintf(err_buf, err_cap, "unmatched ')'");
-                return false;
-            }
-        }
-    }
-    if (in_cls) {
-        snprintf(err_buf, err_cap, "unterminated '['");
-        return false;
-    }
-    if (depth != 0) {
-        snprintf(err_buf, err_cap, "unterminated '('");
-        return false;
-    }
+    pcre2_code *rx = script_compile_regex(pat, err_buf, err_cap);
+    if (!rx) return false;
+    pcre2_code_free(rx);
     return true;
 #endif
 }
@@ -165,13 +148,13 @@ static bool script_regex_search(wui_tk_str pat, const char *line) {
     regfree(&rx);
     return matched == 0;
 #else
-    /* Windows lacks POSIX <regex.h>, so fall back to literal substring matching. */
-    size_t ll = strlen(line);
-    if (ll < pat.len) return false;
-    for (size_t i = 0u; i + pat.len <= ll; i++) {
-        if (memcmp(line + i, pat.data, pat.len) == 0) return true;
-    }
-    return false;
+    pcre2_code *rx = script_compile_regex(pat, NULL, 0);
+    if (!rx) return false;
+    pcre2_match_data *data = pcre2_match_data_create(1, NULL);
+    bool matched = data && pcre2_match(rx, (PCRE2_SPTR)line, strlen(line), 0, 0, data, NULL) >= 0;
+    pcre2_match_data_free(data);
+    pcre2_code_free(rx);
+    return matched;
 #endif
 }
 

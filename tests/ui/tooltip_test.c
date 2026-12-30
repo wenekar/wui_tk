@@ -962,6 +962,8 @@ static void script_test(void) {
     assert(run_script(&f, "hover 20 15\nwait 0.6\nexpect-tooltip ^Save 0.1\n", 1.0, 3.0) ==
            WUI_TK_SCRIPT_DONE);
     assert(shows(&f, "Save the project"));
+    assert(run_script(&f, "expect-tooltip ^S[a-z]+ the (project|file)$ 0.1\n", 3.1, 3.5) ==
+           WUI_TK_SCRIPT_DONE);
     assert(run_script(&f, "hover 300 250\nexpect-tooltip Save 0.3\n", 4.0, 6.0) ==
            WUI_TK_SCRIPT_FAILED);
     assert(!shown(&f));

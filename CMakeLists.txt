@@ -646,6 +646,10 @@ target_include_directories(wui_tk_ui
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 set(WUI_TK_UI_DEPS ${WUI_TK_MATH_LIB})
+if(WIN32)
+    find_package(PCRE2 CONFIG REQUIRED COMPONENTS 8BIT)
+    list(APPEND WUI_TK_UI_DEPS PCRE2::8BIT)
+endif()
 target_link_libraries(wui_tk_ui PUBLIC wui_tk::font wui_tk::scene wui_tk::base ${WUI_TK_UI_DEPS})
 wui_tk_apply_strict_flags(wui_tk_ui)
 

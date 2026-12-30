@@ -3,6 +3,9 @@
 include(CMakeFindDependencyMacro)
 
 find_dependency(Threads)
+if(WIN32)
+    find_dependency(PCRE2 CONFIG COMPONENTS 8BIT)
+endif()
 
 set(_wui_tk_pkg_modules "@WUI_TK_CONFIG_PKG_MODULES@")
 if(_wui_tk_pkg_modules)

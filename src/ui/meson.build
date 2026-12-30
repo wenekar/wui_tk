@@ -111,6 +111,9 @@ ui_sources = files(
 ) + ui_generated_headers
 
 ui_deps = [m_dep]
+if system == 'windows'
+    ui_deps += dependency('libpcre2-8', static: prefer_static)
+endif
 
 wui_tk_ui_lib = static_library(
     'wui_tk_ui',
