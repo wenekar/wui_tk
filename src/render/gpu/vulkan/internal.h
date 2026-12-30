@@ -506,6 +506,7 @@ struct wui_tk_gpu_context {
     bool surface_maint1_khr;
     bool surface_maint1_ext;
     bool maint1;
+    bool prefer_fewer_images;
     bool present_id2;
     bool present_wait2;
     bool timing;

@@ -1730,6 +1730,7 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
         return NULL;
     }
     ctx->next_serial = 1u;
+    ctx->prefer_fewer_images = (cfg.flags & WUI_TK_GPU_FLAG_PREFER_FEWER_IMAGES) != 0u;
 
     const char *vk_soname = NULL;
     if (cfg.vk_get_instance_proc_addr) {

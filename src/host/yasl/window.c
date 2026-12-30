@@ -123,9 +123,6 @@ void wui_tk_yasl_window_native_request_draw(
     }
 }
 
-/* The refresh interval assumed while the platform reports none. */
-#define WINDOW_DEFAULT_REFRESH_NS UINT64_C(16666667)
-
 static uint64_t window_frame_interval_ns(const wui_tk_yasl_window *w)
 {
     return w->surface ? yasl_surface_frame_interval_ns(w->surface) : 0;
@@ -277,19 +274,26 @@ static void window_schedule_native_draw(
     if (n->needs_draw) {
         return;
     }
-    if (w->frame_timer) {
-        if (!w->input_since_frame) {
-            return;
-        }
-        /* Input arrived while a continuous frame waited; cancel the timer and
-         * start an on-demand frame at once. */
-        wui_tk_yasl_window_frame_timer_stop(w);
+    if (w->frame_timer && !w->input_since_frame) {
+        return;
     }
     uint64_t now = wui_tk_time_now_ns();
     uint64_t interval = window_frame_interval_ns(w);
-    uint64_t period = interval ? interval : WINDOW_DEFAULT_REFRESH_NS;
-    bool continuous = !w->input_since_frame && w->frame_start_ns &&
-                      now - w->frame_start_ns <= 2 * period;
+    uint64_t period = interval ? interval : WUI_TK_HOST_DEFAULT_REFRESH_NS;
+    bool continuous = w->frame_start_ns && now - w->frame_start_ns <= 2 * period;
+    if (w->input_since_frame) {
+        /* FIFO cannot replace a queued present. Share an armed timer during
+         * a burst. Allow 1/16 of a refresh for jitter so input at the display
+         * rate (about 1 ms of jitter at 60 Hz) rarely starts a new timer. */
+        continuous = continuous && (w->present_caps & WUI_TK_GPU_PRESENT_CAP_FIFO) &&
+                     (w->frame_timer || now - w->frame_start_ns <= period - period / 16u);
+    }
+    if (w->frame_timer) {
+        if (continuous) {
+            return;
+        }
+        wui_tk_yasl_window_frame_timer_stop(w);
+    }
     wui_tk_host_plan_frame(&w->pacer, now,
                            continuous ? WUI_TK_HOST_FRAME_CONTINUOUS : WUI_TK_HOST_FRAME_ON_DEMAND,
                            w->present_caps, interval, &w->plan);
@@ -320,7 +324,7 @@ bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
     }
     uint64_t now = wui_tk_time_now_ns();
     uint64_t interval = window_frame_interval_ns(w);
-    uint64_t period = interval ? interval : WINDOW_DEFAULT_REFRESH_NS;
+    uint64_t period = interval ? interval : WUI_TK_HOST_DEFAULT_REFRESH_NS;
     /* A window that drew within two refreshes and saw no input since animates
      * or streams output, so its frame starts just in time for its refresh. */
     bool continuous = !w->input_since_frame && !w->motion_since_frame &&

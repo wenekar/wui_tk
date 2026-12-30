@@ -71,6 +71,54 @@ static void test_fifo_latest_ready_plans(void) {
     assert((plan.switchable & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO_LATEST_READY)) == 0u);
 }
 
+static void test_min_image_preference(void) {
+    const uint32_t fifo_pair = WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO) |
+                               WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE);
+    wui_tk_vk_mode_caps caps = {
+        .available = fifo_pair | WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX),
+        .maint1 = true,
+        .min_images = {
+            [WUI_TK_VK_MODE_FIFO] = 3,
+            [WUI_TK_VK_MODE_IMMEDIATE] = 3,
+            [WUI_TK_VK_MODE_MAILBOX] = 4,
+        },
+    };
+    set_all_compatible(&caps, caps.available);
+    wui_tk_vk_mode_plan plan;
+    wui_tk_vk_plan_modes(&caps, false, &plan);
+    assert(plan.create_mode == WUI_TK_VK_MODE_FIFO);
+    assert(plan.untargeted == WUI_TK_VK_MODE_FIFO);
+    assert(plan.targeted == WUI_TK_VK_MODE_COUNT);
+    assert(plan.unpaced == WUI_TK_VK_MODE_IMMEDIATE);
+    assert(plan.switchable == fifo_pair);
+    wui_tk_vk_plan_modes(&caps, true, &plan);
+    assert(plan.create_mode == WUI_TK_VK_MODE_IMMEDIATE);
+    assert(plan.switchable == fifo_pair);
+    caps.targets = true;
+    wui_tk_vk_plan_modes(&caps, false, &plan);
+    assert(plan.targeted == WUI_TK_VK_MODE_FIFO && plan.switchable == fifo_pair);
+    assert(wui_tk_vk_mode_for_present(&plan, false, false, true) == WUI_TK_VK_MODE_IMMEDIATE);
+
+    /* Keep MAILBOX if the other modes cost as much, have unknown limits,
+     * or would require a swapchain rebuild when pacing changes. */
+    caps.min_images[WUI_TK_VK_MODE_IMMEDIATE] = 4;
+    wui_tk_vk_plan_modes(&caps, false, &plan);
+    assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
+    caps.min_images[WUI_TK_VK_MODE_IMMEDIATE] = 0;
+    wui_tk_vk_plan_modes(&caps, false, &plan);
+    assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
+    caps.min_images[WUI_TK_VK_MODE_IMMEDIATE] = 3;
+    caps.compatible[WUI_TK_VK_MODE_IMMEDIATE] &= ~WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO);
+    wui_tk_vk_plan_modes(&caps, false, &plan);
+    assert(plan.untargeted == WUI_TK_VK_MODE_MAILBOX);
+
+    caps.available |= WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO_LATEST_READY);
+    caps.fifo_latest_ready = true;
+    set_all_compatible(&caps, caps.available);
+    wui_tk_vk_plan_modes(&caps, false, &plan);
+    assert(plan.untargeted == WUI_TK_VK_MODE_FIFO_LATEST_READY);
+}
+
 static void test_mesa_wayland_and_x11_plans(void) {
     /* Mesa Wayland: MAILBOX, FIFO, IMMEDIATE all compatible; no FIFO_LATEST_READY. */
     const uint32_t wl_modes = WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO) |
@@ -351,6 +399,7 @@ static void test_scaling_and_deferred_alloc_gating(void) {
 int main(void) {
     test_fifo_latest_ready_plans();
     test_mesa_wayland_and_x11_plans();
+    test_min_image_preference();
     test_without_maintenance1();
     test_mailbox_absent_and_incompatible_sets();
     test_mode_predicates();

@@ -630,6 +630,9 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
             }
 
             out->per_mode_caps[m] = caps2.surfaceCapabilities;
+            if (ctx->prefer_fewer_images) {
+                out->mode_caps.min_images[m] = caps2.surfaceCapabilities.minImageCount;
+            }
             out->per_mode_scaling[m] = (wui_tk_vk_scaling_caps){
                 .supported_scaling = (uint32_t)scaling_caps.supportedPresentScaling,
                 .min_width = scaling_caps.minScaledImageExtent.width,
@@ -927,7 +930,8 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         return true;
     }
 
-    uint32_t min_images = cap_min_images > 3u ? cap_min_images : 3u;
+    uint32_t min_images = cap_min_images > WUI_TK_VK_DEFAULT_IMAGE_COUNT
+        ? cap_min_images : WUI_TK_VK_DEFAULT_IMAGE_COUNT;
     if (cap_max_images > 0u && min_images > cap_max_images) {
         min_images = cap_max_images;
     }

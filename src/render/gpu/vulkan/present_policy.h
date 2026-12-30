@@ -17,6 +17,9 @@ enum {
 
 #define WUI_TK_VK_MODE_BIT(mode) (1u << (mode))
 
+/* Image count requested before applying the surface limits. */
+#define WUI_TK_VK_DEFAULT_IMAGE_COUNT 3u
+
 /* Bit positions match VkPresentStageFlagBitsEXT; verified by static assertions in swapchain.c. */
 #define WUI_TK_VK_STAGE_QUEUE_END  (1u << 0)
 #define WUI_TK_VK_STAGE_DEQUEUED   (1u << 1)
@@ -36,6 +39,9 @@ typedef struct wui_tk_vk_mode_caps {
     uint32_t available;
     /* Compatible mode bitmask for each create mode from surface maintenance1. */
     uint32_t compatible[WUI_TK_VK_MODE_COUNT];
+    /* Per-mode minimums when the caller prefers fewer images. Zero means
+     * the mode has no known cost or the caller kept the default policy. */
+    uint32_t min_images[WUI_TK_VK_MODE_COUNT];
     bool maint1;
     bool fifo_latest_ready;
     /* True when absolute or relative present targets are usable on the surface. */

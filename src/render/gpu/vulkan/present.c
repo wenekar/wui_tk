@@ -492,6 +492,9 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
     wui_tk_vk_timing_refresh_ui_props(target);
 
     uint32_t caps = 0u;
+    if (ctx->prefer_fewer_images && sc->mode_plan.untargeted == WUI_TK_VK_MODE_FIFO) {
+        caps |= WUI_TK_GPU_PRESENT_CAP_FIFO;
+    }
     bool can_target = !unpaced && !transaction &&
                       sc->uses_timing && sc->has_target_domain &&
                       (sc->timing_abs || sc->timing_rel) &&

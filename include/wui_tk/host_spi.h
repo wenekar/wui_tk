@@ -159,6 +159,9 @@ WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_yasl_app_window_ops;
  * (Meson) / wui_tk::app (CMake) target when the SDL3 host backend is enabled. */
 WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops;
 
+/* The host and pacer assume a 60 Hz display until they learn the refresh interval. */
+#define WUI_TK_HOST_DEFAULT_REFRESH_NS UINT64_C(16666667)
+
 /* Frame kind for wui_tk_host_plan_frame(): the first frame after idle, input, or a state
  * change, which starts at once. */
 #define WUI_TK_HOST_FRAME_ON_DEMAND  0u

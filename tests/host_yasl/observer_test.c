@@ -816,6 +816,31 @@ static void test_present_native_gpu_pacing(void)
     assert(f.w->active_plan.target_ns == planned_target);
     assert((f.w->active_plan.flags & WUI_TK_GPU_PRESENT_NEAREST) != 0u);
 
+    /* Input inside the last FIFO refresh shares one timer. A key after a
+     * pause starts an immediate frame even if an old timer is pending. */
+    seed_continuous_report(&f);
+    uint64_t period = yasl_surface_frame_interval_ns(f.surface);
+    if (!period) period = WUI_TK_HOST_DEFAULT_REFRESH_NS;
+    f.w->present_caps |= WUI_TK_GPU_PRESENT_CAP_FIFO;
+    fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer != 0u && !f.w->natives[0].needs_draw);
+    armed_timer = f.w->frame_timer;
+    f.w->frame_start_ns = wui_tk_time_now_ns() - period;
+    fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == armed_timer && !f.w->natives[0].needs_draw);
+    f.w->frame_start_ns = wui_tk_time_now_ns() - 10u * period;
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == 0u && f.w->natives[0].needs_draw);
+    assert(wait_for_frame(loop, f.w, 50) >= 0);
+    f.w->frame_start_ns = wui_tk_time_now_ns() - period;
+    fixture_dispatch(&f, key_event(f.surface, YASL_KEY_PRESS));
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->frame_timer == 0u && f.w->natives[0].needs_draw);
+    assert(wait_for_frame(loop, f.w, 50) >= 0);
+    f.w->present_caps &= ~WUI_TK_GPU_PRESENT_CAP_FIFO;
+
     /* (c) Input + redraw cancels an armed frame_timer and switches to immediate ON_DEMAND. */
     seed_continuous_report(&f);
 

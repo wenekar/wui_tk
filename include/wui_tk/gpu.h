@@ -60,7 +60,10 @@ typedef enum wui_tk_gpu_flag {
     WUI_TK_GPU_FLAG_NONE = 0,
     WUI_TK_GPU_FLAG_DISABLE_GPU = 1 << 0,
     /* Caller enabled VkPhysicalDeviceFeatures::dualSrcBlend on borrowed vk_device. */
-    WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND = 1 << 1
+    WUI_TK_GPU_FLAG_BORROWED_DUAL_SRC_BLEND = 1 << 1,
+    /* Prefer FIFO on Vulkan surfaces where MAILBOX requires extra swapchain
+     * images and the host can still switch to IMMEDIATE for unpaced frames. */
+    WUI_TK_GPU_FLAG_PREFER_FEWER_IMAGES = 1 << 2
 } wui_tk_gpu_flag;
 
 /* GPU context creation descriptor supporting owned or borrowed Vulkan/Metal handles.
@@ -155,6 +158,9 @@ typedef struct wui_tk_glyph_atlas_view {
 /* Capability bit of wui_tk_gpu_present_info.caps: presentation times of the present are not
  * display times, and its reports carry WUI_TK_HOST_PRESENT_ESTIMATED. */
 #define WUI_TK_GPU_PRESENT_CAP_ESTIMATED (1u << 2)
+/* Untargeted synced frames wait in FIFO order. Hosts can coalesce input
+ * before drawing to avoid a queue of obsolete frames. */
+#define WUI_TK_GPU_PRESENT_CAP_FIFO      (1u << 3)
 
 /* Request bit of wui_tk_gpu_present_request.flags: the renderer reports the present exactly
  * once through wui_tk_gpu_present_hook.report. */

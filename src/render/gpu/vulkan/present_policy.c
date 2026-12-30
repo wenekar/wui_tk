@@ -43,6 +43,19 @@ bool wui_tk_vk_mode_is_vsync(uint32_t mode) {
            mode == WUI_TK_VK_MODE_MAILBOX;
 }
 
+static bool fifo_saves_images(const wui_tk_vk_mode_caps *caps) {
+    uint32_t mailbox = caps->min_images[WUI_TK_VK_MODE_MAILBOX];
+    uint32_t fifo = caps->min_images[WUI_TK_VK_MODE_FIFO];
+    uint32_t immediate = caps->min_images[WUI_TK_VK_MODE_IMMEDIATE];
+    /* The swapchain must satisfy the minimum of every switchable mode.
+     * Keep unpaced frames available regardless of the initial pacing. */
+    return mailbox > WUI_TK_VK_DEFAULT_IMAGE_COUNT &&
+           fifo && fifo < mailbox && immediate && immediate < mailbox &&
+           caps->maint1 && (caps->available & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE)) &&
+           (caps->compatible[WUI_TK_VK_MODE_FIFO] & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_IMMEDIATE)) &&
+           (caps->compatible[WUI_TK_VK_MODE_IMMEDIATE] & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO));
+}
+
 void wui_tk_vk_plan_modes(const wui_tk_vk_mode_caps *caps, bool unpaced,
                           wui_tk_vk_mode_plan *aplan) {
     if (!aplan) {
@@ -64,7 +77,7 @@ void wui_tk_vk_plan_modes(const wui_tk_vk_mode_caps *caps, bool unpaced,
     }
 
     bool has_flr = (avail & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_FIFO_LATEST_READY)) != 0u;
-    bool has_mb = (avail & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX)) != 0u;
+    bool has_mb = (avail & WUI_TK_VK_MODE_BIT(WUI_TK_VK_MODE_MAILBOX)) && !fifo_saves_images(caps);
 
     uint32_t want_unpaced = pick_unpaced_mode(avail);
     uint32_t want_untargeted = has_flr ? WUI_TK_VK_MODE_FIFO_LATEST_READY

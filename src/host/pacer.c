@@ -17,7 +17,6 @@ _Static_assert((WUI_TK_PACER_RING & (WUI_TK_PACER_RING - 1u)) == 0u,
 #define NS_PER_MS INT64_C(1000000)
 #define NS_PER_S INT64_C(1000000000)
 
-#define DEFAULT_REFRESH_NS UINT64_C(16666667)
 #define PHASE_MAX_AGE_NS ((uint64_t)(500 * NS_PER_MS))
 #define START_NOW_NS ((uint64_t)NS_PER_MS)
 /* A single stalled frame, such as a debugger stop, must not push targets far ahead, and frames
@@ -392,7 +391,7 @@ void wui_tk_host_plan_frame(wui_tk_host_pacer *pacer, uint64_t now_ns, uint32_t 
         (now_ns > st->phase_ns && now_ns - st->phase_ns > PHASE_MAX_AGE_NS)) {
         uint64_t refresh_ns = st->hint_ns;
         if (refresh_ns == 0u) {
-            refresh_ns = st->refresh_ns != 0u ? st->refresh_ns : DEFAULT_REFRESH_NS;
+            refresh_ns = st->refresh_ns != 0u ? st->refresh_ns : WUI_TK_HOST_DEFAULT_REFRESH_NS;
         }
         uint64_t start_ns = now_ns;
         if (st->last_start_ns != 0u) {
