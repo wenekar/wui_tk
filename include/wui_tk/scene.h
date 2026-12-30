@@ -300,6 +300,13 @@ typedef struct wui_tk_scene_frame {
     int32_t last_key; /* Tail of the open scope's list of operations. */
 } wui_tk_scene_frame;
 
+/* A staircase underline repeats two half periods. Each half divides its
+ * width in pixels into steps that rise or fall by one pixel each. */
+typedef struct wui_tk_scene_wave {
+    int32_t half_period;
+    int32_t steps;
+} wui_tk_scene_wave;
+
 /* Unified logical scene command for CPU/damage painters and GPU scene builders.
  * Zero-initialized {0} represents WUI_TK_OP_NONE. */
 typedef struct wui_tk_scene_op {
@@ -342,10 +349,7 @@ typedef struct wui_tk_scene_op {
         wui_tk_rect2i uv_px;
         wui_tk_grid_text_style grid_text;
         wui_tk_rect2i text_change;
-        struct {
-            int32_t half_period;
-            int32_t steps;
-        } wave;
+        wui_tk_scene_wave wave;
     };
 } wui_tk_scene_op;
 
