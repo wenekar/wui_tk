@@ -124,6 +124,9 @@ struct yasl_surface_options {
      * returns. Waiting, creating and destroying fail with EBUSY. */
     void (*refresh)(yasl_surface *surface);
     struct yasl_gl_options gl;
+    /** Allows yasl_cpu_acquire() to defer copying preserved pixels until the
+     * caller knows which regions it will overwrite. See yasl_cpu_frame.restore. */
+    bool defer_cpu_restore;
 };
 /** The title string is copied. */
 YASL_API yasl_surface *yasl_surface_create(const struct yasl_surface_options *options);
@@ -566,12 +569,24 @@ YASL_API void yasl_loop_unwatch_signals(yasl_loop *loop);
 struct yasl_damage {
     int x, y, width, height;
 };
+/** The surface options and CPU frames support deferred restoration. */
+#define YASL_HAS_DEFER_CPU_RESTORE 1
+
+/** Restores the last committed frame outside count pixel rectangles that the
+ * caller will overwrite completely. Pass NULL or zero to restore every pixel.
+ * The backend can also restore pixels inside the rectangles. */
+typedef void (*yasl_cpu_restore_fn)(yasl_surface *surface, const struct yasl_damage *overwrite,
+                                    int count);
 /** Borrowed premultiplied 0xAARRGGBB CPU framebuffer returned by yasl_cpu_acquire(). */
 struct yasl_cpu_frame {
     uint32_t *pixels;
     int pixel_width, pixel_height;
     int stride_bytes;
-    bool preserved; /**< pixels contains the last committed frame. */
+    bool preserved; /**< pixels contains the last committed frame after any pending restore. */
+    /** Set only on preserved frames when defer_cpu_restore is enabled. When
+     * non-NULL, call once on the acquiring surface before accessing pixels
+     * or committing the frame. Discarding the frame requires no restore. */
+    yasl_cpu_restore_fn restore;
 };
 /** Acquires a writable CPU framebuffer for surface and writes its descriptor to out.
  * The caller must write every pixel before calling yasl_cpu_commit(), or every
@@ -587,7 +602,8 @@ YASL_API int yasl_cpu_acquire(yasl_surface *surface, struct yasl_cpu_frame *out)
  * damage lists count pixel rectangles with nonnegative extents and must cover every
  * pixel that differs from the last committed frame; pass NULL or count 0 for
  * full-surface damage. Returns 0 on success, -EINVAL when no frame is
- * acquired or damage fails validation (discarding the acquired frame), -ENOTCONN
+ * acquired, a restore is pending, or damage fails validation (discarding
+ * the acquired frame), -ENOTCONN
  * when the display is offline, -ESTALE if the surface resized while acquired, or
  * another negative errno on backend failure. A nonzero token asks for one
  * PRESENTED event that carries it: when the call returns 0 the event follows

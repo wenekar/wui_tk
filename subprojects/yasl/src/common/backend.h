@@ -65,6 +65,7 @@ struct yasl_surface {
     bool popup;
     bool text_input_active;
     bool cpu_acquired;
+    bool defer_cpu_restore;
 
     /* Cache line 1: frame pacing state. */
     uint64_t frame_generation;

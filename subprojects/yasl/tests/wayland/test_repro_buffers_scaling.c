@@ -638,7 +638,7 @@ static struct yasl_cpu_frame acquire_checked(yasl_surface *s, bool preserved, co
 {
     struct yasl_cpu_frame f = {0};
     assert(yasl_cpu_acquire(s, &f) == 0);
-    assert(f.preserved == preserved);
+    assert(f.preserved == preserved && !f.restore);
     for (int i = 0; preserved && i < f.pixel_width * f.pixel_height; i++)
         assert(f.pixels[i] == shown[i]);
     return f;
@@ -743,9 +743,67 @@ static int test_preserved_frames(void)
     return 0;
 }
 
+static void test_deferred_restore(void)
+{
+    enum { W = 100, H = 80 };
+    uint32_t shown[W * H];
+    struct mc *mc = mc_start(&(struct mc_config){ .manual_buffer_release = true });
+    assert(mc && mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *s = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "restore", .width = W, .height = H, .type = YASL_SURFACE_CPU,
+        .defer_cpu_restore = true,
+    });
+    assert(s);
+    uint32_t id = mc_surface_id(s);
+    mc_drain_events(NULL, 0, 0);
+    const struct yasl_damage full = { 0, 0, W, H }, band = { 4, 3, 20, 7 };
+    struct yasl_cpu_frame f = acquire_checked(s, false, NULL);
+    uint32_t held = paint_commit(mc, s, id, &f, shown, full, 0xff111111u);
+    assert(yasl_cpu_acquire(s, &f) == 0 && f.preserved && f.restore);
+    yasl_cpu_discard(s);
+    assert(yasl_cpu_acquire(s, &f) == 0 && f.restore);
+    assert(yasl_cpu_commit(s, NULL, 0, 0) == -EINVAL);
+
+    for (int step = 0; step < 4; step++) {
+        assert(yasl_cpu_acquire(s, &f) == 0 && f.preserved && f.restore);
+        if (step == 1) {
+            /* The entire stale band will be overwritten. The previous contents
+             * of this slot identify an unnecessary copy. */
+            f.restore(s, &band, 1);
+            assert(f.pixels[3 * W + 4] == 0xff111111u);
+        } else {
+            /* The gap in the middle must survive even though the two writes
+             * together span the stale band. */
+            const struct yasl_damage writes[] = {
+                { 4, 3, 8, 7 }, { 15, 3, 9, 7 }, { INT32_MIN, 0, INT32_MAX, H },
+            };
+            if (step == 2) f.restore(s, writes, 3);
+            else f.restore(s, NULL, 0);
+            if (step == 2) assert(f.pixels[3 * W + 13] == shown[3 * W + 13]);
+            else assert(!memcmp(f.pixels, shown, sizeof(shown)));
+        }
+        uint32_t next = paint_commit(mc, s, id, &f, shown, band, 0xff222222u + (uint32_t)step);
+        assert(next != held && mc_send_buffer_release(mc, held));
+        assert(mc_display_roundtrip(s) == 0);
+        held = next;
+    }
+    assert(yasl_cpu_acquire(s, &f) == 0 && f.restore);
+    f.restore(s, &full, 1);
+    memset(f.pixels, 0, sizeof(shown));
+    yasl_cpu_discard(s);
+    assert(yasl_cpu_acquire(s, &f) == 0 && f.restore);
+    f.restore(s, NULL, 0);
+    assert(!memcmp(f.pixels, shown, sizeof(shown)));
+    yasl_cpu_discard(s);
+    assert(mc_protocol_errors(mc) == 0);
+    assert(yasl_surface_destroy(s) == 0 && yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
     int total_failures = 0;
+    test_deferred_restore();
     total_failures += test_preserved_frames();
     total_failures += test_opaque_format();
     total_failures += test_finding_1();

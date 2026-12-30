@@ -203,8 +203,10 @@ struct yasl_private_framebuffer {
     struct yasl_private_vector2i size;
     /** Row stride in bytes. */
     int stride_bytes;
-    /** True when pixels still hold the immediately preceding presented frame at this size. */
+    /** True when pixels hold the last committed frame at this size after any restore. */
     bool preserved;
+    /** A pending restore clears this field before the caller can commit. */
+    yasl_cpu_restore_fn restore;
 };
 
 /* Drag and Drop */

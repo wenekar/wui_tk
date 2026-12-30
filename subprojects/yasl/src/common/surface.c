@@ -391,6 +391,7 @@ yasl_surface *yasl_surface_create(const struct yasl_surface_options *o)
     }
     register_surface(s, flags, NULL, o->userdata);
     s->refresh = o->refresh;
+    s->defer_cpu_restore = o->defer_cpu_restore;
     return s;
 }
 int yasl_surface_destroy(yasl_surface *s)
@@ -1368,6 +1369,7 @@ int yasl_cpu_acquire(yasl_surface *s, struct yasl_cpu_frame *out)
         .pixel_height = fb.size.y,
         .stride_bytes = fb.stride_bytes ? fb.stride_bytes : fb.size.x * (int)sizeof(uint32_t),
         .preserved = fb.preserved,
+        .restore = fb.restore,
     };
     return 0;
 }
@@ -1377,6 +1379,10 @@ int yasl_cpu_commit(yasl_surface *s, const struct yasl_damage *damage, int count
         return -errno;
     if (!s->cpu_acquired)
         return yasl_public_error(EINVAL);
+    if (s->cpu_frame.restore) {
+        cpu_discard_locked(s);
+        return yasl_public_error(EINVAL);
+    }
     if (atomic_load(&display->offline)) {
         cpu_discard_locked(s);
         return yasl_public_error(ENOTCONN);

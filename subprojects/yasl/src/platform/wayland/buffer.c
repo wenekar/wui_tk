@@ -446,24 +446,50 @@ static void copy_rect(struct buffer *dst, const struct buffer *src, struct yasl_
         memcpy(dst->pixels + at, src->pixels + at, (size_t)r.width * sizeof(uint32_t));
 }
 
-/* Copies the regions that buffer idx lacks from the shown buffer, so the caller can draw only
- * what changed. Returns false if the buffer does not contain the last committed frame. */
-static bool buffer_sync(struct wayland_surface *w, int idx)
+static bool can_restore(struct wayland_surface *w, const struct buffer *b)
 {
-    struct buffer *b = &w->buffers[idx];
     const struct buffer *shown = &w->buffers[w->shown];
     if (!w->has_shown || w->parent || shown->stale.n != 0 || !shown->pixels ||
         shown->width != b->width || shown->height != b->height || shown->format != b->format)
         return false;
-    if (damage_is_large(w, &b->stale)) {
+    if (!w->base.defer_cpu_restore && damage_is_large(w, &b->stale)) {
         /* A caller that redraws most of the surface at each frame gains nothing from this copy. */
         if (w->sync_skip > 0) { w->sync_skip--; return false; }
         w->synced_large = true;
     }
-    if (b->stale.n < 0)
-        copy_rect(b, shown, (struct yasl_private_rect2i){ 0, 0, b->width, b->height });
-    for (int i = 0; i < b->stale.n; i++) copy_rect(b, shown, b->stale.rects[i]);
     return true;
+}
+
+static void restore_pixels(struct wayland_surface *w, const struct yasl_damage *overwrite, int count)
+{
+    struct buffer *b = &w->buffers[w->cur];
+    const struct buffer *shown = &w->buffers[w->shown];
+    int n = b->stale.n < 0 ? 1 : b->stale.n;
+    for (int i = 0; i < n; i++) {
+        struct yasl_private_rect2i r = b->stale.n < 0
+            ? (struct yasl_private_rect2i){ 0, 0, b->width, b->height } : b->stale.rects[i];
+        /* A bounding box around multiple writes could hide a gap between them. */
+        bool covered = false;
+        for (int j = 0; j < count; j++) {
+            const struct yasl_damage *p = &overwrite[j];
+            if (p->x <= r.x && p->y <= r.y &&
+                (int64_t)p->x + p->width >= r.x + r.width &&
+                (int64_t)p->y + p->height >= r.y + r.height) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) copy_rect(b, shown, r);
+    }
+}
+
+static void restore_frame(yasl_surface *s, const struct yasl_damage *overwrite, int count)
+{
+    if (!s || s->cpu_frame.restore != restore_frame) return;
+    struct wayland_surface *w = (struct wayland_surface *)s;
+    restore_pixels(w, overwrite, overwrite ? count : 0);
+    w->buffers[w->cur].stale.n = -1;
+    s->cpu_frame.restore = NULL;
 }
 
 /* Records damage of the frame in buffer cur for the buffers that lack it, and skips more large
@@ -530,14 +556,19 @@ bool wayland_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_fra
     w->cur = idx; w->want_draw = false;
     if (w->parent) memset(b->pixels, 0, (size_t)w->width * (size_t)w->height * sizeof(uint32_t));
     w->synced_large = false;
-    bool preserved = buffer_sync(w, idx);
-    /* The caller can write any pixel from now on, and a discard keeps those writes. */
-    b->stale.n = -1;
+    bool preserved = can_restore(w, b);
+    bool defer = preserved && b->stale.n != 0 && s->defer_cpu_restore;
+    if (!defer) {
+        if (preserved) restore_pixels(w, NULL, 0);
+        /* The caller can write any pixel after restoration, even on a discarded frame. */
+        b->stale.n = -1;
+    }
     w->direct_acquired = true;
     *out = (struct yasl_private_framebuffer){
         .generation = yasl_private_frame_begin(&w->base), .pixels = b->pixels,
         .size = { .x = w->width, .y = w->height }, .stride_bytes = w->width * (int)sizeof(uint32_t),
         .preserved = preserved,
+        .restore = defer ? restore_frame : NULL,
     };
     return true;
 }
