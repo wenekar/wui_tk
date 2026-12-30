@@ -3864,6 +3864,39 @@ static inline uint32_t px_premul_rgba8(const uint8_t *p, unsigned opacity) {
     return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
+#if defined(WUI_TK_KERNEL_X86)
+/* Returns the number of complete rows painted before a background change. The
+ * clip can end at the last texel or pixel, so mask both loads and the store. */
+WUI_TK_TARGET_AVX512
+static int px_alpha_rows_avx512(
+    uint32_t *dst, size_t dst_stride, const uint8_t *cov, size_t cov_stride, int width, int height,
+    struct px_text_lut_cache *cache, uint32_t fg) {
+    uint32_t bg = dst[0];
+    const uint32_t *lut = NULL;
+    __mmask16 lanes = (__mmask16)((1u << width) - 1u);
+    __m512i background = _mm512_set1_epi32((int)bg);
+    for (int y = 0; y < height; ++y) {
+        uint32_t *row = dst + (size_t)y * dst_stride;
+        __m512i old = _mm512_maskz_loadu_epi32(lanes, row);
+        if (_mm512_mask_cmpneq_epi32_mask(lanes, old, background)) {
+            return y;
+        }
+        if (y == 0) {
+            lut = px_lut_lookup_alpha(cache, fg, bg);
+            if (!lut) {
+                return 0;
+            }
+        }
+        const uint8_t *src = cov + (size_t)y * cov_stride;
+        __m128i mask = _mm_maskz_loadu_epi8(lanes, src);
+        __m512i index = _mm512_cvtepu8_epi32(mask);
+        __m512i pixels = _mm512_i32gather_epi32(index, lut, 4);
+        _mm512_mask_storeu_epi32(row, lanes, pixels);
+    }
+    return height;
+}
+#endif
+
 /* Blends the rows of a glyph bitmap from the role-based glyph atlas onto px with its top-left
  * corner at (gx, gy), clipped to clip. An R8 bitmap is coverage of fg; a subpixel bitmap holds
  * [R, G, B, luma] per texel in the RGBA8 plane, whose luma byte the per-channel kernels drop;
@@ -3892,6 +3925,18 @@ static void px_blit_atlas_glyph(
     const uint32_t fg_opaque = fg | 0xFF000000u;
     const bool color = (g->flags & WUI_TK_GLYPH_COLOR) != 0u && atlas->rgba8_pixels;
     const bool subpx = !color && (g->flags & WUI_TK_GLYPH_SUBPX) != 0u && atlas->rgba8_pixels;
+#if defined(WUI_TK_KERNEL_X86)
+    if (!color && !subpx && opacity == 255u && n <= 16 && k->isa == WUI_TK_ISA_AVX512) {
+        uint32_t *dst = px + (size_t)y0 * (size_t)stride + (size_t)x0;
+        size_t start = (size_t)g->atlas_y + (size_t)(y0 - gy);
+        const uint8_t *src = atlas->r8_pixels + start * atlas->r8_stride + col;
+        y0 += px_alpha_rows_avx512(dst, (size_t)stride, src, atlas->r8_stride,
+                                    n, (int)(y1 - y0), lut_cache, fg_opaque);
+        if (y0 == y1) {
+            return;
+        }
+    }
+#endif
     const uint32_t *lut = (!color && !subpx && lut_cache->alpha_lut &&
                            lut_cache->alpha_fg == fg_opaque)
         ? lut_cache->alpha_lut

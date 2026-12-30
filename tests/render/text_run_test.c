@@ -457,18 +457,20 @@ static int case_dpr(void) {
 }
 
 /* Packs a synthetic w x h bitmap into the atlas of sys and points every visible baked glyph of
- * every role chain at it, as a color bitmap (straight-alpha RGBA8) or a subpixel bitmap
- * ([R, G, B, luma]). Returns the atlas rectangle. */
-static wui_tk_rect2i inject_glyph(wui_tk_font_system *sys, bool color, uint32_t w, uint32_t h,
+ * every role chain at it. Grayscale bitmaps use the alpha byte of each RGBA texel.
+ * Returns the atlas rectangle. */
+static wui_tk_rect2i inject_glyph(wui_tk_font_system *sys, uint16_t kind, uint32_t w, uint32_t h,
                                   const uint8_t *rgba) {
     wui_tk_raster_bitmap bm = {0};
-    assert(wui_tk_raster_bitmap_alloc(&bm, w, h, true));
+    assert(wui_tk_raster_bitmap_alloc(&bm, w, h, kind != 0u));
     for (uint32_t i = 0u; i < w * h; i++) {
         bm.alpha[i] = rgba[4u * i + 3u];
     }
-    memcpy(bm.rgba8, rgba, (size_t)w * h * 4u);
-    bm.is_color = color;
-    bm.is_subpx = !color;
+    if (kind) {
+        memcpy(bm.rgba8, rgba, (size_t)w * h * 4u);
+    }
+    bm.is_color = kind == WUI_TK_GLYPH_COLOR;
+    bm.is_subpx = kind == WUI_TK_GLYPH_SUBPX;
     int16_t ax = 0;
     int16_t ay = 0;
     wui_tk_font_mutex_lock(&sys->mutex);
@@ -483,8 +485,7 @@ static wui_tk_rect2i inject_glyph(wui_tk_font_system *sys, bool color, uint32_t 
                 if (!g->occupied || (g->shaped.flags & WUI_TK_GLYPH_VISIBLE) == 0u) {
                     continue;
                 }
-                g->shaped.flags = (uint16_t)(WUI_TK_GLYPH_VISIBLE |
-                                             (color ? WUI_TK_GLYPH_COLOR : WUI_TK_GLYPH_SUBPX));
+                g->shaped.flags = (uint16_t)(WUI_TK_GLYPH_VISIBLE | kind);
                 g->shaped.atlas_x = ax;
                 g->shaped.atlas_y = ay;
                 g->shaped.atlas_width = (uint16_t)w;
@@ -545,7 +546,8 @@ static wui_tk_font_session *pair_session(const wui_tk_scene *scene, const uint8_
     static uint32_t px[CANVAS_W * CANVAS_H];
     wui_tk_font_session *s = new_session(1.0f, WUI_TK_FONT_AA_GRAYSCALE);
     render_cpu(s, scene, px);
-    *arect = inject_glyph(wui_tk_font_shared_system_peek(s), true, PAIR_W, PAIR_H, rgba);
+    *arect = inject_glyph(wui_tk_font_shared_system_peek(s), WUI_TK_GLYPH_COLOR,
+                          PAIR_W, PAIR_H, rgba);
     assert(wui_tk_font_get_epoch(s, aepoch) == WUI_TK_OK);
     return s;
 }
@@ -570,6 +572,36 @@ static void expect_staged_pair(const struct wui_tk_gpu_build *b, const uint8_t *
 }
 #endif
 
+static void check_gray_rows(wui_tk_font_session *s, const wui_tk_scene *scene, uint32_t *px) {
+    enum { W = 18, H = 6 };
+    uint8_t bitmap[W * H * 4] = {0};
+    for (int i = 0; i < W * H; i++) {
+        bitmap[4 * i + 3] = (uint8_t)(i * 37);
+    }
+    inject_glyph(wui_tk_font_shared_system_peek(s), 0, W, H, bitmap);
+    const wui_tk_vec2i o = first_glyph_origin(s, scene);
+    const uint32_t other = 0xFF395472u;
+    for (int w = 1; w < W; w++) {
+        wui_tk_rect2i clip = wui_tk_rect2i_make(o.x + 1, o.y + 1, w, H - 1);
+        for (int mark = 1; mark <= w; mark++) {
+            fill(px, (size_t)CANVAS_W * CANVAS_H, BG);
+            px[(o.y + 3) * CANVAS_W + o.x + mark] = other;
+            fill(px + (o.y + 4) * CANVAS_W + o.x + 1, (size_t)w, other);
+            wui_tk_render_scene_cpu_clipped(scene, s, NULL, px, CANVAS_W, CANVAS_H, CANVAS_W, clip);
+            for (int y = 0; y <= H; y++) {
+                for (int x = 0; x <= W; x++) {
+                    uint32_t want = BG;
+                    if (y > 0 && y < H && x > 0 && x <= w) {
+                        uint32_t bg = (y == 3 && x == mark) || y == 4 ? other : BG;
+                        want = wui_tk_blend_px(FG, bg, bitmap[4 * (y * W + x) + 3]);
+                    }
+                    assert(px_at(px, o.x + x, o.y + y) == want);
+                }
+            }
+        }
+    }
+}
+
 static int case_color_lcd(void) {
     static uint32_t px[CANVAS_W * CANVAS_H];
     enum { GW = 6, GH = 4 };
@@ -581,7 +613,9 @@ static int case_color_lcd(void) {
                                         WUI_TK_LIT("H"), &st) == WUI_TK_OK);
     render_cpu(s, &scene, px);
 
-    /* Color: straight-alpha texels compose premultiplied; an opaque texel shows its color. */
+    check_gray_rows(s, &scene, px);
+
+    /* An opaque color texel preserves its color during composition. */
     uint8_t color[GW * GH * 4];
     for (int i = 0; i < GW * GH; i++) {
         uint8_t a = (i % 3 == 0) ? 255u : (i % 3 == 1) ? 128u : 0u;
@@ -590,7 +624,7 @@ static int case_color_lcd(void) {
         color[4 * i + 2] = (uint8_t)(17 * (i % 7));
         color[4 * i + 3] = a;
     }
-    inject_glyph(sys, true, GW, GH, color);
+    inject_glyph(sys, WUI_TK_GLYPH_COLOR, GW, GH, color);
     render_cpu(s, &scene, px);
     wui_tk_vec2i o = first_glyph_origin(s, &scene);
     for (int y = 0; y < GH; y++) {
@@ -638,7 +672,7 @@ static int case_color_lcd(void) {
         lcd[4 * i + 2] = red ? 0u : 255u;
         lcd[4 * i + 3] = 0u;
     }
-    inject_glyph(sys, false, GW, GH, lcd);
+    inject_glyph(sys, WUI_TK_GLYPH_SUBPX, GW, GH, lcd);
     render_cpu(s, &scene, px);
     o = first_glyph_origin(s, &scene);
     for (int y = 0; y < GH; y++) {
@@ -1334,7 +1368,7 @@ static int case_gpu_build(void) {
             force_reclaim(rs);
         }
         render_cpu(rs, &one, px);
-        reclaimed[k] = inject_glyph(rsys, true, PAIR_W, PAIR_H, bitmaps[k]);
+        reclaimed[k] = inject_glyph(rsys, WUI_TK_GLYPH_COLOR, PAIR_W, PAIR_H, bitmaps[k]);
         assert(wui_tk_gpu_build_frame(&b, &rframe, wui_tk_vec2i_make(CANVAS_W, CANVAS_H)));
         assert(b.atlas.n_uploads == 1u && b.streams[WUI_TK_GPU_ST_UI].n == 1u);
         expect_staged_pair(&b, bitmaps[k]);
@@ -1490,7 +1524,8 @@ static int case_vulkan_parity(void) {
         assert(wui_tk_scene_add_text_run_px(&one, wui_tk_rect2i_make(30, 30, 100, 30),
                                             WUI_TK_LIT("HH"), &ost) == WUI_TK_OK);
         render_cpu(s, &one, cpu);
-        inject_glyph(sys, k == 0, GW, GH, k == 0 ? color : lcd);
+        inject_glyph(sys, k == 0 ? WUI_TK_GLYPH_COLOR : WUI_TK_GLYPH_SUBPX,
+                     GW, GH, k == 0 ? color : lcd);
         render_cpu(s, &one, cpu);
         const wui_tk_gpu_grid_frame f = { .fonts = s, .ui = &one, .base = BG };
         assert(wui_tk_gpu_grid_render_offscreen(ctx, &f, wui_tk_vec2i_make(CANVAS_W, CANVAS_H),
@@ -1527,7 +1562,8 @@ static int case_vulkan_parity(void) {
         wui_tk_render_scene_cpu_clipped(&one, s, NULL, cpu, CANVAS_W, CANVAS_H, CANVAS_W,
                                         whole_canvas());
         const uint8_t *texels = k == 0 ? color : lcd;
-        inject_glyph(sys, k == 0, GW, GH, texels);
+        inject_glyph(sys, k == 0 ? WUI_TK_GLYPH_COLOR : WUI_TK_GLYPH_SUBPX,
+                     GW, GH, texels);
         fill(cpu, (size_t)CANVAS_W * CANVAS_H, mid_bg);
         wui_tk_render_scene_cpu_clipped(&one, s, NULL, cpu, CANVAS_W, CANVAS_H, CANVAS_W,
                                         whole_canvas());
@@ -1628,7 +1664,7 @@ static int case_vulkan_parity(void) {
             force_reclaim(rs);
         }
         render_cpu(rs, &one, cpu);
-        reclaimed[k] = inject_glyph(rsys, true, PAIR_W, PAIR_H, bitmaps[k]);
+        reclaimed[k] = inject_glyph(rsys, WUI_TK_GLYPH_COLOR, PAIR_W, PAIR_H, bitmaps[k]);
         render_cpu(rs, &one, cpu);
         assert(!wui_tk_rect2i_is_empty(ink_box(cpu, whole_canvas(), BG)));
         const wui_tk_gpu_grid_frame f = { .fonts = rs, .ui = &one, .base = BG };
