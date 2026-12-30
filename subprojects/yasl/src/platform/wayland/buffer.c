@@ -394,10 +394,10 @@ void surface_time_commit(struct wayland_surface *w)
             (uint32_t)(sec >> 32), (uint32_t)sec, (uint32_t)(target % 1000000000ull));
 }
 
-static void commit_buffer(struct wayland_surface *w, int idx)
+static void commit_buffer(struct wayland_surface *w, int idx,
+                          const struct yasl_private_damage_list *d)
 {
     wl_surface_attach(w->surface, w->buffers[idx].proxy, 0, 0);
-    const struct yasl_private_damage_list *d = &w->damage;
     if (wl_proxy_get_version((struct wl_proxy *)w->surface) < WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION)
         wl_surface_damage(w->surface, 0, 0, INT32_MAX, INT32_MAX);
     else if (d->n < 0 || !w->buffers[idx].presented)
@@ -472,8 +472,10 @@ static void buffers_note_commit(struct wayland_surface *w, const struct yasl_pri
 {
     for (int i = 0; i < NBUF; i++) {
         struct buffer *b = &w->buffers[i];
-        if (i == w->cur) b->stale = (struct yasl_private_damage_list){0};
-        else if (damage->n != 0)
+        if (i == w->cur) {
+            b->stale.n = 0;
+            b->stale.merged = false;
+        } else if (damage->n != 0)
             yasl_private_damage_union(&b->stale, damage->n < 0 ? NULL : damage->rects, damage->n);
     }
     if (!damage_is_large(w, damage)) {
@@ -487,12 +489,8 @@ static void buffers_note_commit(struct wayland_surface *w, const struct yasl_pri
 
 static bool submit_current_buffer(struct wayland_surface *w, const struct yasl_private_damage_list *damage)
 {
-    w->damage.n = damage->n;
-    w->damage.bounds = damage->bounds;
-    if (damage->n > 0)
-        memcpy(w->damage.rects, damage->rects, (size_t)damage->n * sizeof(damage->rects[0]));
     if (!wayland_surface_arm_frame(w)) { surface_fail(w); return false; }
-    commit_buffer(w, w->cur);
+    commit_buffer(w, w->cur, damage);
     buffers_note_commit(w, damage);
     w->shown = w->cur;
     w->has_shown = true;
@@ -531,7 +529,6 @@ bool wayland_surface_cpu_acquire(struct yasl_surface *s, struct yasl_private_fra
         w->has_shown = false;
     w->cur = idx; w->want_draw = false;
     if (w->parent) memset(b->pixels, 0, (size_t)w->width * (size_t)w->height * sizeof(uint32_t));
-    w->damage = (struct yasl_private_damage_list){0};
     w->synced_large = false;
     bool preserved = buffer_sync(w, idx);
     /* The caller can write any pixel from now on, and a discard keeps those writes. */

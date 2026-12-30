@@ -498,7 +498,6 @@ struct wayland_surface {
     uint32_t pending_scale_120;
     uint32_t pending_serial;
     uint32_t popup_pending_token;
-    struct yasl_private_damage_list damage;
     /* Acquires left that skip a large copy, and the length of the last such run. */
     uint8_t sync_skip, sync_backoff;
 
