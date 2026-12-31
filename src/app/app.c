@@ -330,7 +330,11 @@ static const window_candidate window_candidates[] = {
 };
 
 bool wui_tk_app_test_has_gpu_feedback(void) {
+#ifdef WUI_TK_APP_PRESENT_HOOKS
     return g_current_app && (g_current_app->present_caps & WUI_TK_GPU_PRESENT_CAP_FEEDBACK);
+#else
+    return false;
+#endif
 }
 
 static const wui_tk_app_window_ops *g_test_window_ops;
