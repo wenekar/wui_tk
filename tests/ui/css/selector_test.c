@@ -249,8 +249,143 @@ static void test_palette_button_states(void) {
     wui_tk_css_sheet_clear(&sheet);
 }
 
+/* Checks a pair of rules in both source orders, in one sheet and in two appended sheets. */
+static void expect_winner(
+    const char *winner,
+    const char *loser,
+    bool order_matters,
+    const wui_tk_css_element *element,
+    unsigned pseudo,
+    const wui_tk_css_element *ancestors,
+    size_t ancestor_count) {
+    for (int winner_first = 0; winner_first < 2; winner_first++) {
+        char first[128], second[128], both[256];
+        snprintf(first, sizeof(first), "%s { color: %s; }",
+                 winner_first ? winner : loser, winner_first ? "#00aa00" : "#aa0000");
+        snprintf(second, sizeof(second), "%s { color: %s; }",
+                 winner_first ? loser : winner, winner_first ? "#aa0000" : "#00aa00");
+        snprintf(both, sizeof(both), "%s\n%s", first, second);
+        uint32_t expected = order_matters && winner_first ? 0xFFAA0000u : 0xFF00AA00u;
+
+        wui_tk_css_sheet sheet, app;
+        parse_css(&sheet, both);
+        wui_tk_css_style st;
+        wui_tk_css_style_resolve_node(&sheet, element, pseudo, ancestors, ancestor_count, &st);
+        assert_text_color(&st, expected);
+        wui_tk_css_sheet_clear(&sheet);
+
+        parse_css(&sheet, first);
+        parse_css(&app, second);
+        assert(wui_tk_css_sheet_append(&sheet, &app) == WUI_TK_OK);
+        wui_tk_css_style_resolve_node(&sheet, element, pseudo, ancestors, ancestor_count, &st);
+        assert_text_color(&st, expected);
+        wui_tk_css_sheet_clear(&app);
+        wui_tk_css_sheet_clear(&sheet);
+    }
+}
+
+static void test_ancestors_count_toward_specificity(void) {
+    const wui_tk_css_element path[] = {
+        { .class_name = WUI_TK_LIT("window"), .id_name = WUI_TK_LIT("main") },
+        { .class_name = WUI_TK_LIT("toolbar"), .tag_name = WUI_TK_LIT("row") },
+    };
+    const wui_tk_css_element el = {
+        .class_name = WUI_TK_LIT("button active"),
+        .id_name = WUI_TK_LIT("save"),
+        .tag_name = WUI_TK_LIT("button"),
+    };
+    static const struct { const char *winner, *loser; bool order_matters; } cases[] = {
+        { ".toolbar .button", ".button", false },
+        { ".window .toolbar .button", ".toolbar .button", false },
+        { ".window .toolbar .button", ".button.active", false },
+        { ".toolbar .button.active", ".window .toolbar .button", true },
+        { ".toolbar .button", ".button.active", true },
+        { "row .button", ".button", false },
+        { ".button", "row button", false },
+        { ".toolbar button", ".button", false },
+        { "#main .button", ".window .toolbar .button.active", false },
+        { "#save", ".window .toolbar .button.active", false },
+        { "#main #save", "#save", false },
+        { ".toolbar #save", "#save", false },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        expect_winner(cases[i].winner, cases[i].loser, cases[i].order_matters,
+                      &el, WUI_TK_CSS_PSEUDO_NONE, path, 2u);
+    }
+
+    /* A part in :where() matches and does not count. */
+    expect_winner(".button", ":where(.toolbar) .button", true, &el, WUI_TK_CSS_PSEUDO_NONE, path, 2u);
+    expect_winner(".button", ":where(#main) .button", true, &el, WUI_TK_CSS_PSEUDO_NONE, path, 2u);
+    expect_winner(".button", ":where(.button.active)", false, &el, WUI_TK_CSS_PSEUDO_NONE, path, 2u);
+    expect_winner(".window :where(.toolbar) .button", ".button", false,
+                  &el, WUI_TK_CSS_PSEUDO_NONE, path, 2u);
+
+    /* The fast path for an element with one class uses the same order. */
+    const wui_tk_css_element plain = { .class_name = WUI_TK_LIT("button") };
+    expect_winner(".toolbar .button", ".button", false, &plain, WUI_TK_CSS_PSEUDO_NONE, path, 2u);
+
+    /* A pseudo-class does not raise a rule. */
+    expect_winner(".toolbar .button", ".button:hover", false,
+                  &plain, WUI_TK_CSS_PSEUDO_HOVER, path, 2u);
+    expect_winner(".button:hover", ".button", true, &plain, WUI_TK_CSS_PSEUDO_HOVER, path, 2u);
+}
+
+static void test_where_matches_like_its_selector(void) {
+    static const char *const unsupported[] = {
+        ":where(.a, .b) .c { color: #ffffff; }", ":where(.a .b) .c { color: #ffffff; }",
+        ":where(.a:hover) .c { color: #ffffff; }", ":where() .c { color: #ffffff; }",
+        ":where(.a).b .c { color: #ffffff; }",
+    };
+    const wui_tk_css_element panel = { .class_name = WUI_TK_LIT("panel open") };
+    const wui_tk_css_element other = { .class_name = WUI_TK_LIT("panel") };
+    wui_tk_css_sheet sheet;
+    parse_css(&sheet, ":where(.panel.open) .c:hover { color: #123456; }");
+    wui_tk_css_style st = resolve_at(&sheet, "c", WUI_TK_CSS_PSEUDO_HOVER, &panel, 1u);
+    assert_text_color(&st, 0xFF123456u);
+    st = resolve_at(&sheet, "c", WUI_TK_CSS_PSEUDO_NONE, &panel, 1u);
+    assert((st.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) == 0u);
+    st = resolve_at(&sheet, "c", WUI_TK_CSS_PSEUDO_HOVER, &other, 1u);
+    assert((st.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) == 0u);
+    wui_tk_css_sheet_clear(&sheet);
+    for (size_t i = 0u; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+        sheet = (wui_tk_css_sheet){0};
+        (void)wui_tk_css_parse(&sheet, wui_tk_cstr(unsupported[i]));
+        st = resolve_at(&sheet, "c", WUI_TK_CSS_PSEUDO_HOVER, &panel, 1u);
+        assert((st.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR) == 0u);
+        wui_tk_css_sheet_clear(&sheet);
+    }
+}
+
+/* A disabled menu item stays plain when the keyboard selects it or the pointer presses it. */
+static void test_disabled_menu_item_states(void) {
+    static const unsigned states[] = {
+        WUI_TK_CSS_PSEUDO_FOCUS,
+        WUI_TK_CSS_PSEUDO_HOVER | WUI_TK_CSS_PSEUDO_ACTIVE,
+        WUI_TK_CSS_PSEUDO_HOVER | WUI_TK_CSS_PSEUDO_FOCUS,
+    };
+    static const char *const classes[] = { "menu-item disabled", "menu-item submenu disabled" };
+    const wui_tk_css_element list = { .class_name = WUI_TK_LIT("menu-list") };
+    wui_tk_css_sheet sheet = {0};
+    assert(wui_tk_css_init_default(&sheet) == WUI_TK_OK);
+    wui_tk_css_style enabled = resolve_at(&sheet, "menu-item", WUI_TK_CSS_PSEUDO_NONE, &list, 1u);
+    wui_tk_css_style disabled = resolve_at(&sheet, "menu-item disabled", WUI_TK_CSS_PSEUDO_NONE, &list, 1u);
+    uint32_t color = wui_tk_color_to_argb32(disabled.text_color);
+    assert(color != wui_tk_color_to_argb32(enabled.text_color));
+    for (size_t c = 0u; c < sizeof(classes) / sizeof(classes[0]); c++) {
+        for (size_t i = 0u; i < sizeof(states) / sizeof(states[0]); i++) {
+            wui_tk_css_style st = resolve_at(&sheet, classes[c], states[i], &list, 1u);
+            assert_text_color(&st, color);
+            assert(st.bg_color.a == 0u);
+        }
+    }
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 int main(void) {
     test_compound_beats_single_both_orders();
+    test_ancestors_count_toward_specificity();
+    test_where_matches_like_its_selector();
+    test_disabled_menu_item_states();
     test_disabled_checked_pseudo();
     test_combined_radio_states();
     test_focus_visible_pseudo();

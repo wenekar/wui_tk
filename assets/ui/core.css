@@ -73,21 +73,22 @@
 .context-menu { background: var(--surface); border-color: var(--border); border-radius: var(--menu-radius); box-shadow: var(--menu-shadow); }
 .menu-item { color: var(--fg); }
 .menu-item:hover { background: var(--menu-hover-bg); color: var(--menu-hover-fg); }
+.menu-item.submenu { color: var(--fg); }
 .menu-item.disabled { background: transparent; color: var(--disabled-fg); cursor: default; }
 .menu-item:disabled { background: transparent; color: var(--disabled-fg); cursor: default; }
 .menu-item:checked { color: var(--fg); }
-.menu-item.submenu { color: var(--fg); }
 .menu-label:disabled { cursor: default; }
 .menu-shortcut { color: var(--muted); }
 .menu-shortcut:hover, .menu-shortcut:focus { color: var(--shortcut-hover-fg); }
 .menu-separator { background: var(--border); }
+/* A :where() parent adds no weight, so a plain class rule of an app replaces these. */
 .menu-list { flex-direction: column; padding: 4px; }
-.menu-list .menu-item { min-height: 1.25em; padding: 0.15em 0.8em; gap: 2ch; border-radius: 4px; }
-.menu-list .menu-item:focus { background: var(--menu-hover-bg); color: var(--control-hover-fg); }
-.menu-list .menu-item:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
-.menu-list .menu-item:disabled { background: transparent; color: var(--disabled-fg); cursor: default; }
-.menu-list .menu-shortcut { color: var(--muted); }
-.menu-list .menu-separator { height: 1px; margin: 4px 6px; background: var(--border); }
+:where(.menu-list) .menu-item { min-height: 1.25em; padding: 0.15em 0.8em; gap: 2ch; border-radius: 4px; }
+:where(.menu-list) .menu-item:focus { background: var(--menu-hover-bg); color: var(--control-hover-fg); }
+:where(.menu-list) .menu-item:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
+:where(.menu-list) .menu-item:disabled { background: transparent; color: var(--disabled-fg); cursor: default; }
+:where(.menu-list) .menu-shortcut { color: var(--muted); }
+:where(.menu-list) .menu-separator { height: 1px; margin: 4px 6px; background: var(--border); }
 .text-input { background: var(--surface); border-color: var(--border); border-width: 1px; border-radius: 4px; padding: 2px 1ch; min-width: 20ch; cursor: text; }
 .text-input:focus { border-color: var(--accent); }
 .text-input:disabled { opacity: 0.6; cursor: default; }
@@ -126,7 +127,7 @@
 .tab-new:hover { background: var(--tab-hover-bg); color: var(--tab-hover-fg); }
 .tab-new:active { background: var(--control-active-bg); color: var(--control-hover-fg); }
 .command-palette { background: var(--surface); border-color: var(--border); border-width: 1px; border-radius: 6px; }
-.command-palette .text-input { background: transparent; border-width: 0; border-radius: 0; min-width: 0; padding: 6px 0; }
+:where(.command-palette) .text-input { background: transparent; border-width: 0; border-radius: 0; min-width: 0; padding: 6px 0; }
 .palette-empty { color: var(--dim-fg); }
 .tab-preview { width: 400px; padding: 8px; gap: 6px; background: var(--surface); border-color: var(--border); border-width: 1px; border-radius: 8px; box-shadow: 0 6px 18px #00000073; }
 .tab-preview.dragging { width: 280px; }

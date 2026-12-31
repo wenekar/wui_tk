@@ -59,7 +59,8 @@ typedef struct css_sel_part {
     uint16_t length;
     uint16_t class_count;
     uint8_t kind;
-    uint8_t reserved[3];
+    uint8_t no_weight;
+    uint8_t reserved[2];
 } css_sel_part;
 
 typedef struct css_rule {
@@ -1417,6 +1418,26 @@ static bool rule_compile_part(css_rule *r, css_sel_part *part) {
     return true;
 }
 
+/* Handles :where(<compound>), which matches like the selector inside it and does not count
+ * toward specificity. */
+static void part_unwrap_where(const css_rule *r, css_sel_part *part) {
+    static const char open[] = ":where(";
+    const size_t prefix = sizeof(open) - 1u;
+    const char *text = r->selector + part->offset;
+    size_t len = part->length;
+    if (len < prefix + 2u || memcmp(text, open, prefix) != 0 || text[len - 1u] != ')') {
+        return;
+    }
+    for (size_t i = prefix; i + 1u < len; i++) {
+        if (text[i] == '(' || text[i] == ')' || text[i] == ':') {
+            return;
+        }
+    }
+    part->offset += (uint32_t)prefix;
+    part->length = (uint16_t)(len - prefix - 1u);
+    part->no_weight = 1u;
+}
+
 static bool rule_compile_selector(css_rule *r, bool *supported) {
     *supported = true;
     r->part_count = 0u;
@@ -1440,6 +1461,7 @@ static bool rule_compile_selector(css_rule *r, bool *supported) {
     }
     for (uint16_t p = 0u; p < r->part_count; p++) {
         css_sel_part *part = &r->parts[p];
+        part_unwrap_where(r, part);
         const char *text = r->selector + part->offset;
         const char *colon = (const char *)memchr(text, ':', part->length);
         if (!colon) {
@@ -1968,48 +1990,43 @@ static bool sheet_append_rule(
     return true;
 }
 
-static uint32_t rule_tier(const css_rule *r) {
-    if (r->part_count == 0u) {
-        return 0u;
-    }
-    const css_sel_part *last = &r->parts[r->part_count - 1u];
-    if (last->kind == CSS_KEY_ID) {
-        return 2u;
-    }
-    if (last->kind == CSS_KEY_CLASS || last->class_count > 0u) {
-        return 1u;
-    }
-    return 0u;
-}
-
-static uint32_t rule_rank(const css_rule *r) {
-    if (r->part_count == 0u) {
-        return 1u;
-    }
-    const css_sel_part *last = &r->parts[r->part_count - 1u];
-    uint32_t class_cnt = (last->kind == CSS_KEY_CLASS && last->class_count == 0u)
-        ? 1u
-        : (uint32_t)last->class_count;
-    uint32_t tag_weight = (last->kind == CSS_KEY_TAG) ? 1u : 0u;
-    return (class_cnt << 8u) + tag_weight;
-}
-
 static int cmp_u32(uint32_t a, uint32_t b) {
     return (a > b) - (a < b);
 }
 
 typedef struct rule_order {
-    uint32_t tier;
-    uint32_t rank;
+    uint32_t ids;
+    uint32_t classes;
+    uint32_t tags;
     uint32_t pos;
 } rule_order;
+
+/* Counts the names in every part of the selector, as CSS specificity does. Pseudo-classes
+ * do not count, so a later plain rule of an app replaces the state rules of the core sheet. */
+static rule_order rule_order_make(const css_rule *r, uint32_t pos) {
+    rule_order order = { .pos = pos };
+    for (uint16_t i = 0u; i < r->part_count; i++) {
+        const css_sel_part *part = &r->parts[i];
+        if (part->no_weight) {
+            continue;
+        }
+        order.ids += part->kind == CSS_KEY_ID ? 1u : 0u;
+        order.tags += part->kind == CSS_KEY_TAG ? 1u : 0u;
+        order.classes += part->kind == CSS_KEY_CLASS && part->class_count == 0u
+            ? 1u
+            : part->class_count;
+    }
+    return order;
+}
 
 static int cmp_rule_order(const void *pa, const void *pb) {
     const rule_order *a = (const rule_order *)pa;
     const rule_order *b = (const rule_order *)pb;
-    int c = cmp_u32(a->tier, b->tier);
+    int c = cmp_u32(a->ids, b->ids);
     if (c) return c;
-    c = cmp_u32(a->rank, b->rank);
+    c = cmp_u32(a->classes, b->classes);
+    if (c) return c;
+    c = cmp_u32(a->tags, b->tags);
     return c ? c : cmp_u32(a->pos, b->pos);
 }
 
@@ -2026,9 +2043,7 @@ static bool sheet_sort_rules(struct wui_tk_css_sheet_impl *sh) {
         return false;
     }
     for (size_t i = 0u; i < n; i++) {
-        keys[i].tier = rule_tier(&sh->rules[i]);
-        keys[i].rank = rule_rank(&sh->rules[i]);
-        keys[i].pos = (uint32_t)i;
+        keys[i] = rule_order_make(&sh->rules[i], (uint32_t)i);
     }
     qsort(keys, n, sizeof(*keys), cmp_rule_order);
     for (size_t i = 0u; i < n; i++) {
