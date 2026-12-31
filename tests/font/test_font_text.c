@@ -1543,6 +1543,49 @@ static void glyph_advances(wui_tk_font_system *sys, const wui_tk_font_source *sr
     wui_tk_raster_bitmap_destroy(&bm);
 }
 
+/* Returns whether the bitmaps of glyph 'H' at the subpixel phases 0 and 2 hold the same ink. */
+static bool phases_share_ink(wui_tk_font_system *sys, const wui_tk_font_source *src, float size_px, float dpr) {
+    void *face = src->shared_face->be_face;
+    uint32_t glyph = sys->backend->nominal_glyph(face, 'H');
+    assert(glyph != 0u);
+    float scale = size_px * dpr / (float)WUI_TK_FONT_REF_SIZE_PX;
+    wui_tk_raster_bitmap bm[2] = {0};
+    for (uint8_t i = 0u; i < 2u; i++) {
+        assert(sys->backend->rasterize_glyph(sys, face, glyph, scale, scale, dpr, (uint8_t)(i * 2u), 0u, &bm[i]));
+        assert(bm[i].width > 0u && bm[i].height > 0u);
+    }
+    bool same = bm[0].width == bm[1].width && bm[0].height == bm[1].height &&
+                memcmp(bm[0].alpha, bm[1].alpha, (size_t)bm[0].width * bm[0].height) == 0;
+    wui_tk_raster_bitmap_destroy(&bm[0]);
+    wui_tk_raster_bitmap_destroy(&bm[1]);
+    return same;
+}
+
+/* At 1x, Core Text puts the stems of a glyph at the same place within a device pixel for
+ * every subpixel phase, unless hinting is off. */
+static void test_core_text_stems(void) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_system *sys = wui_tk_font_shared_system(s);
+    assert(sys != NULL);
+    if (strcmp(sys->backend->name, "coretext") != 0) {
+        wui_tk_font_done_session(s);
+        return;
+    }
+    (void)desc_width(sys, NULL, WUI_TK_FONT_REGULAR, 0u, false, 13.0f, "H");
+    const wui_tk_font_source *src = &sys->sources[sys->roles[WUI_TK_FONT_REGULAR].sys_indices[0] - 1u];
+    /* At 17 px, the stems are about 1.5 device pixels wide. Their two edges then call for
+     * opposing shifts, and the glyph keeps its phase. */
+    for (float size_px = 11.0f; size_px <= 16.0f; size_px += 1.0f) {
+        assert(phases_share_ink(sys, src, size_px, 1.0f));
+        assert(!phases_share_ink(sys, src, size_px, 2.0f));
+    }
+    sys->hint_style = WUI_TK_FONT_HINT_NONE;
+    assert(!phases_share_ink(sys, src, 13.0f, 1.0f));
+    wui_tk_font_done_session(s);
+    printf("test_font_text: Core Text stems OK\n");
+}
+
 /* A session without attached faces draws each role with a system face of that role's style. */
 static void test_role_system_faces(void) {
     static const char *const samples[] = { "iiii", "WWWW", "\xE6\xBC\xA2" };
@@ -1605,6 +1648,7 @@ int main(void) {
     test_attached_fixture_resolution();
     test_platform_family_resolution();
     test_role_system_faces();
+    test_core_text_stems();
     test_lru_bound_and_recycling();
     face_pair fp;
     if (find_face_pair(&fp)) {

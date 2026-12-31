@@ -32,7 +32,9 @@ typedef struct wui_tk_font_session wui_tk_font_session;
 #define WUI_TK_FONT_MIN_SIZE_PT 6
 #define WUI_TK_FONT_MAX_SIZE_PT 1000
 
-/* Outline hinting policy applied during FreeType glyph rasterization. */
+/* Outline hinting policy. FreeType applies it when it rasterizes a glyph. Core Text does not
+ * hint outlines; for scene text at a device pixel ratio of 1 or less, AUTO and FULL shift each
+ * glyph by at most half a device pixel to align its vertical stems. */
 typedef enum wui_tk_font_hint_style {
     WUI_TK_FONT_HINT_AUTO = 0,
     WUI_TK_FONT_HINT_NONE = 1,

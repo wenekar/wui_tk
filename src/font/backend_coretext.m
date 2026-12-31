@@ -493,11 +493,57 @@ static void ct_trim_bitmap(wui_tk_raster_bitmap *bm, bool color) {
     bm->height = th;
 }
 
+/* A stem edge at x = 0.98 is close to one at x = 0.02. Average their
+ * positions modulo one device pixel, weighting long edges more heavily. */
+typedef struct ct_stem_edges {
+    CGPoint start, previous;
+    double cosine, sine;
+} ct_stem_edges;
+
+static void ct_collect_stem_edges(void *context, const CGPathElement *element) {
+    ct_stem_edges *edges = context;
+    CGPoint from = edges->previous;
+    switch (element->type) {
+        case kCGPathElementMoveToPoint:
+            edges->start = edges->previous = element->points[0];
+            return;
+        case kCGPathElementAddQuadCurveToPoint:
+            edges->previous = element->points[1];
+            return;
+        case kCGPathElementAddCurveToPoint:
+            edges->previous = element->points[2];
+            return;
+        case kCGPathElementAddLineToPoint:
+            edges->previous = element->points[0];
+            break;
+        case kCGPathElementCloseSubpath:
+            edges->previous = edges->start;
+            break;
+    }
+    double length = fabs(edges->previous.y - from.y);
+    if (from.x != edges->previous.x || length < 1.0) return;
+    double angle = from.x * (2.0 * M_PI);
+    edges->cosine += length * cos(angle);
+    edges->sine += length * sin(angle);
+}
+
+/* Shift the entire outline at most half a pixel on an atlas miss. Preserve
+ * the shaped advance, kerning and caret positions at their full precision. */
+static CGFloat ct_align_stems(CTFontRef font, CGGlyph glyph, CGFloat phase) {
+    CGPathRef path = CTFontCreatePathForGlyph(font, glyph, NULL);
+    if (!path) return phase;
+    ct_stem_edges edges = {0};
+    CGPathApply(path, &edges, ct_collect_stem_edges);
+    CGPathRelease(path);
+    /* Curves and opposing edges may leave less than one pixel of signal. */
+    if (hypot(edges.cosine, edges.sine) < 1.0) return phase;
+    double offset = atan2(edges.sine, edges.cosine) / (2.0 * M_PI);
+    return round(phase + offset) - offset;
+}
+
 static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
                                   float scale_x, float scale_y, float dpr, uint8_t phase,
                                   uint32_t style_flags, wui_tk_raster_bitmap *out_bm) {
-    /* Core Text antialiases the same way at every device pixel ratio. */
-    (void)dpr;
     wui_tk_ct_face *bf = (wui_tk_ct_face *)be_face;
     if (!bf || !bf->ct_font || glyph_index == 0u || !out_bm ||
         !(scale_x > 0.0f) || !(scale_y > 0.0f)) {
@@ -550,6 +596,14 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     int32_t pad = (int32_t)pad_d;
 
     CGFloat subpx = (CGFloat)(phase & 3u) * 0.25;
+    /* Leave joining forms, combining marks, icons and color glyphs alone.
+     * Half a pixel of space on each side keeps the ink inside its advance. */
+    if (dpr <= 1.0f && sys && !bf->is_color && !has_xf &&
+        (sys->hint_style == WUI_TK_FONT_HINT_AUTO || sys->hint_style == WUI_TK_FONT_HINT_FULL) &&
+        sys->aa_mode != WUI_TK_FONT_AA_MONO && !(style_flags & WUI_TK_FONT_RASTER_NO_SUBPX) &&
+        CGRectGetMinX(bbox) >= 0.5 && CGRectGetMaxX(bbox) <= adv.width - 0.5) {
+        subpx = ct_align_stems(scaled_font, gid, subpx);
+    }
     double left_d = floor((double)bbox.origin.x + (double)subpx) - (double)pad;
     double bottom_d = floor((double)bbox.origin.y) - (double)pad;
     double right_d = ceil((double)bbox.origin.x + (double)subpx + (double)bbox.size.width) + (double)pad;
