@@ -355,6 +355,37 @@ function validate(event) {
 const validTime = x => Number.isFinite(x) && x >= 0 && x <= Number.MAX_SAFE_INTEGER;
 const validCount = x => Number.isSafeInteger(x) && x >= 0;
 
+// Recorded times are in microseconds. Ignore rounding under half a nanosecond.
+const overlaps = (end, start) => end - start > .0005;
+
+// A late timer can overlap the callback that delayed it. Keep both clickable
+// without letting a burst of overlapping intervals push the list out of view.
+function timelineRows(lanes, events) {
+  const maxRows = 4;
+  const rows = [], rowOf = new Uint8Array(events.length);
+  for (const lane of lanes) {
+    const first = rows.length;
+    if (lane.cat === 'display' || lane.cat === 'stall') {
+      for (const i of lane.indices) {
+        const {ts, dur} = events[i];
+        let k = first;
+        while (k < rows.length && k < first + maxRows - 1 && overlaps(rows[k].end, ts)) ++k;
+        if (k === rows.length) rows.push({cat: lane.cat, indices: [], longest: 0, end: 0});
+        const row = rows[k];
+        row.indices.push(i);
+        row.longest = Math.max(row.longest, dur);
+        row.end = Math.max(row.end, ts + dur);
+        rowOf[i] = k;
+      }
+    } else {
+      rows.push(lane);
+      for (const i of lane.indices) rowOf[i] = first;
+    }
+    lane.height = rows.length - first;
+  }
+  return {rows, rowOf};
+}
+
 function parseTrace(text) {
   const json = JSON.parse(text);
   const meta = json?.wui_tk;
@@ -413,9 +444,10 @@ function parseTrace(text) {
       (event.args.estimated ? estimated : measured).push(i);
     }
   });
+  const visible = lanes.filter(lane => lane.indices.length);
   return {
     duration, events, frames, stall, cpuFrames, submitted, measured, estimated,
-    lanes: lanes.filter(lane => lane.indices.length),
+    lanes: visible, ...timelineRows(visible, events),
     warning: warnings.join(' ')
   };
 }
@@ -476,9 +508,10 @@ function showSummary() {
 function prepareLanes() {
   $('labels').replaceChildren();
   $('category').replaceChildren(new Option('All categories', ''));
-  for (const {cat, indices} of trace.lanes) {
+  for (const {cat, indices, height} of trace.lanes) {
     const label = capitalize(cat);
     const button = element('button');
+    button.style.height = height * laneHeight + 'px';
     button.append(dot(cat), label);
     button.title = 'Filter the event list · ' + count(indices.length) + ' events';
     button.onclick = () => {
@@ -488,7 +521,7 @@ function prepareLanes() {
     $('labels').append(button);
     $('category').add(new Option(label + ' (' + count(indices.length) + ')', cat));
   }
-  canvas.style.height = (trace.lanes.length + 1) * laneHeight + 'px';
+  canvas.style.height = (trace.rows.length + 1) * laneHeight + 'px';
 }
 
 function lowerBound(length, before) {
@@ -532,7 +565,7 @@ function renderTimeline() {
     ctx.lineTo(x + .5, height);
     ctx.stroke();
   }
-  trace.lanes.forEach(({cat, indices, longest}, row) => {
+  trace.rows.forEach(({cat, indices, longest}, row) => {
     const y = (row + 1) * laneHeight;
     ctx.fillStyle = color('line');
     ctx.fillRect(0, y, width, 1);
@@ -549,7 +582,10 @@ function renderTimeline() {
       // Dense captures can map thousands of events onto the same pixels.
       if (x === lastX && end <= lastEnd) continue;
       ctx.fillRect(x, y + 6, end - x, laneHeight - 12);
-      if (end - x > 96 && (i + 1 === indices.length || trace.events[indices[i + 1]].ts >= ts + dur)) {
+      if (x <= lastEnd && x - lastX > 4 && end - x > 4) {
+        ctx.clearRect(x, y + 6, 1, laneHeight - 12);
+      }
+      if (end - x > 96 && (i + 1 === indices.length || !overlaps(ts + dur, trace.events[indices[i + 1]].ts))) {
         const label = name + ' · ' + brief(dur);
         if (ctx.measureText(label).width + 12 <= end - x) {
           ctx.fillStyle = '#101317';
@@ -579,7 +615,7 @@ function renderPosition() {
   const event = trace.events[selected];
   mark.hidden = !event || event.ts + event.dur < start || event.ts > start + span;
   if (!mark.hidden) {
-    const row = trace.lanes.findIndex(lane => lane.cat === event.cat);
+    const row = trace.rowOf[selected];
     mark.style.setProperty('--left', 100 * clamp(fraction(event.ts), 0, 1) + '%');
     mark.style.setProperty('--right', 100 * clamp(1 - fraction(event.ts + event.dur), 0, 1) + '%');
     mark.style.top = (row + 1) * laneHeight + 3 + 'px';
@@ -825,7 +861,7 @@ function pointer(event) {
   const rect = canvas.getBoundingClientRect();
   const x = clamp((event.clientX - rect.left) / rect.width, 0, 1);
   const t = start + x * span;
-  const lane = trace.lanes[Math.floor((event.clientY - rect.top) / laneHeight) - 1];
+  const lane = trace.rows[Math.floor((event.clientY - rect.top) / laneHeight) - 1];
   if (!lane) return {t};
   const radius = 4 * span / rect.width;
   const {indices, longest} = lane;

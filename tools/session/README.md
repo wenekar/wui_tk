@@ -8,7 +8,7 @@ See [Recording a timing session](../../docs/session-recording.md) for a C exampl
 
 ## Inspect a frame
 
-Click a percentile or “Longest stall” to select the corresponding event. Press `F` to zoom to the events with the same window and frame IDs. In the inspector, select a render call or a presentation report to see exact times in microseconds. If several events overlap on a lane, use the event list to select each one.
+Click a percentile or “Longest stall” to select the corresponding event. Press `F` to zoom to the events with the same window and frame IDs. In the inspector, select a render call or a presentation report to see exact times in microseconds. The Display and Stall lanes each show up to four rows of overlapping events. Use the event list to select any event covered by another. A late timer can overlap the callback that delayed it, so adding both durations would count part of the delay twice.
 
 | Action | Control |
 |---|---|

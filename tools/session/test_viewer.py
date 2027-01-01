@@ -290,6 +290,69 @@ class ViewerTests(unittest.TestCase):
         page.wait_for_function("() => 'selectionFits' in window")
         self.assertTrue(page.evaluate("selectionFits"))
 
+    def test_overlapping_display_and_stall_intervals(self):
+        page = self.page
+        self.load(recording([
+            event("display", "Presented", 10_000, 400_000, window=1, frame=1),
+            event("display", "Presented", 20_000, 500_000, window=1, frame=2),
+            event("stall", "Input dispatch", 100_000, 350_000),
+            event("stall", "Timer overdue", 200_000, 280_000),
+            event("stall", "I/O poll", 480_000, 80_000),
+            event("marker", "Feedback received", 800_000),
+        ], duration_us=1_000_000))
+        expect(page.locator("#labels button")).to_have_count(3)
+        expect(page.locator("#category option")).to_have_count(4)
+        box = page.locator("#timeline").bounding_box()
+        height = page.locator("#labels button", has_text="Marker").bounding_box()["height"]
+        self.assertAlmostEqual(box["height"], 6 * height, delta=1)
+        for row, label, frame in [(1, "Presented", 1), (2, "Presented", 2),
+                                  (3, "Input dispatch", 0), (4, "Timer overdue", 0)]:
+            x, y = box["x"] + box["width"] * .3, box["y"] + height * (row + .5)
+            page.mouse.click(x, y)
+            expect(page.locator("#details h2")).to_have_text(label)
+            if frame:
+                expect(page.locator("#identity")).to_contain_text(f"Frame #{frame}")
+            mark = page.locator("#highlight").bounding_box()
+            self.assertLess(mark["y"], y)
+            self.assertGreater(mark["y"] + mark["height"], y)
+        page.locator("#labels button", has_text="Stall").click()
+        expect(page.locator("#rows tr")).to_have_count(3)
+        page.locator("#rows button").last.click()
+        expect(page.locator("#details h2")).to_have_text("I/O poll")
+        self.assertLess(page.locator("#highlight").bounding_box()["y"], box["y"] + height * 4)
+
+    def test_adjacent_stalls_at_fractional_microseconds(self):
+        page = self.page
+        page.evaluate("""() => {
+          const ctx = document.querySelector('#timeline').getContext('2d');
+          const draw = ctx.fillText.bind(ctx);
+          window.labelsDrawn = [];
+          ctx.fillText = (label, ...args) => {
+            window.labelsDrawn.push(label);
+            draw(label, ...args);
+          };
+        }""")
+        self.load(recording([
+            event("stall", "Input dispatch", 870731.057, 53091.633),
+            event("stall", "Redraw wait", 923822.690, 61119.886),
+        ], duration_us=1_000_000))
+        page.locator("#rows button").first.click()
+        page.keyboard.press("f")
+        page.wait_for_function("() => labelsDrawn.some(text => text.startsWith('Input dispatch'))")
+        height = page.locator("#labels button").bounding_box()["height"]
+        self.assertAlmostEqual(page.locator("#timeline").bounding_box()["height"], 2 * height, delta=1)
+
+    def test_dense_stalls_keep_the_list_accessible(self):
+        page = self.page
+        self.load(recording([
+            event("stall", f"Timer {i}", i, 20_000) for i in range(1000)
+        ] + [event("marker", "Finished", 100_000)]))
+        height = page.locator("#labels button", has_text="Marker").bounding_box()["height"]
+        self.assertAlmostEqual(page.locator("#timeline").bounding_box()["height"], 6 * height, delta=1)
+        page.locator("#query").fill("Timer 905")
+        page.locator("#rows button").click()
+        expect(page.locator("#details h2")).to_have_text("Timer 905")
+
     def test_rewind_before_first_retained_event(self):
         page = self.page
         self.load(recording([event("input", "Pointer move", 10_000 + i, 1)
