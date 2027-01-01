@@ -65,6 +65,7 @@ wui_tk_status wui_tk_session_start(wui_tk_session *s, size_t capacity) {
     s->recording = (struct session_recording){
         .events = events,
         .capacity = capacity,
+        .token_at_start = s->next_token,
         .start_ns = wui_tk_time_now_ns(),
         .running = true,
     };
@@ -336,14 +337,12 @@ void wui_tk_session_frame_end(wui_tk_session *s, bool submitted) {
     const struct session_frame *f = &s->frame;
     uint64_t cpu_end = f->cpu_start_ns ? thread_time_ns() : 0;
     uint64_t now = wui_tk_time_now_ns();
-    if (submitted && !f->presented) {
-        wui_tk_session_untracked_submit(s, now);
+    if (s->recording.running && !submitted && !f->skipped) {
+        wui_tk_session_skip(s, s->attempt.token ? "Presentation failed" : "No frame submitted");
     }
+    wui_tk_mutex_lock(&s->lock);
+    wui_tk_session_finish_present_locked(s, submitted, now);
     if (s->recording.running) {
-        if (!submitted && !f->skipped) {
-            wui_tk_session_skip(s, "No frame submitted");
-        }
-        wui_tk_mutex_lock(&s->lock);
         wui_tk_session_append_locked(s, (struct session_event){
             .category = SESSION_FRAME, .name = "Frame", .id = f->id,
             .start_ns = f->start_ns, .duration_ns = now - f->start_ns,
@@ -361,8 +360,8 @@ void wui_tk_session_frame_end(wui_tk_session *s, bool submitted) {
             wui_tk_session_stall_locked(s, f->id, "Redraw wait", f->dispatch_end_ns,
                                          f->start_ns - f->dispatch_end_ns, f->refresh_ns, 1);
         }
-        wui_tk_mutex_unlock(&s->lock);
     }
+    wui_tk_mutex_unlock(&s->lock);
     current = f->previous;
     s->frame = (struct session_frame){0};
 }

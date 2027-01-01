@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t submit(wui_tk_session_track *t, bool input) {
+static uint64_t begin_submit(wui_tk_session_track *t, bool input) {
     if (input) {
         wui_tk_session_input dispatch;
         assert(wui_tk_session_input_begin(t, &dispatch));
@@ -19,7 +19,11 @@ static uint64_t submit(wui_tk_session_track *t, bool input) {
     }
     const wui_tk_host_observer *o = wui_tk_session_observer(t->session);
     assert(wui_tk_session_track_begin(t));
-    uint64_t token = o->begin_present(o->userdata);
+    return o->begin_present(o->userdata);
+}
+
+static uint64_t submit(wui_tk_session_track *t, bool input) {
+    uint64_t token = begin_submit(t, input);
     wui_tk_session_frame_end(t->session, true);
     return token;
 }
@@ -87,6 +91,54 @@ static void test_feedback(void) {
     report(s, old, wui_tk_time_now_ns(), 0, false);
     assert(!wui_tk_session_get_timing(s).has_input_screen);
     assert(!wui_tk_session_get_stats(s).capacity);
+    wui_tk_session_destroy(s);
+}
+
+/* A backend can report failure before its submission call returns. Only
+ * the host knows whether the frame was actually accepted. */
+static void test_acceptance(const char *path) {
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s);
+    wui_tk_session_track t;
+    wui_tk_session_attach(&t, wui_tk_session_observer(s));
+    wui_tk_session_set_live(s, true);
+    uint64_t token = submit(&t, true);
+    report(s, token, wui_tk_time_now_ns(), 0, false);
+    wui_tk_session_timing good = wui_tk_session_get_timing(s);
+    assert(good.has_input_screen);
+
+    assert(wui_tk_session_start(s, 32) == WUI_TK_OK);
+    token = begin_submit(&t, true);
+    report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_UNTRACKED, true);
+    wui_tk_session_frame_end(s, false);
+    assert(wui_tk_session_get_timing(s).has_input_screen);
+    token = begin_submit(&t, true);
+    wui_tk_session_frame_end(s, false);
+    report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
+    wui_tk_session_timing after = wui_tk_session_get_timing(s);
+    assert(after.input_to_screen_ns == good.input_to_screen_ns && !after.input_screen_estimated);
+    wui_tk_session_stop(s);
+    assert(wui_tk_session_save(s, path) == WUI_TK_OK);
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    assert(n && feof(f) && !ferror(f));
+    fclose(f);
+    buf[n] = '\0';
+    assert(!strstr(buf, "\"cat\":\"present\"") && !strstr(buf, "\"cat\":\"display\""));
+    assert(strstr(buf, "\"cat\":\"skip\""));
+    assert(remove(path) == 0);
+
+    token = begin_submit(&t, true);
+    report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
+    assert(!wui_tk_session_get_timing(s).input_screen_estimated);
+    wui_tk_session_frame_end(s, true);
+    assert(wui_tk_session_get_timing(s).input_screen_estimated);
+    token = begin_submit(&t, true);
+    report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_UNTRACKED, true);
+    wui_tk_session_frame_end(s, true);
+    assert(!wui_tk_session_get_timing(s).has_input_screen);
     wui_tk_session_destroy(s);
 }
 
@@ -217,6 +269,7 @@ int main(void) {
     char path[PATH_MAX + 32];
     int n = snprintf(path, sizeof(path), "%s/session.wui.json", dir);
     assert(n > 0 && (size_t)n < sizeof(path));
+    test_acceptance(path);
     test_save(path);
 #ifdef _WIN32
     assert(_rmdir(dir) == 0);

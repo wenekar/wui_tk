@@ -49,6 +49,7 @@ struct session_recording {
     size_t count;
     size_t first;
     uint64_t dropped;
+    uint64_t token_at_start;
     uint64_t start_ns;
     uint64_t duration_ns;
     bool running;
@@ -63,7 +64,6 @@ struct session_frame {
     uint64_t planned_start_ns;
     uint32_t refresh_ns;
     wui_tk_session *previous;
-    bool presented;
     bool skipped;
 };
 
@@ -89,6 +89,8 @@ struct wui_tk_session {
     wui_tk_mutex lock;
     struct session_recording recording;
     struct session_present pending[SESSION_IN_FLIGHT];
+    struct session_present attempt;
+    wui_tk_host_presentation early;
     uint64_t next_token;
     uint64_t live_start_ns;
     uint64_t last_input_token;
@@ -102,6 +104,6 @@ void wui_tk_session_stall_locked(wui_tk_session *s, struct session_id id, const 
                                  uint64_t start_ns, uint64_t duration_ns, uint32_t refresh_ns,
                                  unsigned periods);
 void wui_tk_session_init_observer(wui_tk_session *s);
-void wui_tk_session_untracked_submit(wui_tk_session *s, uint64_t submit_ns);
+void wui_tk_session_finish_present_locked(wui_tk_session *s, bool submitted, uint64_t now);
 
 #endif /* WUI_TK_BASE_SESSION_INTERNAL_H */
