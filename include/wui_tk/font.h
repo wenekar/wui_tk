@@ -32,9 +32,11 @@ typedef struct wui_tk_font_session wui_tk_font_session;
 #define WUI_TK_FONT_MIN_SIZE_PT 6
 #define WUI_TK_FONT_MAX_SIZE_PT 1000
 
-/* Outline hinting policy. FreeType applies it when it rasterizes a glyph. Core Text does not
- * hint outlines; for scene text at a device pixel ratio of 1 or less, AUTO and FULL shift each
- * glyph by at most half a device pixel to align its vertical stems. */
+/* Outline hinting policy. At 8 through 20 device pixels per em, FreeType AUTO
+ * uses light vertical hinting and higher contrast for Noto Sans and Noto Sans
+ * Mono. It can shift upright glyphs up to half a device pixel horizontally.
+ * For scene text at a device pixel ratio of 1 or less, Core Text AUTO and FULL
+ * align vertical stems by up to half a device pixel. Neither shift changes advances. */
 typedef enum wui_tk_font_hint_style {
     WUI_TK_FONT_HINT_AUTO = 0,
     WUI_TK_FONT_HINT_NONE = 1,
@@ -43,8 +45,9 @@ typedef enum wui_tk_font_hint_style {
     WUI_TK_FONT_HINT_FULL = 4
 } wui_tk_font_hint_style;
 
-/* Requested antialiasing mode. The Core Text atlas uses grayscale coverage
- * for non-color glyphs, including when an LCD mode is requested. */
+/* Requested antialiasing mode. RGB and BGR specify the horizontal order of
+ * LCD subpixels. VRGB and VBGR specify the vertical order. The Core Text atlas
+ * uses grayscale coverage for non-color glyphs, even in an LCD mode. */
 typedef enum wui_tk_font_aa_mode {
     WUI_TK_FONT_AA_AUTO = 0,
     WUI_TK_FONT_AA_GRAYSCALE = 1,

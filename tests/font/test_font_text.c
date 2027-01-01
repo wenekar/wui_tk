@@ -1477,9 +1477,10 @@ static void test_measurement_ignores_session_ratio(void) {
 }
 
 #ifndef WUI_TK_USE_CORETEXT
-static void check_atlas_lcd_order(wui_tk_font_aa_mode rgb, wui_tk_font_aa_mode bgr) {
+static void check_atlas_lcd_order(wui_tk_font_aa_mode rgb, wui_tk_font_aa_mode bgr,
+                                  wui_tk_font_hint_style hint) {
     uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
-    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    size_t len = build_fixture("Noto Sans", bytes);
     wui_tk_font_session *s = new_ratio_session(bytes, len);
     const wui_tk_font_text_run_desc desc = { .size_px = 13.25f };
     uint8_t first[32][32][3];
@@ -1487,7 +1488,7 @@ static void check_atlas_lcd_order(wui_tk_font_aa_mode rgb, wui_tk_font_aa_mode b
     bool colored_edge = false;
     for (int pass = 0; pass < 2; pass++) {
         const wui_tk_font_settings settings = {
-            .hinting = WUI_TK_FONT_HINT_NONE, .antialias = pass ? bgr : rgb,
+            .hinting = hint, .antialias = pass ? bgr : rgb,
         };
         assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
         wui_tk_font_begin_frame(s, 1.0f);
@@ -1603,6 +1604,34 @@ static bool phases_share_ink(wui_tk_font_system *sys, const wui_tk_font_source *
     return same;
 }
 
+#ifndef WUI_TK_USE_CORETEXT
+/* At 10 px the fixture has two edges at half pixels and an integer width.
+ * Only the two selected family names should bring both phases onto the grid. */
+static void test_freetype_stems(void) {
+    const char *families[] = { "Noto Sans", "Noto Sans Mono", "Noto Sans Symbols" };
+    for (unsigned i = 0; i < 3; i++) {
+        uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+        size_t len = build_fixture(families[i], bytes);
+        wui_tk_font_system *sys = new_offline_system();
+        assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_REGULAR, wui_tk_bytes_from(bytes, len),
+                                     NULL, NULL) == WUI_TK_OK);
+        const wui_tk_font_source *src = source_at(sys, 1u);
+        sys->aa_mode = WUI_TK_FONT_AA_GRAYSCALE;
+        assert(phases_share_ink(sys, src, 10.0f, 1.0f) == (i < 2));
+        assert(phases_share_ink(sys, src, 10.0f, 2.0f) == (i < 2));
+        assert(!phases_share_ink(sys, src, 24.0f, 1.0f));
+        float shaped, rastered;
+        glyph_advances(sys, src, 10.0f, &shaped, &rastered);
+        assert(shaped == rastered);
+        sys->hint_style = WUI_TK_FONT_HINT_NONE;
+        assert(!phases_share_ink(sys, src, 10.0f, 1.0f));
+        sys->hint_style = WUI_TK_FONT_HINT_SLIGHT;
+        assert(!phases_share_ink(sys, src, 10.0f, 2.0f));
+        wui_tk_font_system_destroy(sys);
+    }
+}
+#endif
+
 /* At 1x, Core Text puts the stems of a glyph at the same place within a device pixel for
  * every subpixel phase, unless hinting is off. */
 static void test_core_text_stems(void) {
@@ -1686,8 +1715,10 @@ int main(void) {
     test_dpr_conversion();
     test_measurement_ignores_session_ratio();
 #ifndef WUI_TK_USE_CORETEXT
-    check_atlas_lcd_order(WUI_TK_FONT_AA_RGB, WUI_TK_FONT_AA_BGR);
-    check_atlas_lcd_order(WUI_TK_FONT_AA_VRGB, WUI_TK_FONT_AA_VBGR);
+    check_atlas_lcd_order(WUI_TK_FONT_AA_RGB, WUI_TK_FONT_AA_BGR, WUI_TK_FONT_HINT_NONE);
+    check_atlas_lcd_order(WUI_TK_FONT_AA_VRGB, WUI_TK_FONT_AA_VBGR, WUI_TK_FONT_HINT_NONE);
+    check_atlas_lcd_order(WUI_TK_FONT_AA_RGB, WUI_TK_FONT_AA_BGR, WUI_TK_FONT_HINT_AUTO);
+    check_atlas_lcd_order(WUI_TK_FONT_AA_VRGB, WUI_TK_FONT_AA_VBGR, WUI_TK_FONT_HINT_AUTO);
 #endif
     test_run_cache_atlas_updates();
     test_caret_helpers_multibyte();
@@ -1695,6 +1726,9 @@ int main(void) {
     test_platform_family_resolution();
     test_role_system_faces();
     test_core_text_stems();
+#ifndef WUI_TK_USE_CORETEXT
+    test_freetype_stems();
+#endif
     test_lru_bound_and_recycling();
     face_pair fp;
     if (find_face_pair(&fp)) {

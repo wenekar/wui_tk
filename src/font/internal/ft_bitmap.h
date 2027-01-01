@@ -8,6 +8,16 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+/* Return the static 256-entry coverage curve for small Noto faces, or NULL
+ * for standard rendering. Pass the requested hint before OS resolution. */
+const uint8_t *wui_tk_ft_noto_curve(FT_Face face, uint32_t hint, FT_Render_Mode mode);
+
+/* Rasterize a loaded outline at phase (26.6). With a curve, align stems
+ * within the advance in pixels and adjust the new bitmap in place. A zero
+ * advance disables horizontal alignment for a synthetic slant. */
+FT_Error wui_tk_ft_render_outline(FT_GlyphSlot slot, FT_Render_Mode mode, FT_Pos phase,
+                                  float advance, const uint8_t *curve);
+
 static inline bool ft_lcd_mode(uint32_t aa) {
     return aa >= WUI_TK_FONT_AA_RGB && aa <= WUI_TK_FONT_AA_VBGR;
 }
@@ -40,7 +50,7 @@ static inline uint8_t ft_lcd_luma3(const uint8_t *row, unsigned int c) {
     return ft_subpx_luma(p[0], p[1], p[2]);
 }
 
-static inline const uint8_t *ft_bitmap_row(const FT_Bitmap *bm, unsigned r) {
+static inline uint8_t *ft_bitmap_row(const FT_Bitmap *bm, unsigned r) {
     int pitch = bm->pitch;
     size_t apitch = (size_t)(pitch < 0 ? -(int64_t)pitch : pitch);
     unsigned y = pitch >= 0 ? r : bm->rows - 1u - r;
@@ -49,15 +59,15 @@ static inline const uint8_t *ft_bitmap_row(const FT_Bitmap *bm, unsigned r) {
 
 /* FreeType returns samples in physical order. Both caches store RGB coverage. */
 struct ft_lcd_row {
-    const uint8_t *r, *g, *b;
+    uint8_t *r, *g, *b;
     unsigned step;
 };
 
 static inline struct ft_lcd_row ft_lcd_row_at(const FT_Bitmap *bm, unsigned y, bool bgr) {
     bool vertical = bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
-    const uint8_t *first = ft_bitmap_row(bm, vertical ? 3u * y : y);
-    const uint8_t *middle = vertical ? ft_bitmap_row(bm, 3u * y + 1u) : first + 1;
-    const uint8_t *last = vertical ? ft_bitmap_row(bm, 3u * y + 2u) : first + 2;
+    uint8_t *first = ft_bitmap_row(bm, vertical ? 3u * y : y);
+    uint8_t *middle = vertical ? ft_bitmap_row(bm, 3u * y + 1u) : first + 1;
+    uint8_t *last = vertical ? ft_bitmap_row(bm, 3u * y + 2u) : first + 2;
     return (struct ft_lcd_row){
         bgr ? last : first, middle, bgr ? first : last, vertical ? 1u : 3u,
     };

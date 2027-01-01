@@ -27,6 +27,7 @@ else
         'backends/freetype/face.c',
         'backends/freetype/fallback.c',
         'backends/freetype/freetype.c',
+        'backends/freetype/raster.c',
         'backends/freetype/shape.c',
     )
 endif

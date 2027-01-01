@@ -1062,9 +1062,11 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
         if (sys->hint_style == WUI_TK_FONT_HINT_AUTO || ft_lcd_mode(aa)) {
             ft_ensure_os_prefs(st);
         }
+        const uint8_t *curve = (style_flags & WUI_TK_FONT_RASTER_NO_SUBPX) ?
+            NULL : wui_tk_ft_noto_curve(ft_face, sys->hint_style, render_mode);
         uint32_t hint_style = sys->hint_style;
         if (hint_style == WUI_TK_FONT_HINT_AUTO) {
-            hint_style = st->os_hint_style;
+            hint_style = curve ? WUI_TK_FONT_HINT_SLIGHT : st->os_hint_style;
         }
 
         FT_Int32 load_flags = FT_LOAD_NO_BITMAP;
@@ -1125,11 +1127,8 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             }
 
             FT_Pos shift_x = (FT_Pos)((uint32_t)(phase & 3u) * 16u);
-            if (shift_x != 0) {
-                FT_Outline_Translate(ol, shift_x, 0);
-            }
-
-            if (FT_Render_Glyph(ft_face->glyph, render_mode) != 0) {
+            float span = (style_flags & WUI_TK_GRID_ITALIC) ? 0.0f : adv_px;
+            if (wui_tk_ft_render_outline(ft_face->glyph, render_mode, shift_x, span, curve)) {
                 return false;
             }
             return ft_copy_bitmap(&ft_face->glyph->bitmap,

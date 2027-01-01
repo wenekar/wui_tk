@@ -167,18 +167,24 @@ static const struct wui_tk_ft_raster_entry *raster_fetch(const wui_tk_font_sessi
         render_mode = FT_RENDER_MODE_NORMAL;
     }
 
-    FT_Vector delta = { .x = (FT_Pos)phase * 16, .y = 0 };
+    const uint8_t *curve = no_subpx ? NULL :
+        wui_tk_ft_noto_curve(face, session->applied_hinting, render_mode);
+    FT_Pos phase_x = (FT_Pos)phase * 16;
+    FT_Vector delta = { .x = curve ? 0 : phase_x, .y = 0 };
     FT_Set_Transform(face, NULL, &delta);
 
-    if (oblique || embolden) {
+    if (oblique || embolden || curve) {
+        if (curve) load_flags = FT_LOAD_TARGET_LIGHT;
         if (FT_Load_Glyph(face, gid, load_flags | FT_LOAD_NO_BITMAP) != 0) {
             return NULL;
         }
         if (face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
             if (oblique) FT_GlyphSlot_Oblique(face->glyph);
             if (embolden) FT_GlyphSlot_Embolden(face->glyph);
-        }
-        if (FT_Render_Glyph(face->glyph, render_mode) != 0) {
+            float advance = oblique ? 0.0f : (float)face->glyph->linearHoriAdvance / 65536.0f;
+            if (wui_tk_ft_render_outline(face->glyph, render_mode, curve ? phase_x : 0,
+                                         advance, curve)) return NULL;
+        } else if (FT_Render_Glyph(face->glyph, render_mode) != 0) {
             return NULL;
         }
     } else {

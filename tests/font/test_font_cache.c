@@ -4,6 +4,7 @@
  * face on backends that bind faces to instances) across frames. */
 
 #include "font/internal/cell_font.h"
+#include "font_test_helpers.h"
 
 #include <assert.h>
 #include <math.h>
@@ -39,6 +40,48 @@ static double cache_ink(wui_tk_font_instance *fi, uint32_t cp) {
 }
 
 #ifndef WUI_TK_USE_CORETEXT
+/* Exercise a real Noto face when installed. Eight points at 96 dpi selects
+ * 10 px in the cell backend. Switch the policy on the same cached instance. */
+static void test_noto_cell_hinting(void) {
+    static const char *const paths[] = {
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/google-noto-sans-mono-fonts/NotoSansMono-Regular.ttf",
+        "C:/Windows/Fonts/NotoSansMono-Regular.ttf",
+    };
+    const char *path = wui_tk_test_first_existing(paths, sizeof(paths) / sizeof(*paths));
+    if (!path) return;
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_settings settings = { .cell_family = path, .cell_size_pt = 8,
+                                      .antialias = WUI_TK_FONT_AA_GRAYSCALE };
+    assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
+    assert(wui_tk_cell_font_init(s));
+    wui_tk_font_instance *fi = wui_tk_font_instance_default(s);
+    assert(fi && wui_tk_font_instance_metrics(fi)->pixel_size == 10);
+    const wui_tk_cell_metrics before = *wui_tk_font_instance_metrics(fi);
+    uint64_t partial[3] = {0};
+    for (int pass = 0; pass < 3; pass++) {
+        settings.hinting = pass == 1 ? WUI_TK_FONT_HINT_NONE : WUI_TK_FONT_HINT_AUTO;
+        assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
+        wui_tk_glyph_cache_refresh(fi);
+        for (const char *p = "HiIl.':=-"; *p; p++) {
+            const wui_tk_glyph *g = wui_tk_glyph_cache_fetch(fi, (uint32_t)*p, WUI_TK_FONT_STYLE_NONE);
+            assert(g && !g->has_subpx_ink);
+            for (int y = 0; y < wui_tk_glyph_rows(g); y++) {
+                for (int x = 0; x < g->width; x++) {
+                    unsigned a = g->alpha[y][x];
+                    partial[pass] += a * (255u - a);
+                }
+            }
+        }
+        const wui_tk_cell_metrics *after = wui_tk_font_instance_metrics(fi);
+        assert(after->cell_w == before.cell_w && after->cell_h == before.cell_h);
+    }
+    assert(partial[0] > 0 && partial[0] < partial[1] && partial[2] == partial[0]);
+    wui_tk_font_done_session(s);
+}
+
 static void check_cell_lcd_order(wui_tk_font_aa_mode rgb, wui_tk_font_aa_mode bgr) {
     wui_tk_font_session *session = NULL;
     assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
@@ -148,6 +191,7 @@ static void test_parallel_window_drain(void) {
 
 int main(void) {
 #ifndef WUI_TK_USE_CORETEXT
+    test_noto_cell_hinting();
     check_cell_lcd_order(WUI_TK_FONT_AA_RGB, WUI_TK_FONT_AA_BGR);
     check_cell_lcd_order(WUI_TK_FONT_AA_VRGB, WUI_TK_FONT_AA_VBGR);
 #endif

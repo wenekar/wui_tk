@@ -353,6 +353,7 @@ else()
         src/font/backends/freetype/face.c
         src/font/backends/freetype/fallback.c
         src/font/backends/freetype/freetype.c
+        src/font/backends/freetype/raster.c
         src/font/backends/freetype/shape.c
     )
     set_source_files_properties(
