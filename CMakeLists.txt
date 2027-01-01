@@ -254,6 +254,7 @@ set_source_files_properties(
     src/base/path.c
     src/base/proc.c
     src/base/session/save.c
+    src/base/session/session.c
     src/base/signals.c
     src/base/time.c
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE

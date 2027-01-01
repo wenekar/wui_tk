@@ -71,7 +71,16 @@ static void write_event(FILE *out, const struct session_event *e, uint64_t start
         field(out, &first, "frame");
         fprintf(out, "%" PRIu32, e->id.frame);
     }
-    if (e->reason) {
+    if (e->category == SESSION_FRAME) {
+        if (e->frame.cpu_ns) {
+            field(out, &first, "cpu_us");
+            microseconds(out, e->frame.cpu_ns);
+        }
+        if (e->frame.planned_start_ns && e->frame.planned_start_ns >= start_ns) {
+            field(out, &first, "planned_start_us");
+            microseconds(out, e->frame.planned_start_ns - start_ns);
+        }
+    } else if (e->reason) {
         field(out, &first, "reason");
         string_value(out, e->reason);
     }

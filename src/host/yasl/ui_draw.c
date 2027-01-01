@@ -190,6 +190,7 @@ bool wui_tk_yasl_ui_build_frame(
     out->background = is_main ? state->background : 0;
     out->gpu_off = wui_tk_yasl_debug_wants_pixels(w, surface_id);
     if (wui_tk_yasl_window_suspended(w) && is_main) {
+        wui_tk_session_frame_skip(w->timing.session, WUI_TK_SESSION_SUSPENDED);
         out->suspended = true;
         out->repaint = true;
         return true;

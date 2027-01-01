@@ -149,9 +149,12 @@ static void test_save(const char *path) {
     assert(!b.input_ns);
     uint64_t token = submit(&a, true);
     report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
+    uint64_t planned_start = wui_tk_time_now_ns();
     assert(wui_tk_session_track_begin(&b));
+    wui_tk_session_frame_plan(s, planned_start, 8333333);
     assert(wui_tk_session_current() == s);
     wui_tk_session_render(s, "Draw \"grid\"", wui_tk_time_now_ns(), "CPU", "No damage");
+    wui_tk_session_frame_skip(s, WUI_TK_SESSION_NO_DRAWABLE);
     wui_tk_session_frame_end(s, false);
     assert(!wui_tk_session_current());
     uint64_t pending = submit(&b, false);
@@ -183,6 +186,8 @@ static void test_save(const char *path) {
     buf[n] = '\0';
     fclose(f);
     assert(strstr(buf, "\"traceEvents\":[") && strstr(buf, "\"input_to_screen_us\":"));
+    assert(strstr(buf, "\"planned_start_us\":") && strstr(buf, "\"refresh_us\":8333.333"));
+    assert(!strstr(buf, "No drawable"));
     assert(strstr(buf, "\"estimated\":true") && strstr(buf, "Draw \\\"grid\\\""));
     assert(strstr(buf, "\"reason\":\"No damage\"") && strstr(buf, "No redraw requested"));
     assert(strstr(buf, "\"window\":1,\"frame\":1") && strstr(buf, "\"window\":2,\"frame\":1"));

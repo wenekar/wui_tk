@@ -51,11 +51,13 @@ typedef struct wui_tk_session_input {
 } wui_tk_session_input;
 
 /* Zero-initialized storage per window. The host may check session and
- * dispatch for NULL to bypass inactive hooks. Other fields are private. */
+ * dispatch for NULL to bypass inactive hooks and input_ns for a pending
+ * redraw request. Other fields are private. */
 typedef struct wui_tk_session_track {
     wui_tk_session *session;
     wui_tk_session_input *dispatch;
     uint64_t input_ns;
+    uint64_t dispatch_end_ns;
     uint32_t window;
     uint32_t frame;
 } wui_tk_session_track;
@@ -89,7 +91,13 @@ WUI_TK_EXPORT void wui_tk_session_defer(
  * Pair a non-NULL result with frame_end before destroying the session. */
 WUI_TK_EXPORT wui_tk_session *wui_tk_session_track_begin(wui_tk_session_track *track);
 
-/* Explains a skipped step inside the active frame. Accepts NULL. */
+/* Supplies the planned monotonic start and refresh interval of the
+ * active frame. Use zero for an unknown time. Accepts NULL. */
+WUI_TK_EXPORT void wui_tk_session_frame_plan(
+    wui_tk_session *session, uint64_t planned_start_ns, uint64_t refresh_ns);
+
+/* Explains a skipped step when the renderer has not already reported a
+ * more specific reason in this frame. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_session_frame_skip(
     wui_tk_session *session, wui_tk_session_skip_reason reason);
 

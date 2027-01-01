@@ -1,14 +1,29 @@
 /* UI-thread recording control and frame scopes shared by the hosts. */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "base/session/internal.h"
 
 #include <stdlib.h>
+#include <time.h>
 
 #define SESSION_DEFAULT_CAPACITY 65536u
 #define SESSION_MAX_CAPACITY 1048576u
 #define SESSION_DEFAULT_PERIOD_NS UINT32_C(16666667)
 
 static _Thread_local wui_tk_session *current;
+
+static uint64_t thread_time_ns(void) {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0) {
+        return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+    }
+#endif
+    return 0;
+}
 
 wui_tk_session *wui_tk_session_create(void) {
     wui_tk_session *s = calloc(1u, sizeof(*s));
@@ -137,9 +152,13 @@ void wui_tk_session_append_locked(wui_tk_session *s, struct session_event event)
 }
 
 void wui_tk_session_stall_locked(wui_tk_session *s, struct session_id id, const char *name,
-                                 uint64_t start_ns, uint64_t duration_ns) {
-    uint32_t period = s->refresh_ns ? s->refresh_ns : SESSION_DEFAULT_PERIOD_NS;
-    if (duration_ns > period) {
+                                 uint64_t start_ns, uint64_t duration_ns, uint32_t refresh_ns,
+                                 unsigned periods) {
+    uint32_t period = refresh_ns ? refresh_ns : s->refresh_ns;
+    if (!period) {
+        period = SESSION_DEFAULT_PERIOD_NS;
+    }
+    if (duration_ns > (uint64_t)period * periods) {
         wui_tk_session_append_locked(s, (struct session_event){
             .category = SESSION_STALL, .name = name, .id = id,
             .start_ns = start_ns, .duration_ns = duration_ns, .refresh_ns = period,
@@ -173,6 +192,7 @@ void wui_tk_session_note_redraw(wui_tk_session_track *track) {
         input->requested = true;
         if (!in_scope(track->session, track->input_ns)) {
             track->input_ns = input->start_ns;
+            track->dispatch_end_ns = 0;
         }
     }
 }
@@ -192,14 +212,18 @@ void wui_tk_session_input_end(wui_tk_session_track *track, wui_tk_session_input 
     if (s->recording.running) {
         const char *name = (unsigned)kind < sizeof(names) / sizeof(*names) ? names[kind] : names[0];
         struct session_id id = {track->window, input->requested ? track->frame + 1u : 0u};
-        uint64_t duration_ns = wui_tk_time_now_ns() - input->start_ns;
+        uint64_t end = wui_tk_time_now_ns();
+        uint64_t duration_ns = end - input->start_ns;
+        if (input->requested && track->input_ns == input->start_ns) {
+            track->dispatch_end_ns = end;
+        }
         wui_tk_mutex_lock(&s->lock);
         wui_tk_session_append_locked(s, (struct session_event){
             .category = SESSION_INPUT, .name = name, .id = id,
             .reason = input->requested ? NULL : "No redraw requested",
             .start_ns = input->start_ns, .duration_ns = duration_ns,
         });
-        wui_tk_session_stall_locked(s, id, "Input dispatch", input->start_ns, duration_ns);
+        wui_tk_session_stall_locked(s, id, "Input dispatch", input->start_ns, duration_ns, 0, 1);
         wui_tk_mutex_unlock(&s->lock);
     }
 }
@@ -237,7 +261,9 @@ wui_tk_session *wui_tk_session_track_begin(wui_tk_session_track *track) {
         return NULL;
     }
     ++track->frame;
+    s->frame.dispatch_end_ns = track->dispatch_end_ns;
     track->input_ns = 0;
+    track->dispatch_end_ns = 0;
     return s;
 }
 
@@ -249,10 +275,18 @@ bool wui_tk_session_frame_begin(wui_tk_session *s, uint32_t window, uint32_t fra
     uint64_t now = wui_tk_time_now_ns();
     s->frame = (struct session_frame){
         .id = {window, frame}, .start_ns = now, .previous = current,
+        .cpu_start_ns = s->recording.running ? thread_time_ns() : 0,
         .input_ns = input_ns <= now && in_scope(s, input_ns) ? input_ns : 0,
     };
     current = s;
     return true;
+}
+
+void wui_tk_session_frame_plan(wui_tk_session *s, uint64_t planned_start_ns, uint64_t refresh_ns) {
+    if (s && s == current && s->recording.running) {
+        s->frame.planned_start_ns = planned_start_ns;
+        s->frame.refresh_ns = refresh_ns <= UINT32_MAX ? (uint32_t)refresh_ns : 0;
+    }
 }
 
 wui_tk_session *wui_tk_session_current(void) {
@@ -272,7 +306,7 @@ void wui_tk_session_skip(wui_tk_session *s, const char *reason) {
 }
 
 void wui_tk_session_frame_skip(wui_tk_session *s, wui_tk_session_skip_reason reason) {
-    if (s && s == current) {
+    if (s && s == current && !s->frame.skipped) {
         wui_tk_session_skip(s, skip_reason_name(reason));
     }
 }
@@ -300,6 +334,7 @@ void wui_tk_session_frame_end(wui_tk_session *s, bool submitted) {
         return;
     }
     const struct session_frame *f = &s->frame;
+    uint64_t cpu_end = f->cpu_start_ns ? thread_time_ns() : 0;
     uint64_t now = wui_tk_time_now_ns();
     if (submitted && !f->presented) {
         wui_tk_session_untracked_submit(s, now);
@@ -312,12 +347,19 @@ void wui_tk_session_frame_end(wui_tk_session *s, bool submitted) {
         wui_tk_session_append_locked(s, (struct session_event){
             .category = SESSION_FRAME, .name = "Frame", .id = f->id,
             .start_ns = f->start_ns, .duration_ns = now - f->start_ns,
-            .detail.input_ns = f->input_ns,
+            .detail.input_ns = f->input_ns, .refresh_ns = f->refresh_ns,
+            .frame = {
+                .planned_start_ns = f->planned_start_ns,
+                .cpu_ns = cpu_end > f->cpu_start_ns ? cpu_end - f->cpu_start_ns : 0,
+            },
         });
-        wui_tk_session_stall_locked(s, f->id, "Frame work", f->start_ns, now - f->start_ns);
-        if (f->input_ns) {
-            wui_tk_session_stall_locked(s, f->id, "Input to frame", f->input_ns,
-                                         f->start_ns - f->input_ns);
+        wui_tk_session_stall_locked(s, f->id, "Frame work", f->start_ns,
+                                     now - f->start_ns, f->refresh_ns, 1);
+        /* A slow dispatch already has its own stall. Measure only the wait
+         * between its return and the start of frame work. */
+        if (f->input_ns && f->dispatch_end_ns && f->dispatch_end_ns <= f->start_ns) {
+            wui_tk_session_stall_locked(s, f->id, "Redraw wait", f->dispatch_end_ns,
+                                         f->start_ns - f->dispatch_end_ns, f->refresh_ns, 1);
         }
         wui_tk_mutex_unlock(&s->lock);
     }

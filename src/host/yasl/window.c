@@ -240,12 +240,17 @@ static wui_tk_session *window_frame_begin(wui_tk_yasl_window *w)
                                w->present_caps, window_frame_interval_ns(w), &w->plan);
     }
 #endif
+    wui_tk_session *session = w->timing.session ? wui_tk_session_track_begin(&w->timing) : NULL;
+    if (session) {
+        wui_tk_session_frame_plan(session, w->plan_fresh ? w->plan.start_ns : 0,
+                                  window_frame_interval_ns(w));
+    }
     w->active_plan = w->plan;
     w->plan_fresh = false;
     w->input_since_frame = false;
     w->motion_since_frame = false;
     w->frame_start_ns = now;
-    return w->timing.session ? wui_tk_session_track_begin(&w->timing) : NULL;
+    return session;
 }
 
 static uint64_t window_frame_due(void *userdata, uint64_t id, uint64_t interval_ns)
@@ -1497,6 +1502,9 @@ bool wui_tk_yasl_window_present(
     int status = yasl_cpu_commit(frame->surface, yd_ptr, yd_count, token);
     if (token) {
         wui_tk_yasl_present_settle(&w->present, token, status, wui_tk_time_now_ns());
+    }
+    if (status && frame->surface == w->surface) {
+        wui_tk_session_frame_skip(w->timing.session, WUI_TK_SESSION_PRESENT_FAILED);
     }
     if (n) {
         n->cpu_committed = true;
