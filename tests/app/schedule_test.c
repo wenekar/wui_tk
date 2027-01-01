@@ -384,15 +384,17 @@ static void run_blocked_pump(fake_host *h) {
     h->geom_pixels.x = 0;
     assert(w->draw(w, true) == -1 && h->count == 7u);
     h->geom_pixels.x = 200;
+    assert(w->draw(w, true) == -1 && h->count == 8u);
 
     /* A transient failure retries. Any other failure ends the run after this pump. */
+    dispatch_fake_key(w->ui);
     h->present_status = WUI_TK_ERR_IO;
     wait = w->draw(w, true);
-    assert(wait > 0 && wait <= 16 && h->count == 7u);
+    assert(wait > 0 && wait <= 16 && h->count == 8u);
     sleep_until(now_ns() + 20u * MS);
-    assert(w->draw(w, false) == -1 && h->count == 8u);
+    assert(w->draw(w, false) == -1 && h->count == 9u);
     h->present_status = WUI_TK_ERR_OUT_OF_MEMORY;
-    assert(w->draw(w, true) == -1 && w->draw(w, true) == -1 && h->count == 8u);
+    assert(w->draw(w, true) == -1 && w->draw(w, true) == -1 && h->count == 9u);
     h->blocked_done = true;
 }
 
@@ -854,7 +856,9 @@ static wui_tk_status run_mode(fake_mode mode, uint64_t refresh_ns, uint64_t repo
         assert(count_matches(trace, "\"cat\":\"present\"") == g_host.count);
         assert(count_matches(trace, "\"reason\":\"Presentation failed\"") == 2u);
         assert(count_matches(trace, "\"reason\":\"Window suspended\"") == 1u);
-        assert(strstr(trace, "\"name\":\"Key repeat\"") && !strstr(trace, "\"input_us\":"));
+        assert(count_matches(trace, "\"name\":\"Key repeat\"") == 2u);
+        assert(count_matches(trace, "\"input_to_present_us\":") == 1u);
+        assert(count_matches(trace, "\"name\":\"Retry scheduled\"") == 1u);
         /* Only the first frame passed through the pacer before pump took over. */
         assert(count_matches(trace, "\"planned_start_us\":") == 1u);
         assert(!strstr(trace, "Submitted without feedback"));

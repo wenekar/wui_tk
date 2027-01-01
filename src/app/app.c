@@ -997,6 +997,7 @@ static wui_tk_status build_and_present(
     }
     if (status == WUI_TK_ERR_IO && app->window.retry_frame) {
         /* A drawable can be temporarily unavailable during a resize. */
+        if (session) wui_tk_session_frame_retry(&app->timing);
         uint64_t retry = time_ms() + FRAME_RETRY_MS;
         if (!app->deadline || retry < app->deadline) {
             app->deadline = retry;

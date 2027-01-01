@@ -383,6 +383,29 @@ void wui_tk_session_render(wui_tk_session *s, const char *name, uint64_t start_n
     }
 }
 
+void wui_tk_session_frame_retry(wui_tk_session_track *track) {
+    wui_tk_session *s = track ? track->session : NULL;
+    if (!s || s != current || track->window != s->frame.id.window ||
+        track->frame != s->frame.id.frame) {
+        return;
+    }
+    uint64_t now = s->recording.running ? wui_tk_time_now_ns() : 0;
+    if (s->frame.input_ns && (!track->input_ns || s->frame.input_ns < track->input_ns)) {
+        /* Each attempt has its own wait. The submit and display metrics
+         * cover all attempts since the first redraw request. */
+        track->input_ns = s->frame.input_ns;
+        track->dispatch_end_ns = now;
+    }
+    if (s->recording.running) {
+        wui_tk_mutex_lock(&s->lock);
+        wui_tk_session_append_locked(s, (struct session_event){
+            .category = SESSION_MARKER, .name = "Retry scheduled", .id = s->frame.id,
+            .start_ns = now, .instant = true,
+        });
+        wui_tk_mutex_unlock(&s->lock);
+    }
+}
+
 void wui_tk_session_frame_end(wui_tk_session *s, bool submitted) {
     if (!s || s != current) {
         return;

@@ -67,11 +67,11 @@ Open [`viewer.html`](../tools/session/viewer.html) locally and drop the recordin
 | Render | Elapsed time in a renderer entry point, including any blocking inside that call. GPU execution can continue after the call returns. |
 | Present | The submission point of an accepted frame. A host without a presentation hook uses the end of the submission attempt. |
 | Display | Time between submission and the [presentation timestamp](presentation-feedback.md). Estimated presentation times carry `estimated: true`. |
-| Marker | Time the host received presentation feedback, when available. Feedback can arrive much later than the display timestamp. |
+| Marker | When the host scheduled a retry or received presentation feedback. Feedback can arrive much later than the display timestamp. |
 | Skip | Why a frame was deferred or canceled, why rendering skipped a step, or why a submission has no usable display sample. A deferred frame can resume with the same ID. Canceling it ends that input sample. |
 | Stall | An interval above the refresh threshold during active work or while waiting for requested work. |
 
-Input latency starts at dispatch. It excludes device polling, operating system delivery, and time before the toolkit routes the event. Only correlate events with the same window and frame numbers. A missing or discarded report leaves the screen time unknown. A headless compositor can report its own presentation time without a physical display.
+Input latency starts at dispatch. It excludes device polling, operating system delivery, and time before the toolkit routes the event. Use both the window and frame numbers to identify an attempt. A scheduled retry gets a new frame number and retains the first input timestamp. A missing or discarded report leaves the screen time unknown. A headless compositor can report its own presentation time without a physical display.
 
 The recorder flags input dispatch, redraw waits after dispatch, frame work, UI tasks, and timer lateness over one refresh interval. A measured display wait must exceed two intervals because a queued frame can span a refresh and scanout. The fallback interval is 16.67 ms. Durations can overlap. A late timer can be a consequence of a slow callback, so adding both intervals would count some time twice. A large gap between elapsed and CPU time indicates time off the UI thread's CPU, which can include scheduling delays, locks, or blocking calls.
 
@@ -79,7 +79,7 @@ The recorder flags input dispatch, redraw waits after dispatch, frame work, UI t
 
 The application runner times posted work and timers. The YASL host times application service callbacks. For an application-owned callback, call `wui_tk_session_task_begin(session, &task)` with a stack-allocated `wui_tk_session_task`. If it returns true, finish with `wui_tk_session_task_end(session, &task, WUI_TK_SESSION_IO_POLL, due_ns)` for an I/O poll or `WUI_TK_SESSION_UI_TASK` for other work. Pass the scheduled deadline on the `wui_tk_time_now_ns()` clock, or zero for unscheduled work. Use the time of the request for a newly armed immediate timer. Only slow work and overdue timers add events.
 
-A custom window host can use [`wui_tk/session_spi.h`](../include/wui_tk/session_spi.h). Maintain one zero-initialized track per window. Attach the host observer, bracket each dispatch, and call `wui_tk_session_note_redraw()` for actual redraw requests, including coalesced requests. Bracket frame attempts with `wui_tk_session_track_begin()` and `wui_tk_session_frame_end()`. Pass the host's acceptance result to the latter. Report a deferral before a frame starts, or a skipped step during the frame. The renderer records its calls within the active frame automatically. Detach tracks before releasing the observer.
+A custom window host can use [`wui_tk/session_spi.h`](../include/wui_tk/session_spi.h). Maintain one zero-initialized track per window. Attach the host observer, bracket each dispatch, and call `wui_tk_session_note_redraw()` for actual redraw requests, including coalesced requests. Bracket frame attempts with `wui_tk_session_track_begin()` and `wui_tk_session_frame_end()`. Pass the host's acceptance result to the latter. If the host schedules a retry, call `wui_tk_session_frame_retry()` before ending the failed attempt. Report a deferral before a frame starts, or a skipped step during the frame. The renderer records its calls within the active frame automatically. Detach tracks before releasing the observer.
 
 ## Read the file programmatically
 

@@ -104,6 +104,11 @@ WUI_TK_EXPORT void wui_tk_session_frame_plan(
 WUI_TK_EXPORT void wui_tk_session_frame_skip(
     wui_tk_session *session, wui_tk_session_skip_reason reason);
 
+/* Reports a retry before frame_end(false). The next attempt receives
+ * a new frame ID and inherits the original input time. Call only when
+ * the host will retry the failed frame. Accepts NULL. */
+WUI_TK_EXPORT void wui_tk_session_frame_retry(wui_tk_session_track *track);
+
 /* Closes the frame after the host finishes the submission attempt.
  * Set submitted when the platform accepted the frame. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_session_frame_end(wui_tk_session *session, bool submitted);

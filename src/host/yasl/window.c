@@ -942,7 +942,11 @@ void wui_tk_yasl_window_native_draw(
     }
     /* Re-lookup because compose callbacks may remove native surfaces or close popups. */
     n = native_find(w, s);
+    bool retry = n && !w->closed && n->frame_drawable && !n->frame_submitted && !w->suspended;
     if (session) {
+        if (retry) {
+            wui_tk_session_frame_retry(&w->timing);
+        }
         wui_tk_session_frame_end(session, n && n->frame_submitted);
     }
     /* Three outcomes need the frame again: the GPU dropped it under load or the
@@ -951,7 +955,7 @@ void wui_tk_yasl_window_native_draw(
      * window never waits for it here. Ask for the next frame of this surface.
      * A paced retry waits for the display. An unpaced retry uses a timer
      * so a busy GPU cannot spin. */
-    if (n && !w->closed && n->frame_drawable && !n->frame_submitted && !w->suspended) {
+    if (retry) {
 #ifndef __APPLE__
         if (is_main && n->gpu_layer && !w->unpaced) {
             if (!w->frame_timer && !n->needs_draw) {

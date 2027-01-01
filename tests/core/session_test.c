@@ -256,6 +256,51 @@ static void test_dispatch_boundaries(void) {
     wui_tk_session_destroy(s);
 }
 
+static void test_input_retry(void) {
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s && wui_tk_session_start(s, 48) == WUI_TK_OK);
+    wui_tk_session_set_live(s, true);
+    wui_tk_session_track t;
+    wui_tk_session_attach(&t, wui_tk_session_observer(s));
+    wui_tk_session_input first;
+    assert(wui_tk_session_input_begin(&t, &first));
+    wui_tk_session_note_redraw(&t);
+    wui_tk_session_input_end(&t, &first, WUI_TK_SESSION_KEY_PRESS);
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(wui_tk_session_track_begin(&t));
+        wui_tk_session_frame_skip(s, WUI_TK_SESSION_NO_BUFFER);
+        wui_tk_session_frame_retry(&t);
+        wui_tk_session_frame_end(s, false);
+        assert(t.input_ns == first.start_ns);
+        assert(!wui_tk_session_get_timing(s).has_input_present);
+    }
+    uint64_t token = submit(&t, true);
+    uint64_t shown = wui_tk_time_now_ns();
+    report(s, token, shown, 0, false);
+    wui_tk_session_timing timing = wui_tk_session_get_timing(s);
+    assert(timing.has_input_screen && timing.input_to_screen_ns == shown - first.start_ns);
+    assert(t.frame == 3 && !t.input_ns);
+    char *trace = read_session_trace(s);
+    assert(strstr(trace, "Retry scheduled") && strstr(trace, "\"input_to_present_us\""));
+    free(trace);
+
+    /* Losing the window before the retry expires the request. */
+    wui_tk_session_set_live(s, false);
+    wui_tk_session_set_live(s, true);
+    assert(wui_tk_session_input_begin(&t, &first));
+    wui_tk_session_note_redraw(&t);
+    wui_tk_session_input_end(&t, &first, WUI_TK_SESSION_KEY_PRESS);
+    assert(wui_tk_session_track_begin(&t));
+    wui_tk_session_frame_retry(&t);
+    wui_tk_session_frame_end(s, false);
+    assert(t.input_ns == first.start_ns);
+    wui_tk_session_defer(&t, WUI_TK_SESSION_DISPLAY_LOST, false);
+    token = submit(&t, false);
+    report(s, token, wui_tk_time_now_ns(), 0, false);
+    assert(!wui_tk_session_get_timing(s).has_input_present);
+    wui_tk_session_destroy(s);
+}
+
 static void test_save(const char *path) {
     wui_tk_session *s = wui_tk_session_create();
     assert(s);
@@ -347,6 +392,7 @@ static void test_save(const char *path) {
 int main(void) {
     test_feedback();
     test_dispatch_boundaries();
+    test_input_retry();
     char dir[PATH_MAX];
     assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-session-XXXXXX"));
     char path[PATH_MAX + 32];
