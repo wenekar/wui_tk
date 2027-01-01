@@ -319,6 +319,17 @@ static int popup_axis(int origin, int length, int extent, int lo, int hi,
 
 static bool reposition(struct yasl_surface *s, const struct yasl_private_popup_spec *p)
 {
+    /* Convert xdg_positioner indices back to edge flags for each axis. */
+    static const unsigned char edges[] = {
+        0, YASL_EDGE_TOP, YASL_EDGE_BOTTOM, YASL_EDGE_LEFT, YASL_EDGE_RIGHT,
+        YASL_EDGE_TOP | YASL_EDGE_LEFT, YASL_EDGE_BOTTOM | YASL_EDGE_LEFT,
+        YASL_EDGE_TOP | YASL_EDGE_RIGHT, YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT,
+    };
+    if (p->anchor_edges >= ARRAYSIZE(edges) || p->gravity >= ARRAYSIZE(edges)) {
+        errno = EINVAL;
+        return false;
+    }
+    unsigned anchor = edges[p->anchor_edges], gravity = edges[p->gravity];
     POINT at = {p->anchor.x, p->anchor.y};
     if (!ClientToScreen(s->parent->native_handle, &at)) return false;
     MONITORINFO m = {.cbSize = sizeof(m)};
@@ -326,10 +337,10 @@ static bool reposition(struct yasl_surface *s, const struct yasl_private_popup_s
     int width = p->content_size.x ? p->content_size.x : p->size.x - p->content_offset.x;
     int height = p->content_size.y ? p->content_size.y : p->size.y - p->content_offset.y;
     int x = popup_axis(at.x, p->anchor.width, width, m.rcWork.left, m.rcWork.right,
-                       p->anchor_edges, p->gravity, p->constraints, YASL_EDGE_LEFT, YASL_EDGE_RIGHT,
+                       anchor, gravity, p->constraints, YASL_EDGE_LEFT, YASL_EDGE_RIGHT,
                        YASL_ADJUST_FLIP_X, YASL_ADJUST_SLIDE_X);
     int y = popup_axis(at.y, p->anchor.height, height, m.rcWork.top, m.rcWork.bottom,
-                       p->anchor_edges, p->gravity, p->constraints, YASL_EDGE_TOP, YASL_EDGE_BOTTOM,
+                       anchor, gravity, p->constraints, YASL_EDGE_TOP, YASL_EDGE_BOTTOM,
                        YASL_ADJUST_FLIP_Y, YASL_ADJUST_SLIDE_Y);
     return SetWindowPos(s->native_handle, HWND_TOP, x - p->content_offset.x,
                         y - p->content_offset.y, p->size.x, p->size.y,

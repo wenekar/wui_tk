@@ -616,7 +616,10 @@ and resolved content size must fit in size. Anchor extents must be nonnegative.
 Dimensions must be positive, at most 32767, and fit an INT32_MAX-byte buffer;
 backends may impose further limits after scaling or resolving placement. */
 struct yasl_private_popup_spec {
-    unsigned anchor_edges, gravity, constraints;
+    /** Anchor and gravity use the xdg_positioner enumerations (0 through 8). */
+    unsigned anchor_edges, gravity;
+    /** Bitwise combination of YASL_ADJUST_* flags. */
+    unsigned constraints;
     /** Full popup framebuffer extent in device pixels, including transparent margins. */
     struct yasl_private_vector2i size;
     /** Rectangle in parent framebuffer coordinates, in device pixels. */

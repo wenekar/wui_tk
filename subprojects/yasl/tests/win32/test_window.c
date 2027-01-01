@@ -14,6 +14,39 @@ static bool next(yasl_surface *s, enum yasl_event_type type, yasl_event *e)
     return false;
 }
 
+static void test_popup_placement(yasl_surface *parent, yasl_surface *popup, HWND hwnd)
+{
+    /* Specify exact device pixels at any scale, including asymmetric shadow insets. */
+    double scale = yasl_surface_get_info(parent).scale;
+    struct yasl_popup_options options = {
+        .width = 96, .height = 80, .x = 140 / scale, .y = 110 / scale,
+        .anchor_width = 40 / scale, .anchor_height = 24 / scale,
+        .content_x = 8 / scale, .content_y = 6 / scale,
+        .content_width = 64 / scale, .content_height = 48 / scale,
+    };
+    static const struct { unsigned anchor, gravity; int x, y; } cases[] = {
+        {YASL_EDGE_BOTTOM | YASL_EDGE_LEFT, YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT, 0, 24},
+        {YASL_EDGE_TOP | YASL_EDGE_RIGHT, YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT, 40, 0},
+        {YASL_EDGE_BOTTOM | YASL_EDGE_RIGHT, YASL_EDGE_TOP | YASL_EDGE_LEFT, -24, -24},
+        {YASL_EDGE_TOP | YASL_EDGE_LEFT, YASL_EDGE_TOP | YASL_EDGE_RIGHT, 0, -48},
+        {YASL_EDGE_LEFT, YASL_EDGE_RIGHT, 0, -12},
+        {YASL_EDGE_RIGHT, YASL_EDGE_LEFT, -24, -12},
+        {YASL_EDGE_TOP, YASL_EDGE_BOTTOM, -12, 0},
+        {YASL_EDGE_BOTTOM, YASL_EDGE_TOP, -12, -24},
+        {0, 0, -12, -12},
+    };
+    POINT origin = {140 - 8, 110 - 6};
+    assert(ClientToScreen(GetWindow(hwnd, GW_OWNER), &origin));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        options.anchor = cases[i].anchor;
+        options.gravity = cases[i].gravity;
+        assert(yasl_popup_reposition(popup, &options) == 0);
+        RECT rect;
+        assert(GetWindowRect(hwnd, &rect));
+        assert(rect.left == origin.x + cases[i].x && rect.top == origin.y + cases[i].y);
+    }
+}
+
 static void test_popup(yasl_surface *parent)
 {
     struct yasl_popup_options options = {.width = 90, .height = 70, .x = 140, .y = 110};
@@ -48,6 +81,7 @@ static void test_popup(yasl_surface *parent)
     memset(f.pixels, 0, (size_t)f.stride_bytes * f.pixel_height);
     assert(yasl_cpu_commit(popup, NULL, 0, 0) == 0);
     assert(GetWindowRect(hwnd, &after) && EqualRect(&before, &after));
+    test_popup_placement(parent, popup, hwnd);
     assert(yasl_surface_destroy(popup) == 0);
 }
 
