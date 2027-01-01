@@ -293,6 +293,12 @@ void wui_tk_yasl_host_remove(wui_tk_yasl_host *host, wui_tk_yasl_window *w)
     }
     for (int i = 0; i < host->count; i++) {
         if (host->windows[i] == w) {
+            /* Display loss still visits closing windows. Drop the borrowed
+             * session before observer replacement stops updating this window. */
+            if (w->timing.input_ns) {
+                wui_tk_session_defer(&w->timing, WUI_TK_SESSION_CLOSING, false);
+            }
+            wui_tk_session_attach(&w->timing, NULL);
             memmove(&host->windows[i], &host->windows[i + 1],
                     (size_t)(host->count - i - 1) * sizeof(*host->windows));
             host->windows[--host->count] = NULL;

@@ -525,6 +525,37 @@ static void test_present_flush(void)
     assert(log.reports == 4u);
 }
 
+static void test_session_detach_before_reap(void)
+{
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session && wui_tk_session_start(session, 16) == WUI_TK_OK);
+    wui_tk_yasl_host_set_observer(&f.host, wui_tk_session_observer(session));
+
+    wui_tk_session_input input;
+    assert(wui_tk_session_input_begin(&f.w->timing, &input));
+    wui_tk_yasl_window_redraw(f.w);
+    wui_tk_session_input_end(&f.w->timing, &input, WUI_TK_SESSION_KEY_PRESS);
+    assert(f.w->timing.input_ns);
+    size_t before_close = wui_tk_session_get_stats(session).count;
+    wui_tk_yasl_window_close(f.w);
+    assert(!f.host.count && f.host.closing == f.w);
+    wui_tk_yasl_host_set_observer(&f.host, NULL);
+    wui_tk_session_stats stats = wui_tk_session_get_stats(session);
+    wui_tk_session_destroy(session);
+
+    /* A display disconnect also visits closed windows that the host has yet to reap. */
+    fixture_dispatch(&f, (struct yasl_event){
+        .type = YASL_EVENT_DISPLAY_LOST, .action = YASL_LOST_RECONNECTING,
+    });
+    assert(!f.w->timing.session && !f.w->timing.input_ns);
+    assert(stats.count == before_close + 1u); /* Closing cancels the pending redraw once. */
+    wui_tk_yasl_host_reap(&f.host);
+    f.w = NULL;
+    fixture_done(&f);
+}
+
 /* Steps loop until w draws a frame or timeout_ms passes. Returns the milliseconds it waited,
  * or -1 when no frame drew. */
 #ifndef __APPLE__
@@ -1343,6 +1374,7 @@ int main(void)
     test_present_eviction();
     test_present_observer_replaced();
     test_present_flush();
+    test_session_detach_before_reap();
 #ifndef __APPLE__
     test_present_frame_timer();
     test_present_failed_commit();
