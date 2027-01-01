@@ -127,8 +127,12 @@ static void activate(
         open_submenu(m, level->depth, index, false);
         return;
     }
+    /* The action can replace this menu in the same layer. */
+    uint32_t generation = m->state.generation;
     emit(m, &level->widget, WUI_TK_ACTION_ACTIVATE, it->action, index, modifiers);
-    wui_tk_menu_close(m);
+    if (m->state.generation == generation) {
+        wui_tk_menu_close(m);
+    }
 }
 
 static wui_tk_rect2i child_rect(const wui_tk_menu *m, int32_t depth) {

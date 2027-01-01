@@ -366,8 +366,8 @@ typedef struct wui_tk_menu_desc {
 /* Opens the layer's menu from desc. Returns false for a NULL layer, invalid descriptor,
  * or failure to create menu items. */
 WUI_TK_EXPORT bool wui_tk_menu_show(wui_tk_menu_layer *layer, const wui_tk_menu_desc *desc);
-/* Sets the menu action callback and its borrowed userdata. Pass NULL fn to clear the
- * handler. Accepts a NULL menu. */
+/* Sets the menu action callback and its borrowed userdata. A replacement menu opened by
+ * the activation callback stays open. Pass NULL fn to clear the handler. Accepts a NULL menu. */
 WUI_TK_EXPORT void wui_tk_menu_set_action_handler(wui_tk_menu *m, wui_tk_action_fn fn, void *userdata);
 /* Registers the callback that provides submenu items for a menu item, with its borrowed
  * userdata. Pass NULL fn to clear the provider. Accepts a NULL menu. */

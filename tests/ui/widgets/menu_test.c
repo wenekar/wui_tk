@@ -146,6 +146,34 @@ static void close_handler_can_close_again_test(void) {
     teardown(&f);
 }
 
+static bool replace_on_activate(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    struct fixture *f = userdata;
+    on_action(source, action, f);
+    if (action->kind == WUI_TK_ACTION_ACTIVATE) {
+        assert(wui_tk_menu_show(&f->layer, &(wui_tk_menu_desc){
+            .items = SUB_ITEMS, .count = 2, .on_action = on_action, .userdata = f,
+        }));
+    }
+    return true;
+}
+
+static void activate_can_replace_menu_test(void) {
+    struct fixture f;
+    setup(&f, NULL);
+    wui_tk_menu_set_action_handler(&f.menu, replace_on_activate, &f);
+    open_menu(&f, ITEMS, N_ITEMS);
+    wui_tk_vec2i p = center(item_rect(&f, 0, 0));
+    pointer(&f, WUI_TK_POINTER_PRESS, p, 1);
+    pointer(&f, WUI_TK_POINTER_RELEASE, p, 2);
+    assert(f.activated == 1 && f.closes == 1);
+    assert(wui_tk_menu_is_open(&f.menu) && wui_tk_surface_has_modal(&f.surface));
+    key(&f, WUI_TK_UI_KEY_DOWN);
+    key(&f, WUI_TK_UI_KEY_ENTER);
+    assert(f.activated == 100 && f.closes == 2);
+    assert(!wui_tk_menu_is_open(&f.menu) && !wui_tk_surface_has_modal(&f.surface));
+    teardown(&f);
+}
+
 static void closed_menu_does_nothing_test(void) {
     struct fixture f;
     setup(&f, NULL);
@@ -637,6 +665,7 @@ static void menu_empty_null_text_event_test(void) {
 
 int main(void) {
     close_handler_can_close_again_test();
+    activate_can_replace_menu_test();
     closed_menu_does_nothing_test();
     open_and_keyboard_test();
     menu_action_focus_survives_close_test();
