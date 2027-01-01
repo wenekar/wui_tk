@@ -395,7 +395,7 @@ function parseTrace(text) {
   events.sort((a, b) => a.ts - b.ts);
   const lanes = categories.map(cat => ({cat, indices: [], longest: 0}));
   const frames = new Map();
-  const timed = [], submitted = [], measured = [], estimated = [];
+  const cpuFrames = [], submitted = [], measured = [], estimated = [];
   let stall = -1;
   events.forEach((event, i) => {
     const lane = lanes[categories.indexOf(event.cat)];
@@ -407,14 +407,14 @@ function parseTrace(text) {
       frames.get(key).push(i);
     }
     if (event.cat === 'stall' && (stall < 0 || events[stall].dur < event.dur)) stall = i;
-    if (event.cat === 'frame' && event.ph === 'X' && event.args.cpu_us !== undefined) timed.push(i);
+    if (event.cat === 'frame' && event.ph === 'X' && event.args.cpu_us !== undefined) cpuFrames.push(i);
     if (event.cat === 'present' && event.args.input_to_present_us !== undefined) submitted.push(i);
     if (event.cat === 'display' && event.name === 'Presented' && event.args.input_to_screen_us !== undefined) {
       (event.args.estimated ? estimated : measured).push(i);
     }
   });
   return {
-    duration, events, frames, stall, timed, submitted, measured, estimated,
+    duration, events, frames, stall, cpuFrames, submitted, measured, estimated,
     lanes: lanes.filter(lane => lane.indices.length),
     warning: warnings.join(' ')
   };
@@ -427,7 +427,7 @@ let timer = 0, lastTick, lastInspection;
 const canvas = $('timeline');
 
 function showSummary() {
-  const {events, duration, frames, warning, stall, timed, submitted, measured, estimated} = trace;
+  const {events, duration, frames, warning, stall, cpuFrames, submitted, measured, estimated} = trace;
   $('summary').textContent = brief(duration) + ' · ' + quantity(events.length, 'event') + ' · ' +
     quantity(frames.size, 'frame ID');
   $('warning').textContent = warning;
@@ -440,13 +440,15 @@ function showSummary() {
   }
 
   const costs = $('costs'), latency = $('latency');
+  // Rank matching frames when CPU samples exist. Keep the timeline in start order.
+  const frameIndices = trace.lanes.find(lane => lane.cat === 'frame')?.indices || [];
+  const elapsed = cpuFrames.length ? cpuFrames.slice() : frameIndices.filter(i => events[i].ph === 'X');
   costs.replaceChildren();
-  costs.hidden = !timed.length;
+  costs.hidden = !elapsed.length;
   latency.replaceChildren();
-  // Compare the same frames, ranking each metric independently.
   const metrics = [
-    [costs, 'UI thread CPU', timed, i => events[i].args.cpu_us],
-    [costs, 'Frame elapsed', timed.slice(), i => events[i].dur],
+    [costs, 'UI thread CPU', cpuFrames, i => events[i].args.cpu_us],
+    [costs, 'Frame elapsed', elapsed, i => events[i].dur],
     [latency, 'Input → present', submitted, i => events[i].args.input_to_present_us],
     [latency, 'Input → screen', measured, i => events[i].args.input_to_screen_us],
     [latency, 'Estimated input → screen', estimated, i => events[i].args.input_to_screen_us],

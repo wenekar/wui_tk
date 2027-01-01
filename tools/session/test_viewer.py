@@ -93,7 +93,8 @@ class ViewerTests(unittest.TestCase):
         expect(page.locator("#related button").last).to_contain_text("Presented")
         expect(page.locator("#latency")).to_contain_text("Input → screen (1)")
         expect(page.locator("#latency")).to_contain_text("Estimated input → screen (1)")
-        expect(page.locator("#costs")).to_be_hidden()
+        expect(page.locator("#costs")).to_contain_text("Frame elapsed (1)")
+        expect(page.locator("#costs")).not_to_contain_text("UI thread CPU")
         page.get_by_role("button", name="Max 200 µs", exact=True).click()
         expect(page.locator("#identity")).to_have_text("Window 1 · Frame #2")
         expect(page.locator("#details")).to_contain_text("Presented")
@@ -200,6 +201,25 @@ class ViewerTests(unittest.TestCase):
         expect(page.locator("#details")).to_contain_text("0.125 µs early")
         page.locator("#query").fill("cpu")
         expect(page.locator("#rows tr")).to_have_count(1)
+
+    def test_elapsed_frame_percentiles_without_cpu_samples(self):
+        frames = [event("frame", "Frame", 100 * i, 19 - i, window=1, frame=i + 1)
+                  for i in reversed(range(20))]
+        self.load(recording(frames + [
+            event("input", "Key press", 0, 500, cpu_us=2, window=1),
+            event("frame", "Instant", 10, window=1, frame=21),
+            event("frame", "Invalid", 30, -1, window=1, frame=22),
+        ]))
+        page = self.page
+        expect(page.locator("#costs")).to_contain_text("Frame elapsed (20)")
+        expect(page.locator("#costs")).not_to_contain_text("UI thread CPU")
+        for label, frame in [("P50 9 µs", 11), ("P95 18 µs", 2), ("Max 19 µs", 1)]:
+            page.get_by_role("button", name=label, exact=True).click()
+            expect(page.locator("#identity")).to_have_text(f"Window 1 · Frame #{frame}")
+        page.locator("#category").select_option("frame")
+        expect(page.locator("#rows tr:first-child td:nth-child(3)")).to_have_text("#1")
+        self.load(recording([event("input", "Pointer move", 0, 3, cpu_us=2)]))
+        expect(page.locator("#costs")).to_be_hidden()
 
     def test_frame_percentiles_use_matching_samples(self):
         self.load(recording([
