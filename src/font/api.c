@@ -250,11 +250,15 @@ wui_tk_status wui_tk_font_get_settings(const wui_tk_font_session *session,
 }
 
 static int family_name_order(const void *a, const void *b) {
+    const char *left = *(const char *const *)a;
+    const char *right = *(const char *const *)b;
 #ifdef _WIN32
-    return _stricmp(*(const char *const *)a, *(const char *const *)b);
+    int order = _stricmp(left, right);
 #else
-    return strcasecmp(*(const char *const *)a, *(const char *const *)b);
+    int order = strcasecmp(left, right);
 #endif
+    /* Keep exact duplicates adjacent even when names differ only by case. */
+    return order ? order : strcmp(left, right);
 }
 
 wui_tk_status wui_tk_font_new_family_list(wui_tk_font_session *session,
@@ -270,13 +274,21 @@ wui_tk_status wui_tk_font_new_family_list(wui_tk_font_session *session,
     if (!list) {
         return WUI_TK_ERR_OUT_OF_MEMORY;
     }
-    size_t count = 0u;
-    char **names = wui_tk_font_list_families(session, &count);
-    if (names && count > 1u) {
-        qsort(names, count, sizeof(*names), family_name_order);
+    wui_tk_status status = wui_tk_font_list_families(session, list);
+    if (status != WUI_TK_OK) {
+        wui_tk_font_done_family_list(list);
+        return status;
     }
-    list->count = names ? count : 0u;
-    list->names = (const char *const *)names;
+    if (list->count > 1u) {
+        char **names = (char **)(uintptr_t)list->names;
+        qsort(names, list->count, sizeof(*names), family_name_order);
+        size_t kept = 1u;
+        for (size_t i = 1u; i < list->count; ++i) {
+            if (strcmp(names[kept - 1u], names[i]) == 0) free(names[i]);
+            else names[kept++] = names[i];
+        }
+        list->count = kept;
+    }
     *alist = list;
     return WUI_TK_OK;
 }

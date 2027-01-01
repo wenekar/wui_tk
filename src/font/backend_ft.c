@@ -285,44 +285,42 @@ static bool dw_family_name(void *family, const WCHAR *locale, WCHAR *name, UINT3
     return ok;
 }
 
-char **wui_tk_ft_dw_list_families(wui_tk_font_session *session, size_t *count) {
+wui_tk_status wui_tk_font_list_families(wui_tk_font_session *session,
+                                      wui_tk_font_family_list *list) {
     wui_tk_font_system *sys = wui_tk_font_shared_system(session);
-    if (!sys) return NULL;
+    if (!sys) return WUI_TK_ERR_OUT_OF_MEMORY;
     /* Retain the same collection used by face lookup without blocking
      * other glyph requests while DirectWrite reads localized names. */
     wui_tk_font_mutex_lock(&sys->mutex);
     void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
     if (collection) WUI_TK_DW_VTBL(collection, wui_tk_dw_unknown_vtbl)->AddRef(collection);
     wui_tk_font_mutex_unlock(&sys->mutex);
-    if (!collection) return NULL;
+    if (!collection) return WUI_TK_OK;
 
     const wui_tk_dw_collection_vtbl *cv = WUI_TK_DW_VTBL(collection, wui_tk_dw_collection_vtbl);
     UINT32 total = cv->GetFontFamilyCount(collection);
     char **names = calloc(total, sizeof(*names));
+    list->names = (const char *const *)names;
+    bool ok = !total || names;
     WCHAR locale[LOCALE_NAME_MAX_LENGTH] = {0};
     GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH);
-    for (UINT32 i = 0; names && i < total; ++i) {
+    for (UINT32 i = 0; ok && i < total; ++i) {
         void *family = NULL;
         if (FAILED(cv->GetFontFamily(collection, i, &family)) || !family) continue;
         WCHAR name[WUI_TK_FONT_FAMILY_NAME_MAX];
-        bool ok = dw_family_name(family, locale, name, WUI_TK_FONT_FAMILY_NAME_MAX);
+        bool read = dw_family_name(family, locale, name, WUI_TK_FONT_FAMILY_NAME_MAX);
         dw_release(family);
-        if (!ok) continue;
+        if (!read) continue;
 
         char utf8[3 * WUI_TK_FONT_FAMILY_NAME_MAX];
         if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, utf8, sizeof(utf8),
                                 NULL, NULL) <= 1) continue;
-        names[*count] = _strdup(utf8);
-        if (!names[*count]) {
-            while (*count) free(names[--*count]);
-            free(names);
-            names = NULL;
-            break;
-        }
-        ++*count;
+        names[list->count] = _strdup(utf8);
+        if (names[list->count]) ++list->count;
+        else ok = false;
     }
     dw_release(collection);
-    return names;
+    return ok ? WUI_TK_OK : WUI_TK_ERR_OUT_OF_MEMORY;
 }
 
 /* Finds family_w in the system collection and writes the file of its face nearest to the CSS

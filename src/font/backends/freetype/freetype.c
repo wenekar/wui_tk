@@ -23,20 +23,18 @@ struct wui_tk_cell_font_handle {
     bool monospace;
 };
 
-char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
-    if (!count) {
-        return NULL;
-    }
-    *count = 0u;
+#ifndef _WIN32
+wui_tk_status wui_tk_font_list_families(wui_tk_font_session *session,
+                                      wui_tk_font_family_list *list) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
-    if (!session || !wui_tk_ft_fc_pin(session)) {
-        return NULL;
+    if (!wui_tk_ft_fc_pin(session)) {
+        return WUI_TK_OK;
     }
     const wui_tk_fc_api *fc = wui_tk_fc_get();
     FcConfig *cfg = wui_tk_ft_fc_config(session);
     if (!fc || !cfg) {
         wui_tk_ft_fc_unpin(session);
-        return NULL;
+        return WUI_TK_OK;
     }
     wui_tk_ft_fc_query_lock();
     FcPattern *pattern = fc->FcPatternCreate();
@@ -54,44 +52,24 @@ char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
             !family) {
             continue;
         }
-        bool duplicate = false;
-        for (size_t j = 0u; j < *count; j++) {
-            if (strcmp(names[j], (const char *)family) == 0) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate) {
-            continue;
-        }
-        names[*count] = strdup((const char *)family);
-        if (!names[*count]) {
-            ok = false;
-        } else {
-            (*count)++;
-        }
+        names[list->count] = strdup((const char *)family);
+        if (names[list->count]) ++list->count;
+        else ok = false;
     }
     if (fonts) fc->FcFontSetDestroy(fonts);
     if (objects) fc->FcObjectSetDestroy(objects);
     if (pattern) fc->FcPatternDestroy(pattern);
     wui_tk_ft_fc_query_unlock();
     wui_tk_ft_fc_unpin(session);
-    if (!ok) {
-        for (size_t i = 0u; i < *count; i++) {
-            free(names[i]);
-        }
-        free(names);
-        names = NULL;
-        *count = 0u;
-    }
-    return names;
-#elif defined(_WIN32)
-    return wui_tk_ft_dw_list_families(session, count);
+    list->names = (const char *const *)names;
+    return ok ? WUI_TK_OK : WUI_TK_ERR_OUT_OF_MEMORY;
 #else
     (void)session;
-    return NULL;
+    (void)list;
+    return WUI_TK_OK;
 #endif
 }
+#endif
 
 static const char *env_first(const char *a, const char *b) {
     const char *v = getenv(a);

@@ -389,18 +389,15 @@ static void test_family_list(wui_tk_font_session *session) {
     assert(wui_tk_font_new_family_list(NULL, &list) == WUI_TK_ERR_INVALID_ARG);
     assert(wui_tk_font_new_family_list(session, &list) == WUI_TK_OK);
     assert(list);
-    if (list->count == 0u) {
-        printf("test_font_public: no installed families enumerated; skipping order checks\n");
+    wui_tk_font_family_list *next = NULL;
+    assert(wui_tk_font_new_family_list(session, &next) == WUI_TK_OK);
+    assert(next && next != list);
+    if (list->count && next->count) {
+        assert(next->names != list->names);
+        assert(next->names[0] != list->names[0]);
     }
-    for (size_t i = 0u; i < list->count; i++) {
-        assert(list->names[i] && list->names[i][0] != '\0');
-        if (i > 0u) {
-            assert(strcasecmp(list->names[i - 1u], list->names[i]) <= 0);
-        }
-        for (size_t j = i + 1u; j < list->count; j++) {
-            assert(strcmp(list->names[i], list->names[j]) != 0);
-        }
-    }
+    wui_tk_font_done_family_list(next);
+    if (list->count) assert(list->names[0][0] != '\0');
     wui_tk_font_done_family_list(list);
     wui_tk_font_done_family_list(NULL);
 }

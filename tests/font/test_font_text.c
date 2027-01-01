@@ -21,6 +21,7 @@
 #include <string.h>
 #ifndef _WIN32
 #  include <pthread.h>
+#  include <strings.h>
 #endif
 
 static bool pin_session_fc(wui_tk_font_session *s) {
@@ -581,6 +582,18 @@ static size_t session_family_count(wui_tk_font_session *session) {
     wui_tk_font_family_list *list = NULL;
     assert(wui_tk_font_new_family_list(session, &list) == WUI_TK_OK);
     size_t count = list->count;
+    for (size_t i = 0u; i < count; ++i) {
+        const char *name = list->names[i];
+        assert(name && *name);
+        if (i == 0u) continue;
+        const char *previous = list->names[i - 1u];
+#ifdef _WIN32
+        int order = _stricmp(previous, name);
+#else
+        int order = strcasecmp(previous, name);
+#endif
+        assert(order < 0 || (order == 0 && strcmp(previous, name) < 0));
+    }
     wui_tk_font_done_family_list(list);
     return count;
 }

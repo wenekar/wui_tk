@@ -188,18 +188,15 @@ static bool ct_session_attach_url_locked(struct wui_tk_ct_session *ct, CFURLRef 
     return true;
 }
 
-char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
+wui_tk_status wui_tk_font_list_families(wui_tk_font_session *session,
+                                      wui_tk_font_family_list *list) {
     (void)session;
-    if (!count) {
-        return NULL;
-    }
-    *count = 0u;
     register_bundled_fonts(true);
     @autoreleasepool {
         CTFontCollectionRef collection =
             CTFontCollectionCreateFromAvailableFonts(NULL);
         if (!collection) {
-            return NULL;
+            return WUI_TK_OK;
         }
         CFArrayRef families = CTFontCollectionCreateMatchingFontDescriptors(collection);
         CFRelease(collection);
@@ -222,26 +219,16 @@ char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
             }
             [seen addObject:ns_family];
             const char *name = [ns_family UTF8String];
-            names[*count] = name ? strdup(name) : NULL;
+            names[list->count] = name ? strdup(name) : NULL;
             CFRelease(family);
-            if (!names[*count]) {
-                ok = false;
-            } else {
-                (*count)++;
-            }
+            if (names[list->count]) ++list->count;
+            else ok = false;
         }
         if (families) {
             CFRelease(families);
         }
-        if (!ok) {
-            for (size_t i = 0u; i < *count; i++) {
-                free(names[i]);
-            }
-            free(names);
-            names = NULL;
-            *count = 0u;
-        }
-        return names;
+        list->names = (const char *const *)names;
+        return ok ? WUI_TK_OK : WUI_TK_ERR_OUT_OF_MEMORY;
     }
 }
 
