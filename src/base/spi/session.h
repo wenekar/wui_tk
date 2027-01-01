@@ -12,7 +12,10 @@ bool wui_tk_session_frame_begin(wui_tk_session *session, uint32_t window,
 
 /* Returns NULL outside a recording frame on this thread. */
 wui_tk_session *wui_tk_session_current(void);
+/* Records why the renderer skipped the current step. */
 void wui_tk_session_skip(wui_tk_session *session, const char *reason);
+
+/* Completes a render span and records a separate skip if skip_reason is non-NULL. */
 void wui_tk_session_render(wui_tk_session *session, const char *name, uint64_t start_ns,
                            const char *renderer, const char *skip_reason);
 

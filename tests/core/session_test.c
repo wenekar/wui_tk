@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static uint64_t begin_submit(wui_tk_session_track *t, bool input) {
     if (input) {
@@ -123,6 +124,7 @@ static void test_acceptance(const char *path) {
     report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
     wui_tk_session_timing after = wui_tk_session_get_timing(s);
     assert(after.input_to_screen_ns == good.input_to_screen_ns && !after.input_screen_estimated);
+    assert(after.frame_elapsed_ns == good.frame_elapsed_ns && after.frame_cpu_ns == good.frame_cpu_ns);
     wui_tk_session_stop(s);
     assert(wui_tk_session_save(s, path) == WUI_TK_OK);
     FILE *f = fopen(path, "rb");
@@ -147,6 +149,46 @@ static void test_acceptance(const char *path) {
     assert(!wui_tk_session_get_timing(s).has_input_screen);
     wui_tk_session_destroy(s);
 }
+
+#if defined(CLOCK_THREAD_CPUTIME_ID) && defined(__linux__)
+static void test_thread_time(const char *path) {
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s);
+    wui_tk_session_track t;
+    wui_tk_session_attach(&t, wui_tk_session_observer(s));
+    wui_tk_session_set_live(s, true);
+    assert(!wui_tk_session_get_timing(s).frame_elapsed_ns);
+    assert(wui_tk_session_start(s, 16) == WUI_TK_OK);
+    wui_tk_session_input input;
+    assert(wui_tk_session_input_begin(&t, &input));
+    struct timespec wait = { .tv_nsec = 24000000 };
+    assert(nanosleep(&wait, NULL) == 0);
+    wui_tk_session_note_redraw(&t);
+    wui_tk_session_input_end(&t, &input, WUI_TK_SESSION_SCROLL);
+    assert(wui_tk_session_track_begin(&t));
+    assert(nanosleep(&wait, NULL) == 0);
+    wui_tk_session_frame_end(s, true);
+    wui_tk_session_timing time = wui_tk_session_get_timing(s);
+    assert(time.frame_cpu_ns && time.frame_elapsed_ns >= time.frame_cpu_ns + WUI_TK_MS_TO_NS(12));
+    wui_tk_session_stop(s);
+    assert(wui_tk_session_save(s, path) == WUI_TK_OK);
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    char line[512];
+    int samples = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "\"cat\":\"input\"") || strstr(line, "\"cat\":\"frame\"") ||
+            strstr(line, "\"name\":\"Input dispatch\"") || strstr(line, "\"name\":\"Frame work\"")) {
+            assert(strstr(line, "\"cpu_us\":"));
+            ++samples;
+        }
+    }
+    assert(!ferror(f) && samples == 4);
+    fclose(f);
+    assert(remove(path) == 0);
+    wui_tk_session_destroy(s);
+}
+#endif
 
 static void test_dispatch_boundaries(void) {
     wui_tk_session *s = wui_tk_session_create();
@@ -285,6 +327,9 @@ int main(void) {
     int n = snprintf(path, sizeof(path), "%s/session.wui.json", dir);
     assert(n > 0 && (size_t)n < sizeof(path));
     test_acceptance(path);
+#if defined(CLOCK_THREAD_CPUTIME_ID) && defined(__linux__)
+    test_thread_time(path);
+#endif
     test_save(path);
 #ifdef _WIN32
     assert(_rmdir(dir) == 0);

@@ -25,9 +25,13 @@ typedef struct wui_tk_session_stats {
 
 /* The latest input sample and the latest display sample. Input times start
  * at dispatch of the first input that requested a redraw. They share a frame.
- * Display times can advance on frames without input. A zero refresh interval
- * means the host has no refresh information. Check the flags before use. */
+ * Display times can advance on frames without input. Frame elapsed time
+ * and UI thread CPU time describe the last accepted frame, which can still
+ * await display feedback. A zero frame or refresh time means the sample is
+ * unavailable. Check the flags before using input and display times. */
 typedef struct wui_tk_session_timing {
+    uint64_t frame_elapsed_ns;
+    uint64_t frame_cpu_ns;
     uint64_t input_to_present_ns;
     uint64_t input_to_screen_ns;
     uint64_t present_to_screen_ns;
@@ -73,7 +77,7 @@ WUI_TK_EXPORT wui_tk_session_stats wui_tk_session_get_stats(
     wui_tk_session *session);
 
 /* Writes a stopped recording to a new UTF-8 path as Chrome Trace Event JSON.
- * The caller may save on a worker while the UI reads stats and collects live
+ * The caller can save on a worker while the UI reads stats and collects live
  * timing. The recording survives success and failure. Returns WUI_TK_ERR_IO
  * for an existing file or I/O failure and WUI_TK_ERR_INVALID_ARG for an
  * empty or NULL path, a NULL session, or no stopped recording. */

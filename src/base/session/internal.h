@@ -23,13 +23,11 @@ struct session_id {
 struct session_event {
     uint64_t start_ns;
     uint64_t duration_ns;
+    uint64_t cpu_ns;
     const char *name;
     union {
         const char *reason;
-        struct {
-            uint64_t cpu_ns;
-            uint64_t planned_start_ns;
-        } frame;
+        uint64_t planned_start_ns;
     };
     union {
         uint64_t input_ns;
@@ -102,8 +100,8 @@ struct wui_tk_session {
 
 void wui_tk_session_append_locked(wui_tk_session *s, struct session_event event);
 void wui_tk_session_stall_locked(wui_tk_session *s, struct session_id id, const char *name,
-                                 uint64_t start_ns, uint64_t duration_ns, uint32_t refresh_ns,
-                                 unsigned periods);
+                                 uint64_t start_ns, uint64_t duration_ns, uint64_t cpu_ns,
+                                 uint32_t refresh_ns, unsigned periods);
 void wui_tk_session_init_observer(wui_tk_session *s);
 void wui_tk_session_finish_present_locked(wui_tk_session *s, bool submitted, uint64_t now);
 

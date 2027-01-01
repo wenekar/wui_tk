@@ -47,10 +47,11 @@ typedef enum wui_tk_session_skip_reason {
 typedef struct wui_tk_session_input {
     struct wui_tk_session_input *outer;
     uint64_t start_ns;
+    uint64_t cpu_start_ns;
     uint32_t frame;
 } wui_tk_session_input;
 
-/* Zero-initialized storage per window. The host may check session and
+/* Zero-initialized storage per window. The host can check session and
  * dispatch for NULL to bypass inactive hooks and input_ns for a pending
  * redraw request. Other fields are private. */
 typedef struct wui_tk_session_track {

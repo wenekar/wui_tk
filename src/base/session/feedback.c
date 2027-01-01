@@ -81,7 +81,7 @@ static void presented(wui_tk_session *s, const struct session_present *p,
         /* One queued refresh plus scanout is ordinary for FIFO displays. */
         if (!estimated) {
             wui_tk_session_stall_locked(s, p->id, "Display wait", p->submit_ns, duration_ns,
-                                         info->refresh_ns, 2);
+                                         0, info->refresh_ns, 2);
         }
         if (info->received_ns >= screen_ns) {
             wui_tk_session_append_locked(s, (struct session_event){
