@@ -34,47 +34,6 @@
 
 /* ---- Platform synchronization helpers ---- */
 
-static bool vk_mutex_init(wui_tk_vk_mutex *m) {
-#ifdef _WIN32
-    InitializeSRWLock(m);
-    return true;
-#else
-    return pthread_mutex_init(m, NULL) == 0;
-#endif
-}
-
-static void vk_mutex_destroy(wui_tk_vk_mutex *m) {
-#ifdef _WIN32
-    (void)m;
-#else
-    (void)pthread_mutex_destroy(m);
-#endif
-}
-
-static void vk_mutex_lock(wui_tk_vk_mutex *m) {
-#ifdef _WIN32
-    AcquireSRWLockExclusive(m);
-#else
-    (void)pthread_mutex_lock(m);
-#endif
-}
-
-static bool vk_mutex_trylock(wui_tk_vk_mutex *m) {
-#ifdef _WIN32
-    return TryAcquireSRWLockExclusive(m) != 0;
-#else
-    return pthread_mutex_trylock(m) == 0;
-#endif
-}
-
-static void vk_mutex_unlock(wui_tk_vk_mutex *m) {
-#ifdef _WIN32
-    ReleaseSRWLockExclusive(m);
-#else
-    (void)pthread_mutex_unlock(m);
-#endif
-}
-
 static bool vk_cond_init(wui_tk_vk_cond *c) {
 #ifdef _WIN32
     InitializeConditionVariable(c);
@@ -101,7 +60,7 @@ static void vk_cond_destroy(wui_tk_vk_cond *c) {
 #endif
 }
 
-static void vk_cond_wait(wui_tk_vk_cond *c, wui_tk_vk_mutex *m) {
+static void vk_cond_wait(wui_tk_vk_cond *c, wui_tk_mutex *m) {
 #ifdef _WIN32
     (void)SleepConditionVariableSRW(c, m, INFINITE, 0);
 #else
@@ -109,7 +68,7 @@ static void vk_cond_wait(wui_tk_vk_cond *c, wui_tk_vk_mutex *m) {
 #endif
 }
 
-static bool vk_cond_timedwait_until(wui_tk_vk_cond *c, wui_tk_vk_mutex *m, uint64_t deadline_ns) {
+static bool vk_cond_timedwait_until(wui_tk_vk_cond *c, wui_tk_mutex *m, uint64_t deadline_ns) {
     uint64_t now = wui_tk_time_now_ns();
     if (deadline_ns <= now) {
         return true;
@@ -873,7 +832,7 @@ static void sync_waiter_pending_locked(wui_tk_gpu_target *target, bool broadcast
         }
     }
 
-    vk_mutex_lock(&ts->waiter_mutex);
+    wui_tk_mutex_lock(&ts->waiter_mutex);
     bool prev_retired = ts->retired_has_pending;
     if (dev_lost) {
         ts->waiter_device_lost = true;
@@ -895,7 +854,7 @@ static void sync_waiter_pending_locked(wui_tk_gpu_target *target, bool broadcast
     if (broadcast || (broadcast_on_retired_edge && !prev_retired && retired_has_pending)) {
         vk_cond_broadcast(&ts->waiter_cond);
     }
-    vk_mutex_unlock(&ts->waiter_mutex);
+    wui_tk_mutex_unlock(&ts->waiter_mutex);
 }
 
 static void expire_hung_locked(wui_tk_gpu_target *target, uint64_t now_ns) {
@@ -1292,7 +1251,7 @@ void wui_tk_vk_timing_refresh_ui_props(wui_tk_gpu_target *target) {
         return;
     }
     /* Re-query on the UI thread under collect_lock so the collector reads consistent values. */
-    vk_mutex_lock(&ts->collect_lock);
+    wui_tk_mutex_lock(&ts->collect_lock);
     if (target->sc.swapchain && target->sc.uses_timing) {
         if (need_props) {
             atomic_store_explicit(&ts->timing_props_dirty, false, memory_order_relaxed);
@@ -1309,7 +1268,7 @@ void wui_tk_vk_timing_refresh_ui_props(wui_tk_gpu_target *target) {
             wui_tk_vk_cal_publish(&ts->cal_seqlock, &inv);
         }
     }
-    vk_mutex_unlock(&ts->collect_lock);
+    wui_tk_mutex_unlock(&ts->collect_lock);
 }
 
 void wui_tk_vk_timing_collect_inline(wui_tk_gpu_target *target) {
@@ -1320,12 +1279,12 @@ void wui_tk_vk_timing_collect_inline(wui_tk_gpu_target *target) {
         target->retire_count == 0u) {
         return;
     }
-    if (!vk_mutex_trylock(&target->timing.collect_lock)) {
+    if (!wui_tk_mutex_trylock(&target->timing.collect_lock)) {
         return;
     }
     wui_tk_vk_timing_collect_locked(target, wui_tk_time_now_ns());
     sync_waiter_pending_locked(target, false, false);
-    vk_mutex_unlock(&target->timing.collect_lock);
+    wui_tk_mutex_unlock(&target->timing.collect_lock);
 }
 
 void wui_tk_vk_timing_frame_start(wui_tk_gpu_target *target) {
@@ -1428,12 +1387,12 @@ static void waiter_body(wui_tk_gpu_target *target) {
     uint32_t fb_step = 0u;
 
     for (;;) {
-        vk_mutex_lock(&ts->waiter_mutex);
+        wui_tk_mutex_lock(&ts->waiter_mutex);
         for (;;) {
             if (ts->waiter_stop) {
                 atomic_store_explicit(&ts->waiter_busy_chain, 0u, memory_order_release);
                 vk_cond_broadcast(&ts->waiter_cond);
-                vk_mutex_unlock(&ts->waiter_mutex);
+                wui_tk_mutex_unlock(&ts->waiter_mutex);
                 return;
             }
             bool have_active = !ts->waiter_device_lost && !ts->active_chain_aborted &&
@@ -1462,7 +1421,7 @@ static void waiter_body(wui_tk_gpu_target *target) {
             /* Publish busy_chain before releasing waiter_mutex so a concurrent detach cannot
              * observe busy_chain == 0 and destroy sc before vkWaitForPresent2KHR begins. */
             atomic_store_explicit(&ts->waiter_busy_chain, chain, memory_order_release);
-            vk_mutex_unlock(&ts->waiter_mutex);
+            wui_tk_mutex_unlock(&ts->waiter_mutex);
 
             uint64_t slice = effective_slice_ns(target, refresh_ns);
             VkPresentWait2InfoKHR winfo = {
@@ -1479,58 +1438,58 @@ static void waiter_body(wui_tk_gpu_target *target) {
                  * vkWaitForPresent2KHR return time; entries whose timing arrives later (for
                  * example when Wayland wait2 wakes at repaint start before wp_presentation)
                  * receive the timestamp of the collection that actually obtains their result. */
-                vk_mutex_lock(&ts->collect_lock);
+                wui_tk_mutex_lock(&ts->collect_lock);
                 wui_tk_vk_timing_collect_locked(target, wake_ns);
                 bool still_pending = chain_has_pending_up_to_locked(target, chain, wait_id);
                 sync_waiter_pending_locked(target, false, false);
-                vk_mutex_unlock(&ts->collect_lock);
+                wui_tk_mutex_unlock(&ts->collect_lock);
 
                 uint64_t followup_ns = effective_followup_ns(target);
                 for (unsigned f = 0u; still_pending && f < VK_TIMING_MAX_FOLLOWUPS; f++) {
                     uint64_t dl = sat_add_u64(wui_tk_time_now_ns(), followup_ns);
-                    vk_mutex_lock(&ts->waiter_mutex);
+                    wui_tk_mutex_lock(&ts->waiter_mutex);
                     bool stop_now = ts->waiter_stop || ts->active_chain != chain;
                     if (!stop_now) {
                         (void)vk_cond_timedwait_until(&ts->waiter_cond, &ts->waiter_mutex, dl);
                         stop_now = ts->waiter_stop || ts->active_chain != chain;
                     }
-                    vk_mutex_unlock(&ts->waiter_mutex);
+                    wui_tk_mutex_unlock(&ts->waiter_mutex);
                     if (stop_now) {
                         break;
                     }
-                    vk_mutex_lock(&ts->collect_lock);
+                    wui_tk_mutex_lock(&ts->collect_lock);
                     wui_tk_vk_timing_collect_locked(target, wui_tk_time_now_ns());
                     still_pending = chain_has_pending_up_to_locked(target, chain, wait_id);
                     sync_waiter_pending_locked(target, false, false);
-                    vk_mutex_unlock(&ts->collect_lock);
+                    wui_tk_mutex_unlock(&ts->collect_lock);
                 }
                 if (still_pending) {
                     waited_ok_chain = chain;
                     waited_ok_id = wait_id;
                 }
             } else if (vr == VK_TIMEOUT) {
-                vk_mutex_lock(&ts->collect_lock);
+                wui_tk_mutex_lock(&ts->collect_lock);
                 wui_tk_vk_timing_collect_locked(target, wake_ns);
                 uint64_t bound = effective_hung_bound_ns(target, refresh_ns);
                 if (wake_ns >= tail_submit_ns && (wake_ns - tail_submit_ns) >= bound) {
                     resolve_chain_up_to_locked(target, chain, wait_id, wake_ns, true);
                 }
                 sync_waiter_pending_locked(target, false, false);
-                vk_mutex_unlock(&ts->collect_lock);
+                wui_tk_mutex_unlock(&ts->collect_lock);
             } else if (vr == VK_ERROR_DEVICE_LOST) {
                 atomic_store_explicit(&ctx->device_lost, true, memory_order_release);
-                vk_mutex_lock(&ts->collect_lock);
+                wui_tk_mutex_lock(&ts->collect_lock);
                 for (uint32_t i = 0u; i < WUI_TK_VK_TIMING_RING_CAP; i++) {
                     resolve_entry_discarded_locked(target, &ts->ring[i], wake_ns, true);
                 }
-                vk_mutex_lock(&ts->waiter_mutex);
+                wui_tk_mutex_lock(&ts->waiter_mutex);
                 ts->waiter_device_lost = true;
                 ts->active_has_pending = false;
                 ts->retired_has_pending = false;
-                vk_mutex_unlock(&ts->waiter_mutex);
-                vk_mutex_unlock(&ts->collect_lock);
+                wui_tk_mutex_unlock(&ts->waiter_mutex);
+                wui_tk_mutex_unlock(&ts->collect_lock);
             } else {
-                vk_mutex_lock(&ts->collect_lock);
+                wui_tk_mutex_lock(&ts->collect_lock);
                 wui_tk_vk_timing_collect_locked(target, wake_ns);
                 bool is_active = target->sc.swapchain && target->sc.generation == chain;
                 /* Under U5=b, an OUT_OF_DATE wait2 return on a chain that was already detached
@@ -1542,22 +1501,22 @@ static void waiter_body(wui_tk_gpu_target *target) {
                     }
                     wui_tk_vk_timing_flush_chain_locked(target, chain, true);
                 }
-                vk_mutex_lock(&ts->waiter_mutex);
+                wui_tk_mutex_lock(&ts->waiter_mutex);
                 if (ts->active_chain == chain) {
                     ts->active_chain_aborted = true;
                     atomic_store_explicit(&ts->active_chain_aborted_atomic, true,
                                           memory_order_release);
                     ts->active_has_pending = false;
                 }
-                vk_mutex_unlock(&ts->waiter_mutex);
+                wui_tk_mutex_unlock(&ts->waiter_mutex);
                 sync_waiter_pending_locked(target, false, false);
-                vk_mutex_unlock(&ts->collect_lock);
+                wui_tk_mutex_unlock(&ts->collect_lock);
             }
 
-            vk_mutex_lock(&ts->waiter_mutex);
+            wui_tk_mutex_lock(&ts->waiter_mutex);
             atomic_store_explicit(&ts->waiter_busy_chain, 0u, memory_order_release);
             vk_cond_broadcast(&ts->waiter_cond);
-            vk_mutex_unlock(&ts->waiter_mutex);
+            wui_tk_mutex_unlock(&ts->waiter_mutex);
             continue;
         }
 
@@ -1617,7 +1576,7 @@ static void waiter_body(wui_tk_gpu_target *target) {
         }
         bool stopped = ts->waiter_stop;
         bool active_changed = (ts->active_chain != chain || ts->active_tail_id != wait_id);
-        vk_mutex_unlock(&ts->waiter_mutex);
+        wui_tk_mutex_unlock(&ts->waiter_mutex);
 
         if (stopped) {
             return;
@@ -1627,10 +1586,10 @@ static void waiter_body(wui_tk_gpu_target *target) {
         }
 
         uint64_t wake_ns = wui_tk_time_now_ns();
-        vk_mutex_lock(&ts->collect_lock);
+        wui_tk_mutex_lock(&ts->collect_lock);
         wui_tk_vk_timing_collect_locked(target, wake_ns);
         sync_waiter_pending_locked(target, false, false);
-        vk_mutex_unlock(&ts->collect_lock);
+        wui_tk_mutex_unlock(&ts->collect_lock);
 
         if (have_active && wake_ns >= active_deadline_ns && fb_step < 3u) {
             fb_step++;
@@ -1707,16 +1666,16 @@ bool wui_tk_vk_timing_init(wui_tk_gpu_target *target) {
     for (uint32_t i = 0u; i < WUI_TK_VK_TIMING_RING_CAP; i++) {
         atomic_init(&ts->ring[i].state, WUI_TK_VK_TRACK_FREE);
     }
-    if (!vk_mutex_init(&ts->collect_lock)) {
+    if (!wui_tk_mutex_init(&ts->collect_lock)) {
         return false;
     }
-    if (!vk_mutex_init(&ts->waiter_mutex)) {
-        vk_mutex_destroy(&ts->collect_lock);
+    if (!wui_tk_mutex_init(&ts->waiter_mutex)) {
+        wui_tk_mutex_destroy(&ts->collect_lock);
         return false;
     }
     if (!vk_cond_init(&ts->waiter_cond)) {
-        vk_mutex_destroy(&ts->waiter_mutex);
-        vk_mutex_destroy(&ts->collect_lock);
+        wui_tk_mutex_destroy(&ts->waiter_mutex);
+        wui_tk_mutex_destroy(&ts->collect_lock);
         return false;
     }
     ts->locks_initialized = true;
@@ -1729,20 +1688,20 @@ void wui_tk_vk_timing_destroy(wui_tk_gpu_target *target) {
     }
     wui_tk_vk_timing_stop_and_flush(target);
     vk_cond_destroy(&target->timing.waiter_cond);
-    vk_mutex_destroy(&target->timing.waiter_mutex);
-    vk_mutex_destroy(&target->timing.collect_lock);
+    wui_tk_mutex_destroy(&target->timing.waiter_mutex);
+    wui_tk_mutex_destroy(&target->timing.collect_lock);
     target->timing.locks_initialized = false;
 }
 
 void wui_tk_vk_timing_lock_collect(wui_tk_gpu_target *target) {
     if (target && target->timing.locks_initialized) {
-        vk_mutex_lock(&target->timing.collect_lock);
+        wui_tk_mutex_lock(&target->timing.collect_lock);
     }
 }
 
 void wui_tk_vk_timing_unlock_collect(wui_tk_gpu_target *target) {
     if (target && target->timing.locks_initialized) {
-        vk_mutex_unlock(&target->timing.collect_lock);
+        wui_tk_mutex_unlock(&target->timing.collect_lock);
     }
 }
 
@@ -1750,7 +1709,7 @@ bool wui_tk_vk_timing_trylock_collect(wui_tk_gpu_target *target) {
     if (!target || !target->timing.locks_initialized) {
         return false;
     }
-    return vk_mutex_trylock(&target->timing.collect_lock);
+    return wui_tk_mutex_trylock(&target->timing.collect_lock);
 }
 
 void wui_tk_vk_timing_detach_chain_locked(wui_tk_gpu_target *target, uint64_t chain_gen) {
@@ -1758,7 +1717,7 @@ void wui_tk_vk_timing_detach_chain_locked(wui_tk_gpu_target *target, uint64_t ch
         return;
     }
     wui_tk_vk_timing_state *ts = &target->timing;
-    vk_mutex_lock(&ts->waiter_mutex);
+    wui_tk_mutex_lock(&ts->waiter_mutex);
     if (ts->active_chain == chain_gen) {
         ts->active_swapchain = VK_NULL_HANDLE;
         ts->active_chain = 0u;
@@ -1770,7 +1729,7 @@ void wui_tk_vk_timing_detach_chain_locked(wui_tk_gpu_target *target, uint64_t ch
         atomic_store_explicit(&ts->active_chain_aborted_atomic, false, memory_order_release);
         vk_cond_broadcast(&ts->waiter_cond);
     }
-    vk_mutex_unlock(&ts->waiter_mutex);
+    wui_tk_mutex_unlock(&ts->waiter_mutex);
 }
 
 bool wui_tk_vk_timing_chain_is_busy(const wui_tk_gpu_target *target, uint64_t chain_gen) {
@@ -1786,11 +1745,11 @@ void wui_tk_vk_timing_wait_busy_chain_clear(wui_tk_gpu_target *target, uint64_t 
         return;
     }
     wui_tk_vk_timing_state *ts = &target->timing;
-    vk_mutex_lock(&ts->waiter_mutex);
+    wui_tk_mutex_lock(&ts->waiter_mutex);
     while (atomic_load_explicit(&ts->waiter_busy_chain, memory_order_acquire) == chain_gen) {
         vk_cond_wait(&ts->waiter_cond, &ts->waiter_mutex);
     }
-    vk_mutex_unlock(&ts->waiter_mutex);
+    wui_tk_mutex_unlock(&ts->waiter_mutex);
 }
 
 bool wui_tk_vk_timing_chain_has_pending_locked(const wui_tk_gpu_target *target,
@@ -1855,10 +1814,10 @@ int32_t wui_tk_vk_timing_begin_present(wui_tk_gpu_target *target, uint64_t prese
     wui_tk_vk_timing_state *ts = &target->timing;
     wui_tk_vk_swapchain *sc = &target->sc;
 
-    vk_mutex_lock(&ts->collect_lock);
+    wui_tk_mutex_lock(&ts->collect_lock);
     if (!sc->uses_timing || !sc->has_target_domain || sc->timing_queue_size == 0u ||
         sc->outstanding_timed >= sc->timing_queue_size) {
-        vk_mutex_unlock(&ts->collect_lock);
+        wui_tk_mutex_unlock(&ts->collect_lock);
         return -1;
     }
 
@@ -1871,7 +1830,7 @@ int32_t wui_tk_vk_timing_begin_present(wui_tk_gpu_target *target, uint64_t prese
         }
     }
     if (slot_idx < 0) {
-        vk_mutex_unlock(&ts->collect_lock);
+        wui_tk_mutex_unlock(&ts->collect_lock);
         return -1;
     }
 
@@ -1896,7 +1855,7 @@ int32_t wui_tk_vk_timing_begin_present(wui_tk_gpu_target *target, uint64_t prese
     sc->outstanding_timed++;
     sync_active_outstanding_locked(target);
     *out_attach_timing = true;
-    vk_mutex_unlock(&ts->collect_lock);
+    wui_tk_mutex_unlock(&ts->collect_lock);
     return slot_idx;
 }
 
@@ -1947,10 +1906,10 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
     if (pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR) {
         if (ring_idx < 0) {
             if (tracked) {
-                vk_mutex_lock(&ts->collect_lock);
+                wui_tk_mutex_lock(&ts->collect_lock);
                 deliver_immediate_discarded_locked(
                     target, hook, req, acquire_wait_ns, submit_ns, true);
-                vk_mutex_unlock(&ts->collect_lock);
+                wui_tk_mutex_unlock(&ts->collect_lock);
             }
             return;
         }
@@ -1963,7 +1922,7 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
         /* Spawn waiter outside collect_lock at the first timed present. */
         ensure_waiter_started(target);
 
-        vk_mutex_lock(&ts->collect_lock);
+        wui_tk_mutex_lock(&ts->collect_lock);
         wui_tk_vk_tracked_present *e = &ts->ring[ring_idx];
         e->submit_ns = submit_ns;
         bool dev_lost = target->ctx &&
@@ -2000,16 +1959,16 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
             }
         } else {
             atomic_store_explicit(&e->state, WUI_TK_VK_TRACK_PENDING, memory_order_release);
-            vk_mutex_lock(&ts->waiter_mutex);
+            wui_tk_mutex_lock(&ts->waiter_mutex);
             ts->active_swapchain = swapchain;
             ts->active_chain = chain_gen;
             ts->active_use_wait2 = use_wait2;
             ts->active_chain_aborted = false;
             atomic_store_explicit(&ts->active_chain_aborted_atomic, false, memory_order_release);
-            vk_mutex_unlock(&ts->waiter_mutex);
+            wui_tk_mutex_unlock(&ts->waiter_mutex);
             sync_waiter_pending_locked(target, true, false);
         }
-        vk_mutex_unlock(&ts->collect_lock);
+        wui_tk_mutex_unlock(&ts->collect_lock);
         (void)present_id;
         return;
     }
@@ -2020,7 +1979,7 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
                                 pres == VK_ERROR_OUT_OF_HOST_MEMORY ||
                                 pres == VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-    vk_mutex_lock(&ts->collect_lock);
+    wui_tk_mutex_lock(&ts->collect_lock);
     if (ring_idx >= 0) {
         wui_tk_vk_tracked_present *e = &ts->ring[ring_idx];
         e->submit_ns = submit_ns;
@@ -2056,14 +2015,14 @@ void wui_tk_vk_timing_finish_present(wui_tk_gpu_target *target, int32_t ring_idx
         for (uint32_t i = 0u; i < WUI_TK_VK_TIMING_RING_CAP; i++) {
             resolve_entry_discarded_locked(target, &ts->ring[i], submit_ns, true);
         }
-        vk_mutex_lock(&ts->waiter_mutex);
+        wui_tk_mutex_lock(&ts->waiter_mutex);
         ts->waiter_device_lost = true;
         ts->active_has_pending = false;
         ts->retired_has_pending = false;
         vk_cond_broadcast(&ts->waiter_cond);
-        vk_mutex_unlock(&ts->waiter_mutex);
+        wui_tk_mutex_unlock(&ts->waiter_mutex);
     }
-    vk_mutex_unlock(&ts->collect_lock);
+    wui_tk_mutex_unlock(&ts->collect_lock);
 }
 
 void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target) {
@@ -2072,14 +2031,14 @@ void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target) {
     }
     wui_tk_vk_timing_state *ts = &target->timing;
 
-    vk_mutex_lock(&ts->waiter_mutex);
+    wui_tk_mutex_lock(&ts->waiter_mutex);
     ts->waiter_stop = true;
     ts->active_swapchain = VK_NULL_HANDLE;
     ts->active_chain = 0u;
     ts->active_has_pending = false;
     ts->retired_has_pending = false;
     vk_cond_broadcast(&ts->waiter_cond);
-    vk_mutex_unlock(&ts->waiter_mutex);
+    wui_tk_mutex_unlock(&ts->waiter_mutex);
 
     if (ts->waiter_started) {
 #ifdef _WIN32
@@ -2092,7 +2051,7 @@ void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target) {
         ts->waiter_started = false;
     }
 
-    vk_mutex_lock(&ts->collect_lock);
+    wui_tk_mutex_lock(&ts->collect_lock);
     uint64_t now_ns = wui_tk_time_now_ns();
     wui_tk_vk_timing_collect_locked(target, now_ns);
     for (uint32_t i = 0u; i < WUI_TK_VK_TIMING_RING_CAP; i++) {
@@ -2107,5 +2066,5 @@ void wui_tk_vk_timing_stop_and_flush(wui_tk_gpu_target *target) {
     for (uint32_t i = 0u; i < target->retire_count && i < WUI_TK_VK_RETIRE_MAX; i++) {
         target->retired[i].outstanding_timed = 0u;
     }
-    vk_mutex_unlock(&ts->collect_lock);
+    wui_tk_mutex_unlock(&ts->collect_lock);
 }

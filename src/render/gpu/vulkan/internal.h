@@ -10,21 +10,16 @@
 #include "render/gpu/vulkan/present_policy.h"
 #include "render/internal/gpu_image_resolve.h"
 
+#include "base/spi/mutex.h"
+
 #ifdef _WIN32
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <windows.h>
 /* Win32 aliases this name, which the Vulkan function table also uses. */
 #  undef CreateSemaphore
 #  define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR
-typedef SRWLOCK wui_tk_vk_mutex;
 typedef CONDITION_VARIABLE wui_tk_vk_cond;
 typedef HANDLE wui_tk_vk_thread;
 #else
-#  include <pthread.h>
 #  define WUI_TK_VK_HOST_TIME_DOMAIN VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR
-typedef pthread_mutex_t wui_tk_vk_mutex;
 typedef pthread_cond_t wui_tk_vk_cond;
 typedef pthread_t wui_tk_vk_thread;
 #endif
@@ -414,8 +409,8 @@ typedef struct wui_tk_vk_cal_seqlock {
 
 typedef struct wui_tk_vk_timing_state {
     bool locks_initialized;
-    wui_tk_vk_mutex collect_lock;
-    wui_tk_vk_mutex waiter_mutex;
+    wui_tk_mutex collect_lock;
+    wui_tk_mutex waiter_mutex;
     wui_tk_vk_cond waiter_cond;
     wui_tk_vk_thread waiter_thread;
     bool waiter_started;
