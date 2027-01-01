@@ -329,7 +329,9 @@ if has_sdl3
     meson.override_dependency('wui_tk-host-sdl3', wui_tk_host_sdl3_dep)
 endif
 
+session_viewer = files('tools/session/viewer.html')
 if not meson.is_subproject()
+    install_data(session_viewer, install_dir: get_option('datadir') / 'wui_tk' / 'session')
     sanitizer_common = 'halt_on_error=1:abort_on_error=1:print_summary=1'
     asan_options = sanitizer_common + ':detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_invalid_pointer_pairs=2'
     if system == 'linux'

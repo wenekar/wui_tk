@@ -888,6 +888,7 @@ target_link_libraries(wui_tk INTERFACE ${WUI_TK_UMBRELLA_DEPS})
 # 8. Install & CMake package config
 # ---------------------------------------------------------------------------
 if(WUI_TK_INSTALL)
+    install(FILES tools/session/viewer.html DESTINATION "${CMAKE_INSTALL_DATADIR}/wui_tk/session")
     install(DIRECTORY include/wui_tk
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
         PATTERN "meson.build" EXCLUDE
