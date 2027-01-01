@@ -5,6 +5,7 @@
 #include "wui_tk/css.h"
 #include "wui_tk/input.h"
 #include "wui_tk/scene.h"
+#include "wui_tk/session_spi.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -157,7 +158,14 @@ uint32_t wui_tk_surface_double_click_interval_ms(const wui_tk_surface *surface) 
 }
 
 void wui_tk_surface_request_frame(wui_tk_surface *surface) {
-    if (!surface || surface->impl.frame_requested) {
+    if (!surface) {
+        return;
+    }
+    /* A dispatch can change the frame that an earlier event already requested. */
+    if (surface->impl.timing && surface->impl.timing->dispatch) {
+        wui_tk_session_note_redraw(surface->impl.timing);
+    }
+    if (surface->impl.frame_requested) {
         return;
     }
     surface->impl.frame_requested = true;
@@ -1185,6 +1193,43 @@ wui_tk_widget *wui_tk_surface_drop_target(wui_tk_surface *surface, wui_tk_vec2i 
     return hit;
 }
 
+static wui_tk_session_input_kind input_kind(const wui_tk_ui_event *event) {
+    switch ((wui_tk_event_kind)event->kind) {
+    case WUI_TK_EVENT_KEY:
+        if (event->data.key.action == WUI_TK_UI_KEY_REPEAT) return WUI_TK_SESSION_KEY_REPEAT;
+        return event->data.key.action == WUI_TK_UI_KEY_RELEASE
+            ? WUI_TK_SESSION_KEY_RELEASE : WUI_TK_SESSION_KEY_PRESS;
+    case WUI_TK_EVENT_POINTER:
+        switch (event->data.pointer.kind) {
+        case WUI_TK_POINTER_PRESS:   return WUI_TK_SESSION_POINTER_PRESS;
+        case WUI_TK_POINTER_RELEASE: return WUI_TK_SESSION_POINTER_RELEASE;
+        case WUI_TK_POINTER_MOTION:  return WUI_TK_SESSION_POINTER_MOVE;
+        case WUI_TK_POINTER_SCROLL:  return WUI_TK_SESSION_SCROLL;
+        case WUI_TK_POINTER_LEAVE:   return WUI_TK_SESSION_POINTER_LEAVE;
+        default:                     return WUI_TK_SESSION_OTHER_INPUT;
+        }
+    case WUI_TK_EVENT_TEXT:        return WUI_TK_SESSION_TEXT;
+    case WUI_TK_EVENT_COMPOSITION:
+    case WUI_TK_EVENT_TEXT_EDIT:   return WUI_TK_SESSION_IME;
+    case WUI_TK_EVENT_SHORTCUT:    return WUI_TK_SESSION_COMMAND;
+    case WUI_TK_EVENT_PASTE:       return WUI_TK_SESSION_PASTE;
+    case WUI_TK_EVENT_DRAG_ENTER:
+    case WUI_TK_EVENT_DRAG_OVER:
+    case WUI_TK_EVENT_DRAG_LEAVE:  return WUI_TK_SESSION_DRAG;
+    case WUI_TK_EVENT_DROP_FILES:
+    case WUI_TK_EVENT_DROP:        return WUI_TK_SESSION_DROP;
+    default:                       return WUI_TK_SESSION_OTHER_INPUT;
+    }
+}
+
+/* Focus and capture notifications do not initiate an input sample. */
+static bool begin_input(wui_tk_session_track *track, const wui_tk_ui_event *event,
+                        wui_tk_session_input *input, wui_tk_session_input_kind *kind) {
+    if (!track) return false;
+    *kind = input_kind(event);
+    return *kind != WUI_TK_SESSION_OTHER_INPUT && wui_tk_session_input_begin(track, input);
+}
+
 bool wui_tk_surface_drop_event(
     wui_tk_surface *surface,
     wui_tk_widget *target,
@@ -1192,9 +1237,15 @@ bool wui_tk_surface_drop_event(
     if (!surface || !target || !event) {
         return false;
     }
+    wui_tk_session_track *track = surface->impl.timing;
+    wui_tk_session_input input;
+    wui_tk_session_input_kind kind;
+    bool timed = begin_input(track, event, &input, &kind);
     wui_tk_widget *modal = surface_modal(surface);
-    return wui_tk_widget_bubble_to(
+    bool handled = wui_tk_widget_bubble_to(
         target, (modal && wui_tk_widget_is_ancestor(modal, target)) ? modal : NULL, event);
+    if (timed) wui_tk_session_input_end(track, &input, kind);
+    return handled;
 }
 
 /* Keep the vector intact for scrolling and supply the dominant component
@@ -1579,6 +1630,10 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
     }
     const wui_tk_ui_event *event = &normalized;
 
+    wui_tk_session_track *track = surface->impl.timing;
+    wui_tk_session_input input;
+    wui_tk_session_input_kind kind;
+    bool timed = begin_input(track, event, &input, &kind);
     surface->impl.key_text_kept = false;
     prepare(surface);
     bool handled = false;
@@ -1624,6 +1679,7 @@ bool wui_tk_surface_dispatch(wui_tk_surface *surface, const wui_tk_ui_event *raw
         wui_tk_surface_request_frame(surface);
     }
     wui_tk_surface_end_work(surface);
+    if (timed) wui_tk_session_input_end(track, &input, kind);
     return handled;
 }
 

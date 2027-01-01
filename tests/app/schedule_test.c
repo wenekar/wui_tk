@@ -15,6 +15,7 @@
 #include "app/testing.h"
 #include "font/internal.h"
 #include "font/internal/shared.h"
+#include "session_trace.h"
 #include "wui_tk/app.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/font.h"
@@ -242,6 +243,21 @@ static void dispatch_fake_leave(wui_tk_surface *surface, uint64_t t) {
     (void)wui_tk_surface_dispatch(surface, &ev);
 }
 
+static bool request_on_key(wui_tk_widget *root, const wui_tk_custom_event *event) {
+    if (event->raw->kind != WUI_TK_EVENT_KEY) {
+        return false;
+    }
+    wui_tk_surface_request_frame(wui_tk_widget_surface(root));
+    return true;
+}
+
+static void dispatch_fake_key(wui_tk_surface *ui) {
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
+        .action = WUI_TK_UI_KEY_REPEAT, .key = WUI_TK_UI_KEY_CHAR, .text = 'a',
+    }, 155u);
+    assert(wui_tk_surface_dispatch(ui, &key));
+}
+
 static void advance_idle_script(fake_host *h) {
     wui_tk_surface *ui = h->window->ui;
     bool gpu = false;
@@ -262,6 +278,10 @@ static void advance_idle_script(fake_host *h) {
     switch (h->script_stage++) {
     case 0u: {
         assert(presents == 1u && info.frame_index == 1u);
+        wui_tk_ui_event focus = wui_tk_ui_event_window_focus(true, 0);
+        (void)wui_tk_surface_dispatch(ui, &focus);
+        wui_tk_ui_event drop = wui_tk_ui_event_drop_files("private", 7, 0);
+        (void)wui_tk_surface_drop_event(ui, wui_tk_surface_root(ui), &drop);
         assert(ba.width >= 200);
         int32_t ya = ba.y + ba.height / 2;
         int32_t yb = bb.y + bb.height / 2;
@@ -303,8 +323,9 @@ static void advance_idle_script(fake_host *h) {
         break;
     case 5u:
         assert(presents == 1u && info.frame_index == 1u);
-        /* Empty-damage UI frame request #2 must also skip present(). */
+        /* A key shares this pending frame request and leaves the scene unchanged. */
         wui_tk_surface_request_frame(ui);
+        dispatch_fake_key(ui);
         break;
     case 6u:
         assert(presents == 1u && info.frame_index == 1u);
@@ -358,6 +379,8 @@ static void run_blocked_pump(fake_host *h) {
     h->animate = false;
     assert(w->draw(w, false) == -1 && h->count == 7u);
 
+    /* The redraw cannot run while suspended. Its input must expire before the retry. */
+    dispatch_fake_key(w->ui);
     h->geom_pixels.x = 0;
     assert(w->draw(w, true) == -1 && h->count == 7u);
     h->geom_pixels.x = 200;
@@ -776,8 +799,19 @@ static void store_app(wui_tk_app *app, void *userdata) {
     h->app = app;
 }
 
+static unsigned count_matches(const char *trace, const char *needle) {
+    unsigned count = 0u;
+    while ((trace = strstr(trace, needle))) {
+        trace += strlen(needle);
+        ++count;
+    }
+    return count;
+}
+
 static wui_tk_status run_mode(fake_mode mode, uint64_t refresh_ns, uint64_t report_delay) {
-    static const wui_tk_widget_ops ops = { .name = "ScheduleRoot", .tick = schedule_tick };
+    static const wui_tk_widget_ops ops = {
+        .name = "ScheduleRoot", .tick = schedule_tick, .event = request_on_key,
+    };
     static const wui_tk_widget_ops block_ops = {
         .name = "ScheduleBlock", .measure_px = measure_block, .paint_px = paint_block,
     };
@@ -796,9 +830,15 @@ static wui_tk_status run_mode(fake_mode mode, uint64_t refresh_ns, uint64_t repo
         wui_tk_widget_init(&g_host.block, &block_ops, &g_host);
         assert(wui_tk_widget_add_child(&root, &g_host.block));
     }
-    return wui_tk_app_run(&(wui_tk_app_desc){
+    wui_tk_session *session = NULL;
+    if (mode == MODE_BLOCKED_PUMP) {
+        session = wui_tk_session_create();
+        assert(session && wui_tk_session_start(session, 128) == WUI_TK_OK);
+    }
+    wui_tk_status status = wui_tk_app_run(&(wui_tk_app_desc){
         .title = "Frame scheduling",
         .root = &root,
+        .observer = wui_tk_session_observer(session),
         /* MODE_DAMAGE_TRIGGERS saturates its own atlas and keeps the runner-owned
          * font session path covered; all other modes borrow g_shared_fonts to avoid
          * redundant Fontconfig initialization. */
@@ -807,6 +847,21 @@ static wui_tk_status run_mode(fake_mode mode, uint64_t refresh_ns, uint64_t repo
         .userdata = &g_host,
         .renderer = WUI_TK_APP_RENDERER_CPU,
     });
+    if (session) {
+        char *trace = read_session_trace(session);
+        /* The retry and the final error each finish a frame without submitting one. */
+        assert(count_matches(trace, "\"cat\":\"frame\"") == g_host.count + 2u);
+        assert(count_matches(trace, "\"cat\":\"present\"") == g_host.count);
+        assert(count_matches(trace, "\"reason\":\"Presentation failed\"") == 2u);
+        assert(count_matches(trace, "\"reason\":\"Window suspended\"") == 1u);
+        assert(strstr(trace, "\"name\":\"Key repeat\"") && !strstr(trace, "\"input_us\":"));
+        /* Only the first frame passed through the pacer before pump took over. */
+        assert(count_matches(trace, "\"planned_start_us\":") == 1u);
+        assert(!strstr(trace, "Submitted without feedback"));
+        free(trace);
+        wui_tk_session_destroy(session);
+    }
+    return status;
 }
 
 /* Reports arrive 2.2 refreshes after each frame is shown, so more than 2 refreshes after its
@@ -1023,6 +1078,7 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
         .name = "IdleHoverRoot",
         .prepare = idle_prepare,
         .tick = idle_tick,
+        .event = request_on_key,
     };
     memset(&g_host, 0, sizeof(g_host));
     g_host.mode = mode;
@@ -1048,9 +1104,13 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
     wui_tk_label_set_selectable(g_host.sel_label, true);
     wui_tk_widget_set_fixed_size(wui_tk_button_widget(g_host.button), wui_tk_vec2i_make(120, 24));
 
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session && wui_tk_session_start(session, 256) == WUI_TK_OK);
+    wui_tk_session_set_live(session, true);
     assert(wui_tk_app_run(&(wui_tk_app_desc){
         .title = "Idle hover and empty damage",
         .root = &root,
+        .observer = wui_tk_session_observer(session),
         .fonts = g_shared_fonts,
         .renderer = renderer,
         .css = ".stretch-col { align-items: stretch; }",
@@ -1058,6 +1118,26 @@ static void run_idle_hover_and_cursor_test(wui_tk_app_renderer renderer, fake_mo
         .userdata = &g_host,
     }) == WUI_TK_OK);
     assert(g_host.idle_done);
+    bool feedback = renderer == WUI_TK_APP_RENDERER_CPU;
+    wui_tk_session_timing timing = wui_tk_session_get_timing(session);
+    assert(timing.has_input_present && timing.has_input_screen == feedback);
+    char *trace = read_session_trace(session);
+    assert(count_matches(trace, "\"name\":\"Pointer move\"") == 84u);
+    assert(count_matches(trace, "\"cat\":\"input\"") == 87u);
+    assert(strstr(trace, "\"name\":\"Drop\"") && !strstr(trace, "private"));
+    assert(strstr(trace, "\"name\":\"Key repeat\""));
+    assert(count_matches(trace, "No redraw requested") == 85u);
+    assert(count_matches(trace, "\"reason\":\"No damage\"") == 2u);
+    assert(count_matches(trace, "\"cat\":\"frame\"") == 5u);
+    assert(count_matches(trace, "\"cat\":\"present\"") == 3u);
+    assert(count_matches(trace, "\"planned_start_us\":") == 5u);
+    assert(strstr(trace, "\"refresh_us\":5000.000"));
+    /* The key repeat and button hover request frames. Only the hover reaches present. */
+    assert(count_matches(trace, "\"input_us\":") == (feedback ? 4u : 3u));
+    assert(count_matches(trace, "\"input_to_present_us\":") == 1u);
+    assert(count_matches(trace, "\"input_to_screen_us\":") == (feedback ? 1u : 0u));
+    free(trace);
+    wui_tk_session_destroy(session);
 }
 
 int main(void) {

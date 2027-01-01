@@ -4,6 +4,7 @@
 
 #include "wui_tk/app.h"
 #include "app/testing.h"
+#include "session_trace.h"
 
 #include <assert.h>
 #include <stdatomic.h>
@@ -456,6 +457,58 @@ static wui_tk_status run_presented(void) {
     return status;
 }
 
+static bool recorded_event(wui_tk_widget *root, const wui_tk_custom_event *event) {
+    if (event->raw->kind != WUI_TK_EVENT_TEXT) {
+        return false;
+    }
+    wui_tk_app_request_frame(root->userdata);
+    return true;
+}
+
+static void recorded_start(wui_tk_app *app, void *userdata) {
+    wui_tk_widget *root = userdata;
+    root->userdata = app;
+    wui_tk_ui_event event = wui_tk_ui_event_text("private", 7u, 0u);
+    assert(wui_tk_surface_dispatch(wui_tk_widget_surface(root), &event));
+}
+
+static uint64_t recorded_tick(wui_tk_widget *root, uint64_t now_ms) {
+    wui_tk_app_info info = {0};
+    wui_tk_app_get_info(root->userdata, &info);
+    if (info.frame_index >= 4u) {
+        wui_tk_app_request_quit(root->userdata);
+        return 0u;
+    }
+    return now_ms + 1u;
+}
+
+static wui_tk_status run_recorded(void) {
+    static const wui_tk_widget_ops ops = {
+        .name = "RecordedRoot", .event = recorded_event, .tick = recorded_tick,
+    };
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session && wui_tk_session_start(session, 256) == WUI_TK_OK);
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, &ops, NULL);
+    wui_tk_status status = wui_tk_app_run(&(wui_tk_app_desc){
+        .title = "Recorded runner",
+        .root = &root,
+        .observer = wui_tk_session_observer(session),
+        .start = recorded_start,
+        .userdata = &root,
+    });
+    if (status == WUI_TK_OK) {
+        char *trace = read_session_trace(session);
+        assert(strstr(trace, "\"name\":\"Text input\"") && !strstr(trace, "private"));
+        assert(strstr(trace, "\"cat\":\"frame\"") && strstr(trace, "\"cat\":\"render\""));
+        assert(strstr(trace, "\"cat\":\"present\"") && strstr(trace, "\"input_us\":"));
+        assert(strstr(trace, "\"reason\":\"Window closing\""));
+        free(trace);
+    }
+    wui_tk_session_destroy(session);
+    return status;
+}
+
 static void test_present_env_invalid(void) {
     const char *prev = getenv("WUI_TK_PRESENT");
     char saved[64] = {0};
@@ -509,6 +562,11 @@ int main(void) {
     status = run_presented();
     if (status != WUI_TK_OK) {
         fprintf(stderr, "Presentation runner: %s\n", wui_tk_status_string(status));
+        return 1;
+    }
+    status = run_recorded();
+    if (status != WUI_TK_OK) {
+        fprintf(stderr, "Recorded runner: %s\n", wui_tk_status_string(status));
         return 1;
     }
     return 0;

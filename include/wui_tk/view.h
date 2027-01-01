@@ -1794,6 +1794,8 @@ typedef struct wui_tk_surface_impl {
     bool busy;
     bool owns_storage;
     bool pointer_modality;
+    /* The application runner lends its window track for the lifetime of this surface. */
+    struct wui_tk_session_track *timing;
 } wui_tk_surface_impl;
 
 /* Value-embeddable or heap-allocated retained UI surface. Zero-initialized {0} is valid. */

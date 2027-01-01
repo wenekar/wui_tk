@@ -7,6 +7,7 @@
 #include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
 #include "wui_tk/host_spi.h"
+#include "wui_tk/session_spi.h"
 #include "wui_tk/types.h"
 
 #if defined(WUI_TK_ENABLE_METAL) && defined(WUI_TK_ENABLE_CELL_GRID)
@@ -60,6 +61,7 @@ typedef struct app_task {
 
 struct wui_tk_app {
     wui_tk_app_window window;
+    wui_tk_session_track timing;
     const wui_tk_app_window_ops *ops;
     const wui_tk_app_desc *desc;
     wui_tk_css_sheet sheet;
@@ -140,13 +142,13 @@ static uint64_t time_ms(void) {
     return wui_tk_time_now_ns() / UINT64_C(1000000);
 }
 
-#ifdef WUI_TK_APP_PRESENT_HOOKS
-/* The refresh interval assumed while the window host reports none. */
-#define APP_DEFAULT_REFRESH_NS UINT64_C(16666667)
-
 static uint64_t frame_interval_ns(wui_tk_app *app) {
     return app->ops->frame_interval_ns ? app->ops->frame_interval_ns(&app->window) : 0u;
 }
+
+#ifdef WUI_TK_APP_PRESENT_HOOKS
+/* The refresh interval assumed while the window host reports none. */
+#define APP_DEFAULT_REFRESH_NS UINT64_C(16666667)
 
 static void runner_present_prepare(
     void *userdata, const wui_tk_gpu_present_info *info, wui_tk_gpu_present_request *areq) {
@@ -611,6 +613,10 @@ wui_tk_font_session *wui_tk_app_fonts(const wui_tk_app *app) {
 }
 
 void wui_tk_app_request_frame(wui_tk_app *app) {
+    /* Workers can request a frame. Only the UI thread owns the active dispatch. */
+    if (app && app == g_current_app && app->timing.dispatch) {
+        wui_tk_session_note_redraw(&app->timing);
+    }
     if (app && !atomic_exchange_explicit(&app->redraw, true, memory_order_acq_rel)) {
         app->ops->wake(&app->window);
     }
@@ -904,7 +910,8 @@ static void resize_metal_target(wui_tk_app *app, const wui_tk_app_geometry *geom
  * is true when the deadline of the UI triggered the frame. Returns WUI_TK_OK after a skipped
  * frame and after a transient failure, which schedules a retry; any other status ends the run. */
 static wui_tk_status build_and_present(
-    wui_tk_app *app, const wui_tk_app_geometry *geometry, uint64_t now, bool due) {
+    wui_tk_app *app, const wui_tk_app_geometry *geometry, uint64_t now, bool due,
+    wui_tk_session *session, bool *submitted) {
     wui_tk_surface *ui = app->window.ui;
     bool redraw_requested =
         atomic_exchange_explicit(&app->redraw, false, memory_order_acq_rel);
@@ -934,6 +941,10 @@ static wui_tk_status build_and_present(
     app->deadline = wui_tk_surface_next_deadline(ui);
     (void)wui_tk_surface_take_frame_request(ui);
     if (status != WUI_TK_OK || atomic_load_explicit(&app->quit, memory_order_acquire)) {
+        if (session) {
+            wui_tk_session_frame_skip(session, status != WUI_TK_OK
+                ? WUI_TK_SESSION_SCENE_FAILED : WUI_TK_SESSION_CLOSING);
+        }
         return status;
     }
     bool full_repaint = track_scene_damage(app, &app->scene, geometry, app->info.dpr, clear);
@@ -946,6 +957,7 @@ static wui_tk_status build_and_present(
             wui_tk_metal_target_cancel(app->metal_target);
         }
 #endif
+        if (session) wui_tk_session_frame_skip(session, WUI_TK_SESSION_NO_DAMAGE);
         return WUI_TK_OK;
     }
     /* A forced or deadline frame without scene changes still commits, and
@@ -967,8 +979,10 @@ static wui_tk_status build_and_present(
     app->window.cpu_damage = NULL;
 #endif
     if (status == WUI_TK_OK) {
+        *submitted = true;
         app->presented_once = true;
     } else {
+        if (session) wui_tk_session_frame_skip(session, WUI_TK_SESSION_PRESENT_FAILED);
         /* The compositor still shows an older frame than the scene that the tracker saw. */
         wui_tk_damage_tracker_reset(&app->scene_tracker);
     }
@@ -994,9 +1008,16 @@ static wui_tk_status build_and_present(
 }
 
 static wui_tk_status draw_frame(
-    wui_tk_app *app, const wui_tk_app_geometry *geometry, uint64_t now, bool due) {
+    wui_tk_app *app, const wui_tk_app_geometry *geometry, uint64_t now, bool due,
+    uint64_t planned_start_ns) {
     app->drawing = true;
-    wui_tk_status status = build_and_present(app, geometry, now, due);
+    wui_tk_session *session = app->timing.session ? wui_tk_session_track_begin(&app->timing) : NULL;
+    if (session) {
+        wui_tk_session_frame_plan(session, planned_start_ns, frame_interval_ns(app));
+    }
+    bool submitted = false;
+    wui_tk_status status = build_and_present(app, geometry, now, due, session, &submitted);
+    if (session) wui_tk_session_frame_end(session, submitted);
     app->drawing = false;
     return status;
 }
@@ -1019,6 +1040,9 @@ static int draw_in_pump(wui_tk_app_window *window, bool force) {
     }
     wui_tk_app_geometry geometry = app->ops->geometry(window);
     if (!is_drawable(&geometry)) {
+        if (app->timing.session && (window->changed || app->timing.input_ns)) {
+            wui_tk_session_defer(&app->timing, WUI_TK_SESSION_SUSPENDED, false);
+        }
         return -1;
     }
     uint64_t now = time_ms();
@@ -1048,7 +1072,7 @@ static int draw_in_pump(wui_tk_app_window *window, bool force) {
         app->frame_due_ns = 0u;
         app->request_ns = 0u;
 #endif
-        app->draw_status = draw_frame(app, &geometry, now, due);
+        app->draw_status = draw_frame(app, &geometry, now, due, 0);
         if (app->draw_status != WUI_TK_OK) {
             return -1;
         }
@@ -1068,6 +1092,7 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
     wui_tk_surface *ui = app->window.ui;
     app->window.draw = draw_in_pump;
     wui_tk_status status = WUI_TK_OK;
+    bool suspended = false;
     while (!app->window.closed && !atomic_load_explicit(&app->quit, memory_order_acquire)) {
         if (app->window.close_requested) {
             app->window.close_requested = false;
@@ -1091,6 +1116,12 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
             app->frame_requested = true;
         }
         bool needs_frame = on_demand || due || app->frame_requested;
+        if (app->timing.session) {
+            if (!drawable && needs_frame && (!suspended || app->timing.input_ns)) {
+                wui_tk_session_defer(&app->timing, WUI_TK_SESSION_SUSPENDED, false);
+            }
+            suspended = !drawable && needs_frame;
+        }
 #ifdef WUI_TK_APP_ASYNC_METAL
         if (app->metal_target && (app->metal_pending || (drawable && needs_frame))) {
             bool resized = drawable && metal_target_differs(app, &geometry);
@@ -1098,9 +1129,13 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                 resize_metal_target(app, &geometry);
             }
             wui_tk_metal_drawable_result acquired;
+            bool was_pending = app->metal_pending;
             app->metal_pending = !wui_tk_metal_target_prepare(
                 app->metal_target, wake_for_metal_drawable, app, &acquired);
             if (app->metal_pending) {
+                if (!was_pending && app->timing.session) {
+                    wui_tk_session_defer(&app->timing, WUI_TK_SESSION_NO_DRAWABLE, true);
+                }
                 /* Coalesce redraws and dispatch input until the drawable arrives.
                  * The timeout covers a failed worker wake post. */
                 status = pump(app, 50);
@@ -1110,6 +1145,9 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                 continue;
             }
             if (acquired.status == WUI_TK_ERR_OUT_OF_MEMORY) {
+                if (app->timing.session) {
+                    wui_tk_session_defer(&app->timing, WUI_TK_SESSION_NO_DRAWABLE, false);
+                }
                 status = acquired.status;
                 break;
             }
@@ -1119,6 +1157,9 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                 /* Drop a stale reservation after resize or suspension. Retry a
                  * transient acquisition failure without spinning. */
                 wui_tk_metal_target_cancel(app->metal_target);
+                if (drawable && needs_frame && app->timing.session) {
+                    wui_tk_session_defer(&app->timing, WUI_TK_SESSION_NO_DRAWABLE, true);
+                }
                 if (drawable && !resized) {
                     status = pump(app, FRAME_RETRY_MS);
                     if (status != WUI_TK_OK) {
@@ -1129,17 +1170,22 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
             }
         }
 #endif
+        uint64_t planned_start_ns = 0u;
 #ifdef WUI_TK_APP_PRESENT_HOOKS
         if (drawable && needs_frame) {
             uint64_t now_ns = wui_tk_time_now_ns();
             if (!app->frame_due_ns) {
-                if (!app->request_ns) {
+                bool first_request = !app->request_ns;
+                if (first_request) {
                     app->request_ns = now_ns;
                 }
                 bool animation = !on_demand && (due || app->frame_requested);
                 uint32_t kind = frame_kind(app, animation);
                 uint64_t wait = report_wait_ms(app, now_ns, kind);
                 if (wait) {
+                    if (first_request && app->timing.session) {
+                        wui_tk_session_defer(&app->timing, WUI_TK_SESSION_WAIT_COMPOSITOR, true);
+                    }
                     status = pump(app, wait > INT_MAX ? INT_MAX : (int)wait);
                     if (status != WUI_TK_OK) {
                         break;
@@ -1160,12 +1206,13 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
                 }
                 continue;
             }
+            planned_start_ns = app->plan.start_ns;
         }
         app->frame_due_ns = 0u;
         app->request_ns = 0u;
 #endif
         if (drawable && needs_frame) {
-            status = draw_frame(app, &geometry, now, due);
+            status = draw_frame(app, &geometry, now, due, planned_start_ns);
             if (status != WUI_TK_OK || atomic_load_explicit(&app->quit, memory_order_acquire)) {
                 break;
             }
@@ -1183,6 +1230,9 @@ static wui_tk_status run_loop(wui_tk_app *app, const wui_tk_app_desc *desc) {
         }
     }
     app->window.draw = NULL;
+    if (app->timing.input_ns) {
+        wui_tk_session_defer(&app->timing, WUI_TK_SESSION_CLOSING, false);
+    }
     wui_tk_scene_destroy(&app->scene);
     return status;
 }
@@ -1327,6 +1377,8 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
         app.info.dpr = (geometry.size.x > 0 && geometry.pixels.x > 0)
             ? (float)geometry.pixels.x / (float)geometry.size.x : 1.0f;
         wui_tk_surface_init(&retained, &app.window.ui_host, NULL);
+        wui_tk_session_attach(&app.timing, &app.window.observer);
+        if (app.timing.session) retained.impl.timing = &app.timing;
         wui_tk_surface_set_fonts(&retained, app.fonts);
         wui_tk_surface_set_theme(&retained, &app.palette, &metrics);
         wui_tk_surface_set_sheet(&retained, sheet);
