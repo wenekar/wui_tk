@@ -369,6 +369,19 @@ static void test_ack_configure_cpu_vs_native(void)
     assert(ninfo.pixel_width == 96 && ninfo.pixel_height == 96);
     assert(ninfo.scale == 1.5);
 
+    /* A move between outputs can change scale without an xdg_surface.configure. */
+    (void)sync_and_drain(nat);
+    assert(mc_send_fractional_scale(mc, nsi.frac_scale_id, 150));
+    evs = sync_and_drain(nat);
+    assert(evs.window_count == 1 && evs.last_window_surface == nat);
+    assert(evs.last_window.width == 64 && evs.last_window.height == 64);
+    assert(evs.last_window.pixel_width == 80 && evs.last_window.pixel_height == 80);
+    assert(evs.last_window.scale == 1.25);
+    assert(yasl_surface_get_info(nat).scale == 1.25);
+    assert(mc_display_roundtrip(nat) == 0);
+    assert(mc_get_surface(mc, mc_surface_id(nat), &nsi));
+    assert(nsi.ack_count == 2 && nsi.last_ack_serial == nat_serial);
+
     assert(yasl_surface_destroy(nat) == 0);
     assert(yasl_surface_destroy(cpu) == 0);
     assert(yasl_shutdown() == 0);

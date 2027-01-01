@@ -196,8 +196,9 @@ void display_flush_surfaces(struct wayland_display *c)
     for (struct wayland_surface *w = c->surfaces, *next; w; w = next) {
         next = w->conn_next;
         if (w->closed || w->destroyed || w->direct_acquired) continue;
-        if (w->configured && w->size_pending && w->base.presenter == YASL_PRIVATE_PRESENTER_CPU &&
-            apply_pending_geometry(w) < 0) {
+        /* A preferred scale can arrive without an xdg_surface.configure. Apply it
+         * for every presenter here. EGL still resizes its native window at swap. */
+        if (w->configured && w->size_pending && apply_pending_geometry(w) < 0) {
             surface_fail(w);
             continue;
         }

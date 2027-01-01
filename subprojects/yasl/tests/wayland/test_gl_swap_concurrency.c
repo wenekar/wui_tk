@@ -568,6 +568,16 @@ static void test_geometry_scale(void)
     assert(c.scale_set && c.buffer_scale == 1 && c.acked && c.ack_serial == serial);
     assert(mock_egl.window_resizes == resizes);
     assert(mc_display_roundtrip(s) == 0);
+
+    /* A scale change alone still defers the EGL window resize to the swap. */
+    assert(mc_send_surface_preferred_scale(mc, id, 2));
+    assert(mc_display_roundtrip(s) == 0);
+    mc_drain_events(NULL, 0, 0);
+    assert(yasl_surface_get_info(s).scale == 2.0);
+    expect_resize_after_swap(mc, s, 322, 242, 644, 484);
+    c = frame(mc, s);
+    expect_buffer(&c, 644, 484);
+    assert(c.scale_set && c.buffer_scale == 2 && !c.acked);
     destroy_window(mc, s);
 }
 
