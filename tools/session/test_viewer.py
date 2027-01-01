@@ -290,6 +290,18 @@ class ViewerTests(unittest.TestCase):
         page.wait_for_function("() => 'selectionFits' in window")
         self.assertTrue(page.evaluate("selectionFits"))
 
+    def test_rewind_before_first_retained_event(self):
+        page = self.page
+        self.load(recording([event("input", "Pointer move", 10_000 + i, 1)
+                             for i in range(32)], dropped=12))
+        page.locator("#seek").press("End")
+        expect(page.locator("#count")).to_have_text("17–32 of 32")
+        page.locator("#seek").press("Home")
+        expect(page.locator("#count")).to_have_text("1–16 of 32")
+        expect(page.locator("#details")).to_have_text("Choose an event to see its details.")
+        page.locator("#next").click()
+        expect(page.locator("#details")).to_contain_text("10000 µs")
+
     def test_pagination_and_narrow_layout(self):
         page = self.page
         page.set_viewport_size({"width": 360, "height": 800})

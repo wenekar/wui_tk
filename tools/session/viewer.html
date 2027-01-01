@@ -673,9 +673,11 @@ function showPage(number) {
 }
 
 function followSelection() {
+  // A recording can start with idle time or with a gap left by evicted events.
+  if (selected < 0) return showPage(0);
   const pos = filtered ? lowerBound(filtered.length, i => filtered[i] < selected) : selected;
   const target = Math.floor(pos / pageSize);
-  if (selected >= 0 && target !== page && rowIndex(pos) === selected) {
+  if (target !== page && rowIndex(pos) === selected) {
     showPage(target);
   } else {
     for (const row of $('rows').children) row.setAttribute('aria-current', +row.dataset.index === selected);
