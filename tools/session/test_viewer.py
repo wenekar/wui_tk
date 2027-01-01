@@ -229,6 +229,21 @@ class ViewerTests(unittest.TestCase):
         expect(page.locator("#play")).to_be_disabled()
         expect(page.locator("#details")).to_have_text("No events to inspect.")
 
+    def test_highlight_tracks_the_plot_during_resize(self):
+        self.load(recording([event("stall", "Redraw wait", 200_000, 1_600_000)]))
+        page = self.page
+        page.locator("#focus").click()
+        page.evaluate("""() => {
+          window.addEventListener('resize', () => {
+            const plot = document.getElementById('timeline').getBoundingClientRect();
+            const mark = document.getElementById('highlight').getBoundingClientRect();
+            window.selectionFits = mark.left >= plot.left && mark.right <= plot.right;
+          }, {once: true});
+        }""")
+        page.set_viewport_size({"width": 375, "height": 800})
+        page.wait_for_function("() => 'selectionFits' in window")
+        self.assertTrue(page.evaluate("selectionFits"))
+
     def test_pagination_and_narrow_layout(self):
         page = self.page
         page.set_viewport_size({"width": 360, "height": 800})

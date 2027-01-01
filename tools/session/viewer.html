@@ -88,7 +88,11 @@ canvas { display: block; width: 100%; cursor: crosshair; touch-action: pan-y; }
   content: ""; position: absolute; left: -4px; top: 0;
   border: 5px solid transparent; border-top-color: white;
 }
-#highlight { border: 2px solid white; border-radius: 3px; }
+#highlight {
+  left: clamp(0px, var(--left) - 2px, 100% - 6px);
+  right: max(0px, var(--right) - 2px);
+  min-width: 6px; border: 2px solid white; border-radius: 3px;
+}
 #tip {
   position: fixed; z-index: 1; max-width: min(320px, 90vw); pointer-events: none; white-space: pre-line;
   padding: 8px 10px; border: 1px solid #586474; border-radius: 6px; background: #0e1115;
@@ -559,11 +563,8 @@ function renderPosition() {
   mark.hidden = !event || event.ts + event.dur < start || event.ts > start + span;
   if (!mark.hidden) {
     const row = trace.lanes.findIndex(lane => lane.cat === event.cat);
-    const x = fraction(event.ts) * canvas.clientWidth;
-    const left = clamp(x - 2, 0, canvas.clientWidth - 6);
-    const right = clamp(x + event.dur / span * canvas.clientWidth + 2, left + 6, canvas.clientWidth);
-    mark.style.left = left + 'px';
-    mark.style.width = right - left + 'px';
+    mark.style.setProperty('--left', 100 * clamp(fraction(event.ts), 0, 1) + '%');
+    mark.style.setProperty('--right', 100 * clamp(1 - fraction(event.ts + event.dur), 0, 1) + '%');
     mark.style.top = (row + 1) * laneHeight + 3 + 'px';
     mark.style.height = laneHeight - 6 + 'px';
   }
