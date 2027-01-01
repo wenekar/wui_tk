@@ -175,9 +175,13 @@ static void test_thread_time(const char *path) {
     assert(f);
     char line[512];
     int samples = 0;
-    unsigned timers = 0;
+    unsigned timers = 0, input_lane = 0, timer_lane = 0;
     while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "Input dispatch")) {
+            assert(sscanf(strstr(line, "\"tid\""), "\"tid\":%u", &input_lane) == 1);
+        }
         if (strstr(line, "Timer overdue")) {
+            assert(sscanf(strstr(line, "\"tid\""), "\"tid\":%u", &timer_lane) == 1);
             assert(!strstr(line, "cpu_us") && !strstr(line, "window"));
             ++timers;
         }
@@ -192,6 +196,7 @@ static void test_thread_time(const char *path) {
         }
     }
     assert(!ferror(f) && samples == 4 && timers == 2);
+    assert(input_lane && timer_lane && input_lane != timer_lane);
     fclose(f);
     assert(remove(path) == 0);
     wui_tk_session_destroy(s);

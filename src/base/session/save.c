@@ -44,12 +44,30 @@ static void field(FILE *out, bool *first, const char *key) {
     *first = false;
 }
 
-static void write_event(FILE *out, const struct session_event *e, uint64_t start_ns) {
+/* Trace readers expect nested or disjoint spans on one thread. A late
+ * timer can overlap the callback that delayed it, and display reports
+ * can arrive out of order. Assign lanes only when saving. */
+static unsigned trace_lane(const struct session_event *e, uint64_t *stall_ends, unsigned index) {
+    if (e->category == SESSION_DISPLAY) {
+        return 10u + e->lane;
+    }
+    if (e->category == SESSION_STALL) {
+        const unsigned base = 10u + SESSION_IN_FLIGHT;
+        for (unsigned lane = 0; lane < SESSION_IN_FLIGHT; ++lane) {
+            if (e->start_ns >= stall_ends[lane]) {
+                stall_ends[lane] = e->start_ns + e->duration_ns;
+                return base + lane;
+            }
+        }
+        return base + SESSION_IN_FLIGHT + index;
+    }
+    return 1u + e->category;
+}
+
+static void write_event(FILE *out, const struct session_event *e, uint64_t start_ns, unsigned tid) {
     static const char *const categories[] = {
         "input", "frame", "render", "present", "display", "skip", "stall", "marker",
     };
-    /* Overlapping presentation spans need separate stacks in trace readers. */
-    unsigned tid = e->category == SESSION_DISPLAY ? 10u + e->lane : 1u + e->category;
     fputs("{\"name\":", out);
     string_value(out, e->name);
     fprintf(out, ",\"cat\":\"%s\",\"ph\":\"%c\",\"ts\":",
@@ -116,9 +134,11 @@ static bool write_recording(FILE *out, const struct session_recording *r) {
     microseconds(out, r->duration_ns);
     fprintf(out, ",\"capacity\":%zu,\"dropped\":%" PRIu64 "},\"traceEvents\":[",
             r->capacity, r->dropped);
+    uint64_t stall_ends[SESSION_IN_FLIGHT] = {0};
     for (size_t i = 0, index = r->first; i < r->count; ++i) {
         fputs(i ? ",\n" : "\n", out);
-        write_event(out, &r->events[index], r->start_ns);
+        const struct session_event *e = &r->events[index];
+        write_event(out, e, r->start_ns, trace_lane(e, stall_ends, (unsigned)i));
         if (ferror(out)) {
             return false;
         }
