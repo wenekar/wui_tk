@@ -1022,7 +1022,7 @@ static wui_tk_status draw_frame(
     app->drawing = true;
     wui_tk_session *session = app->timing.session ? wui_tk_session_track_begin(&app->timing) : NULL;
     if (session) {
-        wui_tk_session_frame_plan(session, planned_start_ns, frame_interval_ns(app));
+        wui_tk_session_frame_plan(&app->timing, planned_start_ns, frame_interval_ns(app));
     }
     bool submitted = false;
     wui_tk_status status = build_and_present(app, geometry, now, due, session, &submitted);

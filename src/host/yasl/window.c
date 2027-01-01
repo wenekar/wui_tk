@@ -242,7 +242,7 @@ static wui_tk_session *window_frame_begin(wui_tk_yasl_window *w)
 #endif
     wui_tk_session *session = w->timing.session ? wui_tk_session_track_begin(&w->timing) : NULL;
     if (session) {
-        wui_tk_session_frame_plan(session, w->plan_fresh ? w->plan.start_ns : 0,
+        wui_tk_session_frame_plan(&w->timing, w->plan_fresh ? w->plan.start_ns : 0,
                                   window_frame_interval_ns(w));
     }
     w->active_plan = w->plan;

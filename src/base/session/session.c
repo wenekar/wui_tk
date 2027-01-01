@@ -273,7 +273,7 @@ void wui_tk_session_input_end(wui_tk_session_track *track, wui_tk_session_input 
             .start_ns = input->start_ns, .duration_ns = duration_ns, .cpu_ns = cpu_ns,
         });
         wui_tk_session_stall_locked(s, id, "Input dispatch", input->start_ns,
-                                     duration_ns, cpu_ns, 0, 1);
+                                     duration_ns, cpu_ns, track->refresh_ns, 1);
         wui_tk_mutex_unlock(&s->lock);
     }
 }
@@ -333,10 +333,13 @@ bool wui_tk_session_frame_begin(wui_tk_session *s, uint32_t window, uint32_t fra
     return true;
 }
 
-void wui_tk_session_frame_plan(wui_tk_session *s, uint64_t planned_start_ns, uint64_t refresh_ns) {
-    if (s && s == current && s->recording.running) {
+void wui_tk_session_frame_plan(wui_tk_session_track *track, uint64_t planned_start_ns,
+                               uint64_t refresh_ns) {
+    wui_tk_session *s = track ? track->session : NULL;
+    if (s && s == current && track->window == s->frame.id.window) {
+        track->refresh_ns = refresh_ns <= UINT32_MAX ? (uint32_t)refresh_ns : 0;
         s->frame.planned_start_ns = planned_start_ns;
-        s->frame.refresh_ns = refresh_ns <= UINT32_MAX ? (uint32_t)refresh_ns : 0;
+        s->frame.refresh_ns = track->refresh_ns;
     }
 }
 
@@ -391,6 +394,12 @@ void wui_tk_session_frame_end(wui_tk_session *s, bool submitted) {
         wui_tk_session_skip(s, s->attempt.token ? "Presentation failed" : "No frame submitted");
     }
     wui_tk_mutex_lock(&s->lock);
+    /* Timers and service callbacks can stall even on a host without
+     * presentation reports. A report for this frame takes precedence. */
+    if (f->refresh_ns) {
+        s->refresh_ns = f->refresh_ns;
+        s->refresh_window = f->id.window;
+    }
     wui_tk_session_finish_present_locked(s, submitted, now);
     if (submitted && s->live_start_ns && f->start_ns >= s->live_start_ns) {
         s->timing.frame_elapsed_ns = now - f->start_ns;

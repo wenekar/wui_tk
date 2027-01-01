@@ -61,8 +61,10 @@ static void presented(wui_tk_session *s, const struct session_present *p,
     uint64_t duration_ns = screen_ns - p->submit_ns;
     if (p->token > s->last_display_token) {
         s->last_display_token = p->token;
-        s->refresh_ns = info->refresh_ns;
-        s->refresh_window = p->id.window;
+        if (info->refresh_ns) {
+            s->refresh_ns = info->refresh_ns;
+            s->refresh_window = p->id.window;
+        }
         if (s->live_start_ns && p->submit_ns >= s->live_start_ns) {
             s->timing.has_present_screen = true;
             s->timing.present_to_screen_ns = duration_ns;

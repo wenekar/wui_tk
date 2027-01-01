@@ -61,6 +61,7 @@ typedef struct wui_tk_session_track {
     uint64_t dispatch_end_ns;
     uint32_t window;
     uint32_t frame;
+    uint32_t refresh_ns;
 } wui_tk_session_track;
 
 /* Binds a track on the UI thread when the window opens or its observer
@@ -92,10 +93,11 @@ WUI_TK_EXPORT void wui_tk_session_defer(
  * Pair a non-NULL result with frame_end before destroying the session. */
 WUI_TK_EXPORT wui_tk_session *wui_tk_session_track_begin(wui_tk_session_track *track);
 
-/* Supplies the planned monotonic start and refresh interval of the
- * active frame. Use zero for an unknown time. Accepts NULL. */
+/* Supplies the planned monotonic start and refresh interval of the active
+ * frame. The track retains the interval for input stall detection even
+ * without display feedback. Use zero for an unknown time. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_session_frame_plan(
-    wui_tk_session *session, uint64_t planned_start_ns, uint64_t refresh_ns);
+    wui_tk_session_track *track, uint64_t planned_start_ns, uint64_t refresh_ns);
 
 /* Explains a skipped step when the renderer has not already reported a
  * more specific reason in this frame. Accepts NULL. */

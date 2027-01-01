@@ -154,6 +154,16 @@ static void test_thread_time(const char *path) {
     assert(!wui_tk_session_task_begin(s, &task));
     assert(wui_tk_session_start(s, 16) == WUI_TK_OK);
     assert(!wui_tk_session_task_begin(s, NULL));
+    /* Neither window has presentation feedback. Input uses the period
+     * of its own window. The shared I/O poll uses the latest frame plan. */
+    wui_tk_session_track other;
+    wui_tk_session_attach(&other, wui_tk_session_observer(s));
+    assert(wui_tk_session_track_begin(&t));
+    wui_tk_session_frame_plan(&t, 0, 8333333);
+    wui_tk_session_frame_end(s, true);
+    assert(wui_tk_session_track_begin(&other));
+    wui_tk_session_frame_plan(&other, 0, 5555555);
+    wui_tk_session_frame_end(s, true);
     uint64_t due = wui_tk_time_now_ns();
     wui_tk_session_input input;
     assert(wui_tk_session_input_begin(&t, &input));
@@ -178,6 +188,7 @@ static void test_thread_time(const char *path) {
     unsigned timers = 0, input_lane = 0, timer_lane = 0;
     while (fgets(line, sizeof(line), f)) {
         if (strstr(line, "Input dispatch")) {
+            assert(strstr(line, "\"refresh_us\":8333.333"));
             assert(sscanf(strstr(line, "\"tid\""), "\"tid\":%u", &input_lane) == 1);
         }
         if (strstr(line, "Timer overdue")) {
@@ -186,11 +197,13 @@ static void test_thread_time(const char *path) {
             ++timers;
         }
         if (strstr(line, "I/O poll")) {
+            assert(strstr(line, "\"refresh_us\":5555.555"));
             assert(strstr(line, "cpu_us") && !strstr(line, "frame"));
             ++timers;
         }
-        if (strstr(line, "\"cat\":\"input\"") || strstr(line, "\"cat\":\"frame\"") ||
-            strstr(line, "\"name\":\"Input dispatch\"") || strstr(line, "\"name\":\"Frame work\"")) {
+        if (strstr(line, "\"frame\":2") &&
+            (strstr(line, "\"cat\":\"input\"") || strstr(line, "\"cat\":\"frame\"") ||
+             strstr(line, "\"name\":\"Input dispatch\"") || strstr(line, "\"name\":\"Frame work\""))) {
             assert(strstr(line, "\"cpu_us\":"));
             ++samples;
         }
@@ -270,7 +283,7 @@ static void test_save(const char *path) {
     report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
     uint64_t planned_start = wui_tk_time_now_ns();
     assert(wui_tk_session_track_begin(&b));
-    wui_tk_session_frame_plan(s, planned_start, 8333333);
+    wui_tk_session_frame_plan(&b, planned_start, 8333333);
     assert(wui_tk_session_current() == s);
     wui_tk_session_render(s, "Draw \"grid\"", wui_tk_time_now_ns(), "CPU", "No damage");
     wui_tk_session_frame_skip(s, WUI_TK_SESSION_NO_DRAWABLE);
