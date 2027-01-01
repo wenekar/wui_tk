@@ -53,7 +53,8 @@ void win32_frame_free(struct win32_surface *w);
 bool win32_frame_acquire(struct yasl_surface *s, struct yasl_private_framebuffer *out);
 /* Invalidates the preserved contents after an abandoned frame. */
 void win32_frame_discard(struct yasl_surface *s);
-/* Presents damaged rectangles or reports ESTALE after a resize. */
+/* Presents a popup with per-pixel alpha or copies damaged rectangles to a
+ * top-level window. Reports ESTALE after a resize. */
 bool win32_frame_commit(struct yasl_surface *s, const struct yasl_private_framebuffer *fb,
                         const struct yasl_private_damage_list *damage);
 /* Copies the most recent committed pixels when capacity permits. */

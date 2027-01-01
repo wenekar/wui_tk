@@ -70,6 +70,17 @@ bool win32_frame_commit(struct yasl_surface *s, const struct yasl_private_frameb
         errno = ESTALE;
         return false;
     }
+    if (w->valid && damage->n == 0) return true;
+    if (s->popup) {
+        /* The DIB already holds premultiplied BGRA. BitBlt would discard the
+         * alpha in rounded corners and shadows. */
+        POINT origin = {0};
+        SIZE size = {fb->size.x, fb->size.y};
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        w->valid = UpdateLayeredWindow(w->hwnd, NULL, NULL, &size, w->canvas,
+                                       &origin, 0, &blend, ULW_ALPHA) != FALSE;
+        return w->valid;
+    }
     HDC dc = GetDC(w->hwnd);
     bool ok = dc != NULL;
     if (ok && (damage->n < 0 || !w->valid)) {
@@ -99,10 +110,11 @@ void win32_paint(struct win32_surface *w)
     HDC dc = BeginPaint(w->hwnd, &ps);
     RECT r = ps.rcPaint;
     struct yasl_surface *s = &w->base;
+    /* Windows retains the last layered image across WM_PAINT. */
     bool restored = w->valid && !s->cpu_acquired &&
         r.right <= w->extent.x && r.bottom <= w->extent.y &&
-        BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
-               w->canvas, r.left, r.top, SRCCOPY);
+        (s->popup || BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                            w->canvas, r.left, r.top, SRCCOPY));
     EndPaint(w->hwnd, &ps);
     if (!restored && s->id && !s->cpu_acquired)
         yasl_private_surface_notify_refresh(s);

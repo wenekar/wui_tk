@@ -346,9 +346,9 @@ static struct yasl_surface *popup(struct yasl_surface *parent,
     s->display = parent->display;
     s->popup = true;
     w->cursor = LoadCursorW(NULL, IDC_ARROW);
-    s->native_handle = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class_name, L"",
-        WS_POPUP, 0, 0, spec->size.x, spec->size.y, parent->native_handle, NULL,
-        GetModuleHandleW(NULL), w);
+    DWORD ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    s->native_handle = CreateWindowExW(ex_style, class_name, L"", WS_POPUP,
+        0, 0, spec->size.x, spec->size.y, parent->native_handle, NULL, GetModuleHandleW(NULL), w);
     if (!s->native_handle || !reposition(s, spec)) {
         destroy_surface(s);
         return NULL;
