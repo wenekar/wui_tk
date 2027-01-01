@@ -1,0 +1,220 @@
+"""Exercise the standalone viewer in an offline browser tab with Playwright."""
+
+import json
+import os
+import unittest
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+VIEWER = Path(__file__).with_name("viewer.html").resolve().as_uri()
+
+
+def event(category, name, start, duration=None, **args):
+    record = {"cat": category, "name": name, "ts": start, "ph": "i", "pid": 1, "tid": 1, "args": args}
+    if duration is not None:
+        record.update(ph="X", dur=duration)
+    return record
+
+
+def recording(events, **metadata):
+    header = {"version": 1, "duration_us": 2_000_000, "capacity": 65536, "dropped": 0}
+    header.update(metadata)
+    return json.dumps({"wui_tk": header, "traceEvents": events}).encode()
+
+
+def example():
+    frame = {"window": 1, "frame": 2}
+    return recording([
+        {"ph": "M", "name": "thread_name"},
+        event("present", "Submit", 150, input_us=0, input_to_present_us=150, **frame),
+        event("display", "Presented", 150, 50, input_to_screen_us=200, estimated=False, **frame),
+        event("input", "Pointer press", 0, 8.123, **frame),
+        event("frame", "Frame", 20, 80, **frame),
+        event("render", "Render scene", 42, 52, renderer="Vulkan", **frame),
+        event("skip", "Render skipped", 300, reason="No damage", window=2, frame=2),
+        event("input", "Pointer motion", 500, 0, reason="No redraw requested", window=1),
+        event("stall", "Late dispatch", 500_000, 81_000, window=1),
+        event("marker", "Mark", 800_000),
+        event("display", "Presented", 1_000_000, 70, window=1, frame=3,
+              input_to_screen_us=2400, estimated=True),
+    ], dropped=3)
+
+
+class ViewerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        playwright = sync_playwright().start()
+        cls.addClassCleanup(playwright.stop)
+        engine = os.environ.get("PLAYWRIGHT_BROWSER", "chromium")
+        cls.browser = playwright[engine].launch()
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        page = self.browser.new_page(offline=True, device_scale_factor=2)
+        self.addCleanup(page.close)
+        self.page = page
+        self.errors = []
+        page.on("pageerror", lambda error: self.errors.append(str(error)))
+        page.on("request", lambda request: self.errors.append(request.url) if request.url != VIEWER else None)
+        page.goto(VIEWER)
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def load(self, data, name="session.json", *, drop=False, chooser=False):
+        page = self.page
+        file = {"name": name, "mimeType": "application/json", "buffer": data}
+        if drop:
+            page.evaluate("""([text, name]) => {
+              const dataTransfer = new DataTransfer();
+              dataTransfer.items.add(new File([text], name, {type: 'application/json'}));
+              document.dispatchEvent(new DragEvent('drop', {dataTransfer}));
+            }""", [data.decode(), name])
+        elif chooser:
+            with page.expect_file_chooser() as dialog:
+                page.locator("#open").click()
+            dialog.value.set_files(file)
+        else:
+            page.locator("#file").set_input_files(file)
+        page.wait_for_function("""() => {
+          const notice = document.querySelector('#notice');
+          return notice.hidden || notice.getAttribute('role') === 'alert';
+        }""")
+
+    def test_out_of_order_events_window_identity_and_latency(self):
+        self.load(example(), chooser=True)
+        page = self.page
+        expect(page.locator("#summary")).to_contain_text("10 events")
+        expect(page.locator("#warning")).to_contain_text("dropped 3")
+        expect(page.locator("#details")).to_contain_text("8.123 µs")
+        expect(page.locator("#related button")).to_have_count(5)
+        expect(page.locator("#related button").first).to_contain_text("Pointer press")
+        expect(page.locator("#related button").last).to_contain_text("Presented")
+        expect(page.locator("#latency")).to_contain_text("Input → screen (1)")
+        expect(page.locator("#latency")).to_contain_text("Estimated input → screen (1)")
+        page.get_by_role("button", name="Max 200 µs", exact=True).click()
+        expect(page.locator("#identity")).to_have_text("Window 1 · Frame #2")
+        expect(page.locator("#details")).to_contain_text("Presented")
+        expect(page.locator("#details")).to_contain_text("Measured")
+        page.locator("#focus").click()
+        expect(page.locator("#scope")).to_contain_text("250 µs visible")
+        page.locator("#related button").nth(3).click()
+        expect(page.locator("#details")).to_contain_text("150 µs")
+        expect(page.locator("#details dd")).to_contain_text(["0 µs"])
+        page.locator("#longest").click()
+        expect(page.locator("#details")).to_contain_text("Late dispatch")
+        expect(page.locator("#seek")).to_have_value("500000")
+        page.locator("#category").select_option("skip")
+        expect(page.locator("#rows tr")).to_have_count(1)
+        page.locator("#rows button").click()
+        expect(page.locator("#details")).to_contain_text("No damage")
+        expect(page.locator("#identity")).to_have_text("Window 2 · Frame #2")
+        expect(page.locator("#related")).to_be_hidden()
+        page.get_by_role("button", name="Max 2.4 ms", exact=True).click()
+        expect(page.locator("#details")).to_contain_text("Estimated")
+        page.locator("#labels button", has_text="Input").click()
+        page.locator("#query").fill("REDRAW")
+        expect(page.locator("#rows tr")).to_have_count(1)
+        page.locator("#rows button").click()
+        expect(page.locator("#details")).to_contain_text("No redraw requested")
+        expect(page.locator("#identity")).to_have_text("Window 1")
+
+    def test_transport_pan_zoom_and_hover(self):
+        self.load(example(), drop=True)
+        page = self.page
+        box = page.locator("#timeline").bounding_box()
+        x = box["x"] + box["width"] * .26
+        y = box["y"] + box["height"] * 7.5 / 9
+        page.mouse.move(x, y)
+        expect(page.locator("#tip")).to_contain_text("Late dispatch")
+        page.mouse.click(x, y)
+        expect(page.locator("#details")).to_contain_text("Late dispatch")
+        page.keyboard.press("ArrowRight")
+        expect(page.locator("#details")).to_contain_text("Mark")
+        page.keyboard.press("ArrowLeft")
+        page.locator("#in").click()
+        expect(page.locator("#scope")).to_contain_text("1 s visible")
+        old = page.locator("#scope").text_content()
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x - 60, y, steps=3)
+        page.mouse.up()
+        self.assertNotEqual(page.locator("#scope").text_content(), old)
+        page.locator("#fit").click()
+        expect(page.locator("#scope")).to_contain_text("2 s visible")
+        page.locator("#seek").press("Home")
+        expect(page.locator("#seek")).to_have_value("0")
+        page.locator("#rate").select_option("0.1")
+        page.get_by_role("button", name="Play", exact=True).click()
+        page.wait_for_function("() => +document.querySelector('#seek').value > 0")
+        page.get_by_role("button", name="Pause").click()
+        self.assertGreater(float(page.locator("#seek").input_value()), 0)
+        page.locator("#rate").select_option("10")
+        page.get_by_role("button", name="Play", exact=True).click()
+        expect(page.locator("#seek")).to_have_value("2000000")
+        expect(page.locator("#play")).to_have_attribute("aria-label", "Play")
+        expect(page.locator("#details")).to_contain_text("Presented")
+
+    def test_present_without_feedback_and_zero_latency(self):
+        events = [event("present", "Submitted without feedback", 1_000_000 + i, 0,
+                        input_to_present_us=i, window=1, frame=i + 1) for i in range(20)]
+        self.load(recording(events))
+        page = self.page
+        expect(page.locator("#latency")).to_contain_text("Input → present (20)")
+        expect(page.locator("#latency")).to_contain_text("No input-to-screen samples")
+        expect(page.locator("#latency")).to_contain_text("P50 9 µs")
+        page.get_by_role("button", name="P95 18 µs", exact=True).click()
+        expect(page.locator("#identity")).to_have_text("Window 1 · Frame #19")
+        expect(page.locator("#seek")).to_have_value("1000018")
+        expect(page.locator("#readout")).to_contain_text("1.000018 s")
+
+    def test_invalid_and_untrusted_files(self):
+        attack = '<img src=x onerror="window.executed=true">'
+        self.load(recording([
+            event("render", attack, 0, 0, reason=attack, **{attack: attack, "__proto__": "value"}),
+            event("display", "Presented", 1, -1),
+            event("input", "Bad argument", 1, 0, frame=[1]),
+            event("marker", "Excess fields", 1, **{str(i): i for i in range(65)}),
+            event("marker", "Excess text", 1, reason="a" * 4097),
+            event("unknown", "Unsupported", 1),
+            {"ph": "B"},
+        ]), "untrusted.json", drop=True)
+        page = self.page
+        expect(page.locator("#warning")).to_contain_text("invalid events (4)")
+        expect(page.locator("#warning")).to_contain_text("unsupported categories or phases (2)")
+        expect(page.locator("#details h2")).to_have_text(attack)
+        expect(page.locator("img")).to_have_count(0)
+        self.assertFalse(page.evaluate("Boolean(window.executed)"))
+        expect(page.locator("#latency")).to_contain_text("No input-to-screen samples")
+        for data, message in [
+            (b'{"wui_tk":', "Invalid JSON"),
+            (b'{"traceEvents":[]}', "Choose a wui_tk"),
+            (recording([], version=2), "Unsupported"),
+            (recording([], duration_us=-1), "Invalid recording"),
+        ]:
+            self.load(data)
+            expect(page.locator("#notice")).to_contain_text(message)
+            expect(page.locator("#name")).to_have_text("untrusted.json")
+            expect(page.locator("#details h2")).to_have_text(attack)
+        self.load(recording([], duration_us=0))
+        expect(page.locator("#notice")).to_be_hidden()
+        expect(page.locator("#play")).to_be_disabled()
+        expect(page.locator("#details")).to_have_text("No events to inspect.")
+
+    def test_pagination_and_narrow_layout(self):
+        page = self.page
+        page.set_viewport_size({"width": 360, "height": 800})
+        self.load(recording([event("render", "Render scene", i, 1, window=1, frame=1) for i in range(32)]))
+        expect(page.locator("#rows tr")).to_have_count(16)
+        page.locator("#more").click()
+        expect(page.locator("#count")).to_have_text("17–32 of 32")
+        page.locator("#rows button").last.click()
+        expect(page.locator("#details")).to_contain_text("31 µs")
+        expect(page.locator("#related button").last).to_have_text("Previous frame events")
+        expect(page.locator("#next")).to_be_disabled()
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+
+
+if __name__ == "__main__":
+    unittest.main()

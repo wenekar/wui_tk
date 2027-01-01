@@ -1,0 +1,950 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>wui_tk session viewer</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #101317; --panel: #191d23; --line: #30363e; --hover: #262d36;
+  --fg: #edf1f7; --muted: #a8b4c3; --accent: #84e2c4; --active: #213d38;
+  --input: #60cbe4; --frame: #8aaaff; --render: #bda3fc; --present: #e6b1df;
+  --display: #79d8aa; --skip: #ebbb77; --stall: #ff8f89; --marker: #c7d5e4;
+  --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  --lane: 30px;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+[hidden] { display: none !important; }
+header, main { width: min(1600px, 100%); margin: auto; padding: 16px clamp(12px, 3vw, 44px); }
+header { display: flex; gap: 12px; align-items: center; border-bottom: 1px solid var(--line); }
+h1, h2, p { margin: 0; }
+h1 { font-size: 1.14rem; letter-spacing: -.02em; }
+h2 { font-size: 1rem; }
+small, .muted { color: var(--muted); font-size: .9rem; }
+button, select, input {
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; min-width: 0;
+  font: inherit; color: inherit; background: var(--bg); min-height: 34px;
+}
+button, select, input[type=range] { cursor: pointer; }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+button:enabled:hover, select:hover, tr[data-index]:hover { background: var(--hover); }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+svg {
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round;
+  width: 18px; height: 18px; flex-shrink: 0;
+}
+.logo { color: var(--accent); width: 28px; height: 28px; }
+.primary { color: #102923; background: var(--accent); border-color: transparent; font-weight: 600; }
+.primary:enabled:hover { background: #b0f3de; }
+.icon { height: 36px; width: 36px; padding: 0; }
+.group { display: flex; align-items: center; gap: 6px; }
+.push { margin-left: auto; }
+.wrap { flex-wrap: wrap; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+#notice, #warning { color: var(--skip); margin-bottom: 16px; overflow-wrap: anywhere; }
+#notice[role=alert] { color: var(--stall); }
+#empty {
+  margin: clamp(30px, 12vh, 160px) auto; padding: clamp(28px, 7vw, 80px) 16px;
+  max-width: 640px; text-align: center; border: 1px dashed #556473; border-radius: 16px;
+}
+#empty svg { width: 68px; height: 68px; stroke-width: 1.3; color: var(--accent); }
+#empty h2 { margin: 16px 0 8px; font-size: 1.4rem; }
+#empty button { margin-top: 24px; }
+body.dragging::after {
+  content: "Drop a session JSON file"; position: fixed; inset: 12px; display: grid; place-items: center;
+  border: 2px dashed var(--accent); background: #101317ee; pointer-events: none; font-size: 1.3rem;
+}
+.summary { display: flex; flex-wrap: wrap; align-items: center; margin-bottom: 16px; gap: 12px 28px; }
+.summary > div:first-child { flex: 1 1 300px; min-width: 0; }
+#name { font-size: 1.2rem; margin-bottom: 4px; }
+.clip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#latency { display: grid; gap: 4px; }
+#latency button, #longest { background: none; color: var(--accent); padding: 2px 4px; min-height: 0; }
+#latency button:hover, #longest:hover { background: var(--hover); }
+#longest { color: var(--stall); }
+.transport { display: flex; gap: 10px; align-items: center; padding: 12px; flex-wrap: wrap; }
+#readout, .numeric, dd { font-family: var(--mono); font-size: .9rem; font-variant-numeric: tabular-nums; }
+#readout { text-align: right; min-width: 17ch; }
+#seek { flex: 1 0 120px; padding: 0; margin: 0; width: 100%; accent-color: var(--accent); }
+#zoom { margin-left: auto; }
+#chart { display: flex; padding: 0 18px 0 12px; align-items: flex-end; }
+#labels { display: grid; }
+#labels button {
+  height: var(--lane); min-height: 0; justify-content: flex-start; border: none;
+  background: none; font-size: .92rem; padding: 0 10px 0 4px;
+}
+#labels button:hover, #labels button[aria-pressed=true] { background: var(--hover); }
+.dot { height: 8px; width: 8px; border-radius: 50%; flex-shrink: 0; }
+#plot { position: relative; flex: 1; min-width: 0; }
+canvas { display: block; width: 100%; cursor: crosshair; touch-action: pan-y; }
+#head, #highlight { position: absolute; pointer-events: none; top: 0; bottom: 0; }
+#head { width: 1px; background: white; }
+#head::before {
+  content: ""; position: absolute; left: -4px; top: 0;
+  border: 5px solid transparent; border-top-color: white;
+}
+#highlight { border: 2px solid white; border-radius: 3px; }
+#tip {
+  position: fixed; z-index: 1; max-width: min(320px, 90vw); pointer-events: none; white-space: pre-line;
+  padding: 8px 10px; border: 1px solid #586474; border-radius: 6px; background: #0e1115;
+  overflow-wrap: anywhere; font-size: .9rem;
+}
+.hints { justify-content: space-between; padding: 10px 16px; gap: 4px; }
+#scope { color: var(--fg); }
+.panels { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(340px, 1fr); gap: 16px; margin-top: 16px; }
+.bar { gap: 10px; padding: 12px 16px; min-height: 60px; border-bottom: 1px solid var(--line); }
+#category { margin-left: auto; }
+#query { width: min(42%, 220px); }
+#query, #category { font-size: .92rem; }
+#pages { padding: 12px; border-top: 1px solid var(--line); justify-content: flex-end; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .92rem; }
+th, td { padding: 8px 12px; text-align: right; }
+th { font-weight: 500; color: var(--muted); }
+th:first-child { width: 20%; }
+th:nth-child(3) { width: 16%; }
+th:last-child { width: 19%; }
+th:nth-child(2), td:nth-child(2) { text-align: left; }
+td { border-top: 1px solid var(--line); }
+td.numeric { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .86rem; }
+tr[data-index] { cursor: pointer; }
+tr[aria-current=true], tr[aria-current=true]:hover { background: var(--active); }
+td button {
+  background: none !important; padding: 0; border: none; min-height: 0; font: inherit;
+  text-align: left; justify-content: flex-start; width: 100%;
+}
+td button:hover .clip { text-decoration: underline; }
+td .reason { color: var(--muted); }
+#details, #related { padding: 14px 16px; overflow-wrap: anywhere; }
+#details h2 { font-size: 1.12rem; }
+#details p { margin-top: 6px; }
+dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 8px 14px; margin: 16px 0 0; }
+dt { color: var(--muted); font-size: .92rem; }
+dd { margin: 0; text-align: right; white-space: pre-wrap; }
+#related { border-top: 1px solid var(--line); }
+#related h2 { margin-bottom: 10px; }
+#related button {
+  font-size: .92rem; justify-content: flex-start; border-color: transparent; background: transparent;
+  width: 100%; text-align: left; min-height: 30px; padding: 4px;
+}
+#related button:hover { background: var(--hover); }
+#related button[aria-current=true] { background: var(--active); }
+#related .numeric { white-space: nowrap; }
+@media (max-width: 970px) {
+  .panels { grid-template-columns: minmax(0, 1fr); }
+  #inspector { order: -1; }
+  #inspect { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #related { border-top: none; }
+  #seek { order: 1; flex-basis: 100%; }
+}
+@media (max-width: 650px) {
+  header { gap: 8px; }
+  header .muted, th:nth-child(3), td:nth-child(3) { display: none; }
+  #latency .group > span { flex-basis: 100%; }
+  .transport { gap: 6px; }
+  .transport .group { gap: 4px; }
+  .transport .icon { width: 32px; height: 34px; }
+  .transport select, #fit { padding: 7px; }
+  #readout { margin-left: auto; order: 2; }
+  #seek { flex-basis: 30%; }
+  #chart { padding: 0 8px; }
+  #labels button { padding-left: 0; font-size: .84rem; }
+  #inspect { display: block; }
+  #related { border-top: 1px solid var(--line); }
+  .bar { padding: 10px 8px; }
+  #query { flex: 1 1 140px; max-width: 100%; }
+  th, td { padding: 8px 5px; }
+  th:first-child, th:last-child { width: 25%; }
+  td.numeric { font-size: .76rem; }
+}
+</style>
+</head>
+<body>
+<header>
+  <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h4l3-9 5 16 3-11 2 4h3"/></svg>
+  <h1>Session viewer</h1>
+  <span class="muted">wui_tk</span>
+  <button type="button" id="open" class="push">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V5h6l2 3h9v3M2 19l4-8h16l-4 8z"/></svg>
+    Open file
+  </button>
+  <input type="file" id="file" accept=".json,application/json" hidden>
+</header>
+<main>
+  <p id="notice" role="status" hidden></p>
+  <section id="empty">
+    <svg viewBox="0 0 48 48" aria-hidden="true">
+      <rect x="3" y="7" width="42" height="34" rx="5"/>
+      <path d="M10 17h9m-4 7h17m-5 7h10" stroke-width="3"/>
+      <path d="M23 9v30M20 8l3 5 3-5"/>
+    </svg>
+    <h2>Inspect a wui_tk recording</h2>
+    <p class="muted">Drop a session JSON file here. The viewer reads files locally in this tab.</p>
+    <button type="button" id="choose" class="primary">Choose a recording</button>
+  </section>
+  <noscript>Enable JavaScript to inspect a recording.</noscript>
+  <div id="session" hidden>
+    <section class="summary">
+      <div>
+        <h2 id="name" class="clip"></h2>
+        <div class="group wrap muted">
+          <span id="summary"></span>
+          <button type="button" id="longest" hidden></button>
+        </div>
+      </div>
+      <div id="latency"></div>
+    </section>
+    <p id="warning" role="status" hidden></p>
+    <section class="panel" aria-label="Timeline">
+      <div class="transport">
+        <div class="group">
+          <button type="button" class="icon" id="prev" title="Previous event (Left arrow)" aria-label="Previous event">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14M19 5 9 12l10 7z"/></svg>
+          </button>
+          <button type="button" class="icon primary" id="play" title="Play (Space)" aria-label="Play">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path id="symbol" fill="currentColor" d="M6 4v16l13-8z"/></svg>
+          </button>
+          <button type="button" class="icon" id="next" title="Next event (Right arrow)" aria-label="Next event">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5v14M5 5l10 7-10 7z"/></svg>
+          </button>
+          <select id="rate" title="Playback speed" aria-label="Playback speed">
+            <option value="0.01">0.01×</option>
+            <option value="0.1">0.1×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="10">10×</option>
+          </select>
+        </div>
+        <output id="readout" aria-live="off"></output>
+        <input type="range" id="seek" aria-label="Seek through recording" min="0" step="any" value="0">
+        <div class="group" id="zoom">
+          <button type="button" class="icon" id="out" title="Zoom out (−)" aria-label="Zoom out">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>
+          </button>
+          <button type="button" class="icon" id="in" title="Zoom in (+)" aria-label="Zoom in">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+          </button>
+          <button type="button" id="fit" title="Fit recording (0)">Fit</button>
+        </div>
+      </div>
+      <div id="chart">
+        <div id="labels"></div>
+        <div id="plot">
+          <canvas id="timeline">Browse timeline events in the event list.</canvas>
+          <div id="highlight" hidden></div>
+          <div id="head"></div>
+        </div>
+      </div>
+      <div class="group wrap muted hints">
+        <span id="scope"></span>
+        <span>Click to seek · Drag to pan · Ctrl + wheel to zoom</span>
+      </div>
+    </section>
+    <div class="panels">
+      <section class="panel" aria-label="Events">
+        <div class="group wrap bar">
+          <h2>Events</h2>
+          <select id="category" aria-label="Filter by category"></select>
+          <input type="search" id="query" aria-label="Find an event or reason" placeholder="Event or reason">
+        </div>
+        <table>
+          <thead><tr><th>Start</th><th>Event</th><th>Frame</th><th>Duration</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="group" id="pages">
+          <span class="muted" id="count"></span>
+          <button type="button" class="icon" id="back" aria-label="Previous page" title="Previous page">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+          </button>
+          <button type="button" class="icon" id="more" aria-label="Next page" title="Next page">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+          </button>
+        </div>
+      </section>
+      <section class="panel" aria-label="Inspector" id="inspector">
+        <div class="group bar">
+          <h2>Inspector</h2><span class="muted push" id="identity"></span>
+          <button type="button" class="icon" id="focus" title="Zoom to selection (F)" aria-label="Zoom to selection">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/><circle cx="12" cy="12" r="4"/></svg>
+          </button>
+        </div>
+        <div id="inspect"><div id="details"></div><div id="related" hidden></div></div>
+      </section>
+    </div>
+  </div>
+  <div id="tip" hidden></div>
+</main>
+<script type="module">
+const $ = id => document.getElementById(id);
+const categories = ['input', 'frame', 'render', 'present', 'display', 'skip', 'stall', 'marker'];
+const pageSize = 16;
+const laneHeight = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--lane'), 10);
+const count = value => value.toLocaleString('en-US');
+const quantity = (n, label) => count(n) + ' ' + label + (n === 1 ? '' : 's');
+const capitalize = text => text.charAt(0).toUpperCase() + text.slice(1);
+const clamp = (x, low, high) => Math.min(high, Math.max(low, x));
+const exact = us => +us.toFixed(3) + ' µs';
+
+function brief(us) {
+  if (us >= 1e6) return +(us / 1e6).toFixed(3) + ' s';
+  if (us >= 1000) return +(us / 1000).toFixed(3) + ' ms';
+  return exact(us);
+}
+
+function timestamp(us) {
+  return us >= 1e6 ? +(us / 1e6).toFixed(6) + ' s' : brief(us);
+}
+
+function element(tag, text, css) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (css) node.className = css;
+  return node;
+}
+
+function dot(cat) {
+  const node = element('span', undefined, 'dot');
+  node.style.background = 'var(--' + cat + ')';
+  return node;
+}
+
+function frameKey(event) {
+  const {window, frame} = event.args;
+  return window && frame ? window + ':' + frame : null;
+}
+
+function validate(event) {
+  const args = event.args;
+  if (typeof event.name !== 'string' || !event.name || !validTime(event.ts) ||
+      (event.ph === 'X' && !validTime(event.dur)) ||
+      !args || typeof args !== 'object' || Array.isArray(args)) return false;
+  // Bound the inspector work even if an untrusted file puts all its data in one record.
+  let fields = 0;
+  if (event.name.length > 4096) return false;
+  for (const key in args) {
+    const value = args[key];
+    if (typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) return false;
+    if (++fields > 64 || key.length > 4096 || (typeof value === 'string' && value.length > 4096)) return false;
+    if (key.endsWith('_us') && !validTime(value)) return false;
+  }
+  return validCount(args.window ?? 0) && validCount(args.frame ?? 0) &&
+    (args.reason === undefined || typeof args.reason === 'string') &&
+    (args.estimated === undefined || typeof args.estimated === 'boolean');
+}
+
+const validTime = x => Number.isFinite(x) && x >= 0 && x <= Number.MAX_SAFE_INTEGER;
+const validCount = x => Number.isSafeInteger(x) && x >= 0;
+
+function parseTrace(text) {
+  const json = JSON.parse(text);
+  const meta = json?.wui_tk;
+  if (!meta || !Array.isArray(json.traceEvents)) throw Error('Choose a wui_tk session JSON file.');
+  if (meta.version !== 1) throw Error('Unsupported wui_tk recording version. This viewer reads version 1.');
+  if (!validTime(meta.duration_us) || !validCount(meta.capacity) || !validCount(meta.dropped)) {
+    throw Error('Invalid recording duration, capacity, or drop count.');
+  }
+
+  const events = [];
+  const warnings = [];
+  let unsupported = 0, invalid = 0;
+  let duration = meta.duration_us;
+  for (const event of json.traceEvents) {
+    if (event?.ph === 'M') continue;
+    if (!event || typeof event !== 'object') {
+      invalid++;
+    } else if (!['i', 'X'].includes(event.ph) || !categories.includes(event.cat)) {
+      unsupported++;
+    } else {
+      if (event.args === undefined) event.args = {};
+      if (!validate(event)) {
+        invalid++;
+        continue;
+      }
+      if (event.ph === 'i') event.dur = 0;
+      duration = Math.max(duration, event.ts + event.dur);
+      events.push(event);
+    }
+  }
+  if (events.length > 1048576) throw Error('This viewer can open up to 1,048,576 events.');
+  if (meta.dropped) warnings.push('Recorder dropped ' + quantity(meta.dropped, 'event') + '. The trace is incomplete.');
+  if (invalid) warnings.push('Ignored invalid events (' + count(invalid) + ').');
+  if (unsupported) warnings.push('Ignored unsupported categories or phases (' + count(unsupported) + ').');
+  if (duration - meta.duration_us > 0.001) warnings.push('Some events extend past the recorded duration.');
+
+  // Presentation reports can arrive after events that started later.
+  events.sort((a, b) => a.ts - b.ts);
+  const lanes = categories.map(cat => ({cat, indices: [], longest: 0}));
+  const frames = new Map();
+  const submitted = [], measured = [], estimated = [];
+  let stall = -1;
+  events.forEach((event, i) => {
+    const lane = lanes[categories.indexOf(event.cat)];
+    lane.indices.push(i);
+    lane.longest = Math.max(lane.longest, event.dur);
+    const key = frameKey(event);
+    if (key) {
+      if (!frames.has(key)) frames.set(key, []);
+      frames.get(key).push(i);
+    }
+    if (event.cat === 'stall' && (stall < 0 || events[stall].dur < event.dur)) stall = i;
+    if (event.cat === 'present' && event.args.input_to_present_us !== undefined) submitted.push(i);
+    if (event.cat === 'display' && event.name === 'Presented' && event.args.input_to_screen_us !== undefined) {
+      (event.args.estimated ? estimated : measured).push(i);
+    }
+  });
+  return {
+    duration, events, frames, stall, submitted, measured, estimated,
+    lanes: lanes.filter(lane => lane.indices.length),
+    warning: warnings.join(' ')
+  };
+}
+
+let trace;
+let time = 0, selected = -1, start = 0, span = 0;
+let filtered = null, page = 0;
+let timer = 0, lastTick, lastInspection;
+const canvas = $('timeline');
+
+function showSummary() {
+  const {events, duration, frames, warning, stall, submitted, measured, estimated} = trace;
+  $('summary').textContent = brief(duration) + ' · ' + quantity(events.length, 'event') + ' · ' +
+    quantity(frames.size, 'frame ID');
+  $('warning').textContent = warning;
+  $('warning').hidden = !warning;
+  $('longest').hidden = stall < 0;
+  $('longest').onclick = null;
+  if (stall >= 0) {
+    $('longest').textContent = 'Longest stall ' + brief(events[stall].dur);
+    $('longest').onclick = () => jump(stall);
+  }
+
+  const box = $('latency');
+  box.replaceChildren();
+  const metrics = [
+    ['Input → present', submitted, 'input_to_present_us'],
+    ['Input → screen', measured, 'input_to_screen_us'],
+    ['Estimated input → screen', estimated, 'input_to_screen_us'],
+  ];
+  for (const [label, indices, field] of metrics) {
+    if (!indices.length) continue;
+    const latency = i => events[i].args[field];
+    indices.sort((a, b) => latency(a) - latency(b));
+    const row = element('div', undefined, 'group wrap muted');
+    row.append(element('span', label + ' (' + count(indices.length) + ')'));
+    for (const percentile of [50, 95, 100]) {
+      const i = indices[Math.ceil(indices.length * percentile / 100) - 1];
+      const name = percentile === 100 ? 'Max' : 'P' + percentile;
+      const button = element('button', name + ' ' + brief(latency(i)));
+      button.title = 'Inspect ' + label.toLowerCase() + ' at ' + exact(events[i].ts);
+      button.onclick = () => jump(i);
+      row.append(button);
+    }
+    box.append(row);
+  }
+  if (!measured.length && !estimated.length) {
+    box.append(element('span', 'No input-to-screen samples', 'muted'));
+  }
+}
+
+function prepareLanes() {
+  $('labels').replaceChildren();
+  $('category').replaceChildren(new Option('All categories', ''));
+  for (const {cat, indices} of trace.lanes) {
+    const label = capitalize(cat);
+    const button = element('button');
+    button.append(dot(cat), label);
+    button.title = 'Filter the event list · ' + count(indices.length) + ' events';
+    button.onclick = () => {
+      $('category').value = $('category').value === cat ? '' : cat;
+      filterEvents();
+    };
+    $('labels').append(button);
+    $('category').add(new Option(label + ' (' + count(indices.length) + ')', cat));
+  }
+  canvas.style.height = (trace.lanes.length + 1) * laneHeight + 'px';
+}
+
+function lowerBound(length, before) {
+  let left = 0, right = length;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if (before(mid)) left = mid + 1;
+    else right = mid;
+  }
+  return left;
+}
+
+const extent = () => Math.max(1, trace.duration);
+const fraction = t => (t - start) / span;
+
+function renderTimeline() {
+  if (!trace) return;
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  if (!width) return;
+  const scale = Math.min(4, window.devicePixelRatio || 1);
+  canvas.width = Math.ceil(width * scale);
+  canvas.height = Math.ceil(height * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  const style = getComputedStyle(canvas);
+  const color = name => style.getPropertyValue('--' + name);
+  ctx.font = '12px ' + color('mono');
+  ctx.fillStyle = color('muted');
+  ctx.strokeStyle = color('line');
+  const step = span * 112 / width;
+  const base = 10 ** Math.floor(Math.log10(step));
+  const tick = base * [1, 2, 5, 10].find(n => n * base >= step);
+  const left = Math.ceil(start / tick);
+  for (let i = 0; i <= width / 112 + 1; ++i) {
+    const t = (left + i) * tick;
+    const x = Math.floor(fraction(t) * width);
+    const label = tick < 1000 ? exact(t) : brief(t);
+    if (x + ctx.measureText(label).width < width) ctx.fillText(label, x + 2, 18);
+    ctx.beginPath();
+    ctx.moveTo(x + .5, laneHeight);
+    ctx.lineTo(x + .5, height);
+    ctx.stroke();
+  }
+  trace.lanes.forEach(({cat, indices, longest}, row) => {
+    const y = (row + 1) * laneHeight;
+    ctx.fillStyle = color('line');
+    ctx.fillRect(0, y, width, 1);
+    const bar = color(cat);
+    ctx.fillStyle = bar;
+    const first = lowerBound(indices.length, i => trace.events[indices[i]].ts < start - longest);
+    let lastX = -1, lastEnd = -1;
+    for (let i = first; i < indices.length; ++i) {
+      const {name, ts, dur} = trace.events[indices[i]];
+      if (ts > start + span) break;
+      if (ts + dur < start) continue;
+      const x = clamp(Math.floor(fraction(ts) * width), 0, width - 2);
+      const end = clamp(Math.ceil(fraction(ts + dur) * width), x + 2, width);
+      // Dense captures can map thousands of events onto the same pixels.
+      if (x === lastX && end <= lastEnd) continue;
+      ctx.fillRect(x, y + 6, end - x, laneHeight - 12);
+      if (end - x > 96 && (i + 1 === indices.length || trace.events[indices[i + 1]].ts >= ts + dur)) {
+        const label = name + ' · ' + brief(dur);
+        if (ctx.measureText(label).width + 12 <= end - x) {
+          ctx.fillStyle = '#101317';
+          ctx.fillText(label, x + 6, y + laneHeight / 2 + 4);
+          ctx.fillStyle = bar;
+        }
+      }
+      lastX = x;
+      lastEnd = end;
+    }
+  });
+  $('scope').textContent = timestamp(start) + ' – ' + timestamp(Math.min(start + span, trace.duration)) +
+    ' · ' + brief(Math.min(span, trace.duration)) + ' visible';
+  $('fit').disabled = $('out').disabled = span >= extent();
+  $('in').disabled = span <= 1;
+  renderPosition();
+}
+
+function renderPosition() {
+  const position = fraction(time);
+  $('head').hidden = position < 0 || position > 1;
+  $('head').style.left = position * 100 + '%';
+  $('readout').textContent = timestamp(time) + ' / ' + timestamp(trace.duration);
+  $('seek').value = time;
+  $('seek').setAttribute('aria-valuetext', timestamp(time));
+  const mark = $('highlight');
+  const event = trace.events[selected];
+  mark.hidden = !event || event.ts + event.dur < start || event.ts > start + span;
+  if (!mark.hidden) {
+    const row = trace.lanes.findIndex(lane => lane.cat === event.cat);
+    const x = fraction(event.ts) * canvas.clientWidth;
+    const left = clamp(x - 2, 0, canvas.clientWidth - 6);
+    const right = clamp(x + event.dur / span * canvas.clientWidth + 2, left + 6, canvas.clientWidth);
+    mark.style.left = left + 'px';
+    mark.style.width = right - left + 'px';
+    mark.style.top = (row + 1) * laneHeight + 3 + 'px';
+    mark.style.height = laneHeight - 6 + 'px';
+  }
+}
+
+function zoom(factor, anchor = clamp(fraction(time), 0, 1)) {
+  const width = clamp(span * factor, 1, extent());
+  start = clamp(start + (span - width) * anchor, 0, extent() - width);
+  span = width;
+  renderTimeline();
+}
+
+function focusSelection() {
+  const event = trace.events[selected];
+  if (!event) return;
+  setPlaying(false);
+  const group = trace.frames.get(frameKey(event)) || [selected];
+  const first = trace.events[group[0]].ts;
+  let last = first;
+  for (const i of group) {
+    const {ts, dur} = trace.events[i];
+    last = Math.max(last, ts + dur);
+  }
+  span = clamp((last - first || 1000) * 1.25, 1, extent());
+  start = clamp((first + last - span) / 2, 0, extent() - span);
+  time = event.ts;
+  renderTimeline();
+}
+
+const rowCount = () => filtered ? filtered.length : trace.events.length;
+const rowIndex = i => filtered ? filtered[i] : i;
+
+function filterEvents() {
+  const cat = $('category').value;
+  const query = $('query').value.trim().toLowerCase();
+  const buttons = $('labels').children;
+  trace.lanes.forEach((lane, i) => buttons[i].setAttribute('aria-pressed', lane.cat === cat));
+  filtered = trace.lanes.find(lane => lane.cat === cat)?.indices || null;
+  if (query) {
+    const matches = [];
+    for (let j = 0; j < rowCount(); ++j) {
+      const i = rowIndex(j), event = trace.events[i];
+      if (event.name.toLowerCase().includes(query) || event.args.reason?.toLowerCase().includes(query)) {
+        matches.push(i);
+      }
+    }
+    filtered = matches;
+  }
+  showPage(0);
+}
+
+function showPage(number) {
+  page = number;
+  const first = page * pageSize;
+  const last = Math.min(first + pageSize, rowCount());
+  const rows = $('rows');
+  rows.replaceChildren();
+  for (let j = first; j < last; ++j) {
+    const i = rowIndex(j);
+    const {ts, dur, name, cat, args, ph} = trace.events[i];
+    const row = element('tr');
+    row.dataset.index = i;
+    row.setAttribute('aria-current', i === selected);
+    const button = element('button');
+    const label = element('span', name, 'clip');
+    if (args.reason) label.append(element('span', ' · ' + args.reason, 'reason'));
+    button.append(dot(cat), label);
+    button.title = capitalize(cat) + ' · ' + label.textContent;
+    const event = element('td');
+    event.append(button);
+    const frame = element('td', args.frame ? '#' + args.frame : '—', 'numeric');
+    if (args.window) frame.title = 'Window ' + args.window;
+    row.append(element('td', timestamp(ts), 'numeric'), event, frame,
+      element('td', ph === 'i' ? '—' : brief(dur), 'numeric'));
+    rows.append(row);
+  }
+  $('back').disabled = !first;
+  $('more').disabled = last >= rowCount();
+  $('count').textContent = !last ? 'No matching events' :
+    count(first + 1) + '–' + count(last) + ' of ' + count(rowCount());
+}
+
+function followSelection() {
+  const pos = filtered ? lowerBound(filtered.length, i => filtered[i] < selected) : selected;
+  const target = Math.floor(pos / pageSize);
+  if (selected >= 0 && target !== page && rowIndex(pos) === selected) {
+    showPage(target);
+  } else {
+    for (const row of $('rows').children) row.setAttribute('aria-current', +row.dataset.index === selected);
+  }
+}
+
+function showRelated(indices, first) {
+  const related = $('related');
+  related.replaceChildren(element('h2', 'Frame events (' + count(indices.length) + ')'));
+  const last = Math.min(first + pageSize, indices.length);
+  for (let j = first; j < last; ++j) {
+    const i = indices[j], event = trace.events[i];
+    const button = element('button');
+    button.append(dot(event.cat), element('span', event.name, 'clip'),
+      element('span', timestamp(event.ts), 'numeric push'));
+    button.title = capitalize(event.cat) + ' · ' + event.name + ' at ' + exact(event.ts);
+    button.onclick = () => jump(i);
+    button.setAttribute('aria-current', i === selected);
+    related.append(button);
+  }
+  if (first) {
+    const prev = element('button', 'Previous frame events');
+    prev.onclick = () => showRelated(indices, first - pageSize);
+    related.append(prev);
+  }
+  if (last < indices.length) {
+    const next = element('button', 'More frame events');
+    next.onclick = () => showRelated(indices, last);
+    related.append(next);
+  }
+}
+
+function inspect() {
+  const event = trace.events[selected];
+  $('focus').disabled = !event;
+  $('prev').disabled = selected <= 0;
+  $('next').disabled = selected >= trace.events.length - 1;
+  $('related').hidden = true;
+  $('related').replaceChildren();
+  $('identity').textContent = '';
+  const details = $('details');
+  if (!event) {
+    details.textContent = trace.events.length ? 'Choose an event to see its details.' : 'No events to inspect.';
+    return;
+  }
+  const {name, cat, ts, dur, ph, args} = event;
+  const identity = [];
+  if (args.window) identity.push('Window ' + args.window);
+  if (args.frame) identity.push('Frame #' + args.frame);
+  $('identity').textContent = identity.join(' · ');
+  details.replaceChildren(element('h2', name));
+  const label = element('p', undefined, 'group muted');
+  label.append(dot(cat), capitalize(cat));
+  const displayed = cat === 'display' && name === 'Presented';
+  if (displayed) label.append(args.estimated ? ' · Estimated' : ' · Measured');
+  details.append(label);
+  if (args.reason) details.append(element('p', args.reason));
+  const fields = element('dl');
+  fields.append(element('dt', 'Start'), element('dd', exact(ts)));
+  if (ph === 'X') {
+    fields.append(element('dt', 'Duration'), element('dd', exact(dur)),
+      element('dt', 'End'), element('dd', exact(ts + dur)));
+  }
+  for (const [key, value] of Object.entries(args)) {
+    if (['window', 'frame', 'reason'].includes(key)) continue;
+    if (displayed && key === 'estimated') continue;
+    const microseconds = key.endsWith('_us') && typeof value === 'number';
+    const label = microseconds ? key.slice(0, -3) : key;
+    const title = element('dt', capitalize(label.replaceAll('_', ' ')));
+    if (key === 'input_us') title.textContent = 'Input start';
+    if (key === 'refresh_us') title.textContent = 'Refresh interval';
+    title.title = key;
+    fields.append(title, element('dd', microseconds ? exact(value) : value));
+  }
+  details.append(fields);
+  const related = trace.frames.get(frameKey(event));
+  if (related && related.length > 1) {
+    $('related').hidden = false;
+    const pos = lowerBound(related.length, j => related[j] < selected);
+    showRelated(related, pos - pos % pageSize);
+  }
+}
+
+function seek(t, index, follow = true) {
+  time = clamp(t, 0, trace.duration);
+  const next = index ?? lowerBound(trace.events.length, i => trace.events[i].ts <= time) - 1;
+  if (next !== selected) {
+    selected = next;
+    followSelection();
+    inspect();
+  }
+  if (follow && (time < start || time > start + span)) {
+    start = clamp(time - span / 3, 0, extent() - span);
+    renderTimeline();
+  } else {
+    renderPosition();
+  }
+}
+
+function setPlaying(active) {
+  if (timer) cancelAnimationFrame(timer);
+  const label = active ? 'Pause' : 'Play';
+  $('play').title = label + ' (Space)';
+  $('play').setAttribute('aria-label', label);
+  $('symbol').setAttribute('d', active ? 'M6 4h4v16H6zM14 4h4v16h-4z' : 'M6 4v16l13-8z');
+  if (active) {
+    if (time >= trace.duration) seek(0);
+    lastTick = lastInspection = performance.now();
+    timer = requestAnimationFrame(tick);
+  } else {
+    timer = 0;
+  }
+}
+
+function tick(now) {
+  const elapsed = Math.max(0, now - lastTick);
+  lastTick = now;
+  const nextTime = Math.min(trace.duration, time + elapsed * 1000 * +$('rate').value);
+  // Advance the cursor every frame. Refresh the tables at most ten times per second.
+  const update = now - lastInspection >= 100 || nextTime === trace.duration;
+  if (update) lastInspection = now;
+  seek(nextTime, update ? undefined : selected);
+  if (time >= trace.duration) setPlaying(false);
+  else timer = requestAnimationFrame(tick);
+}
+
+function jump(i) {
+  if (!trace.events[i]) return;
+  setPlaying(false);
+  seek(trace.events[i].ts, i);
+}
+
+function togglePlayback() {
+  if (!trace.duration) return;
+  if (timer) seek(time);
+  setPlaying(!timer);
+}
+
+function pointer(event) {
+  const rect = canvas.getBoundingClientRect();
+  const x = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+  const t = start + x * span;
+  const lane = trace.lanes[Math.floor((event.clientY - rect.top) / laneHeight) - 1];
+  if (!lane) return {t};
+  const radius = 4 * span / rect.width;
+  const {indices, longest} = lane;
+  const pos = lowerBound(indices.length, j => trace.events[indices[j]].ts <= t);
+  for (let j = pos - 1; j >= 0; --j) {
+    const {ts, dur} = trace.events[indices[j]];
+    if (t - ts <= dur + radius) return {t, i: indices[j]};
+    if (t - ts > longest + radius) break;
+  }
+  if (pos < indices.length && trace.events[indices[pos]].ts - t <= radius) return {t, i: indices[pos]};
+  return {t};
+}
+
+let drag;
+const tip = $('tip');
+canvas.onpointerdown = event => {
+  if (event.button || !event.isPrimary) return;
+  setPlaying(false);
+  tip.hidden = true;
+  drag = {x: event.clientX, start, moved: false};
+  canvas.setPointerCapture(event.pointerId);
+};
+canvas.onpointermove = event => {
+  if (!event.isPrimary) return;
+  if (drag) {
+    const dx = event.clientX - drag.x;
+    if (Math.abs(dx) > 3) drag.moved = true;
+    if (drag.moved) {
+      start = clamp(drag.start - dx * span / canvas.clientWidth, 0, extent() - span);
+      renderTimeline();
+    }
+    return;
+  }
+  const {t, i} = pointer(event);
+  const record = trace.events[i];
+  tip.textContent = record ? record.name + '\n' + exact(record.ts) +
+    (record.ph === 'X' ? ' · ' + exact(record.dur) + ' long' : '') +
+    (record.args.reason ? '\n' + record.args.reason : '') : exact(t);
+  tip.hidden = false;
+  tip.style.left = Math.max(0, Math.min(event.clientX + 12, innerWidth - tip.offsetWidth - 8)) + 'px';
+  tip.style.top = Math.max(0, event.clientY - tip.offsetHeight - 8) + 'px';
+};
+canvas.onpointerup = event => {
+  if (!event.isPrimary || !drag) return;
+  if (!drag.moved) {
+    const {t, i} = pointer(event);
+    if (i === undefined) seek(t);
+    else jump(i);
+  }
+  drag = null;
+};
+canvas.onlostpointercapture = () => { drag = null; };
+canvas.onpointerleave = () => { tip.hidden = true; };
+canvas.addEventListener('wheel', event => {
+  if (!event.ctrlKey && !event.metaKey) return;
+  event.preventDefault();
+  tip.hidden = true;
+  zoom(event.deltaY < 0 ? .65 : 1 / .65, event.offsetX / canvas.clientWidth);
+}, {passive: false});
+
+$('play').onclick = togglePlayback;
+$('prev').onclick = () => jump(selected - 1);
+$('next').onclick = () => jump(selected + 1);
+$('seek').oninput = () => {
+  setPlaying(false);
+  seek(+$('seek').value);
+};
+$('in').onclick = () => zoom(.5);
+$('out').onclick = () => zoom(2);
+$('focus').onclick = focusSelection;
+$('fit').onclick = () => {
+  start = 0;
+  span = extent();
+  renderTimeline();
+};
+$('category').onchange = filterEvents;
+$('query').oninput = filterEvents;
+$('back').onclick = () => showPage(page - 1);
+$('more').onclick = () => showPage(page + 1);
+$('rows').onclick = event => {
+  const row = event.target.closest('tr');
+  if (row) jump(+row.dataset.index);
+};
+document.addEventListener('keydown', event => {
+  if (!trace || event.ctrlKey || event.metaKey || event.altKey || event.target.matches('input, select')) return;
+  if (event.key === ' ' && !event.target.matches('button')) togglePlayback();
+  else if (event.key === 'ArrowLeft') jump(selected - 1);
+  else if (event.key === 'ArrowRight') jump(selected + 1);
+  else if (event.key === '+' || event.key === '=') zoom(.5);
+  else if (event.key === '-') zoom(2);
+  else if (event.key === '0') $('fit').click();
+  else if (event.key.toLowerCase() === 'f') focusSelection();
+  else return;
+  event.preventDefault();
+});
+new ResizeObserver(renderTimeline).observe($('plot'));
+
+let request = 0;
+async function openFile(file) {
+  if (!file) return;
+  const id = ++request;
+  setPlaying(false);
+  const notice = $('notice');
+  notice.hidden = false;
+  notice.setAttribute('role', 'status');
+  notice.textContent = 'Reading ' + file.name + '…';
+  let loaded;
+  try {
+    if (file.size > 512 * 1024 * 1024) throw Error('Choose a file smaller than 512 MiB.');
+    const text = await file.text();
+    if (id !== request) return;
+    loaded = parseTrace(text);
+  } catch (error) {
+    if (id !== request) return;
+    notice.setAttribute('role', 'alert');
+    const reason = error instanceof SyntaxError ? 'Invalid JSON.' : error.message;
+    notice.textContent = 'Could not open ' + file.name + '. ' + reason;
+    return;
+  }
+  trace = loaded;
+  tip.hidden = notice.hidden = $('empty').hidden = true;
+  $('session').hidden = false;
+  $('name').textContent = $('name').title = file.name;
+  $('query').value = '';
+  $('seek').max = trace.duration;
+  $('seek').disabled = $('play').disabled = !trace.duration;
+  span = extent();
+  start = time = 0;
+  selected = trace.events.length ? 0 : -1;
+  showSummary();
+  prepareLanes();
+  filterEvents();
+  inspect();
+  renderTimeline();
+}
+
+$('choose').onclick = $('open').onclick = () => $('file').click();
+$('file').onchange = () => {
+  openFile($('file').files[0]);
+  $('file').value = '';
+};
+document.ondragover = event => {
+  event.preventDefault();
+  document.body.classList.add('dragging');
+};
+document.ondragleave = event => {
+  if (!event.relatedTarget) document.body.classList.remove('dragging');
+};
+document.ondrop = event => {
+  event.preventDefault();
+  document.body.classList.remove('dragging');
+  openFile(event.dataTransfer.files[0]);
+};
+</script>
+</body>
+</html>
