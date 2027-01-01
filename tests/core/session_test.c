@@ -14,8 +14,8 @@ static uint64_t submit(wui_tk_session_track *t, bool input) {
     if (input) {
         wui_tk_session_input dispatch;
         assert(wui_tk_session_input_begin(t, &dispatch));
-        wui_tk_session_request_frame(t);
-        wui_tk_session_input_end(t, &dispatch, "Pointer press");
+        wui_tk_session_note_redraw(t);
+        wui_tk_session_input_end(t, &dispatch, WUI_TK_SESSION_POINTER_PRESS);
     }
     const wui_tk_host_observer *o = wui_tk_session_observer(t->session);
     assert(wui_tk_session_track_begin(t));
@@ -90,6 +90,46 @@ static void test_feedback(void) {
     wui_tk_session_destroy(s);
 }
 
+static void test_dispatch_boundaries(void) {
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s);
+    wui_tk_session_track t;
+    wui_tk_session_attach(&t, wui_tk_session_observer(s));
+    wui_tk_session_input input;
+    assert(!wui_tk_session_input_begin(&t, &input));
+    assert(wui_tk_session_start(s, 128) == WUI_TK_OK);
+    wui_tk_session_set_live(s, true);
+    assert(wui_tk_session_input_begin(&t, &input));
+    wui_tk_session_note_redraw(&t);
+    wui_tk_session_input_end(&t, &input, WUI_TK_SESSION_TEXT);
+    wui_tk_session_defer(&t, WUI_TK_SESSION_SUSPENDED, false);
+    uint64_t token = submit(&t, false);
+    report(s, token, wui_tk_time_now_ns(), 0, false);
+    assert(!wui_tk_session_get_timing(s).has_input_screen);
+
+    assert(wui_tk_session_input_begin(&t, &input));
+    wui_tk_session_note_redraw(&t);
+    wui_tk_session_input_end(&t, &input, WUI_TK_SESSION_SCROLL);
+    wui_tk_session_defer(&t, WUI_TK_SESSION_WAIT_COMPOSITOR, true);
+    token = submit(&t, false);
+    report(s, token, wui_tk_time_now_ns(), 0, false);
+    assert(wui_tk_session_get_timing(s).has_input_screen);
+    assert(wui_tk_session_get_stats(s).count > 0);
+
+    token = submit(&t, true);
+    wui_tk_session_stop(s);
+    assert(wui_tk_session_start(s, 10) == WUI_TK_OK);
+    report(s, token, wui_tk_time_now_ns(), 0, false);
+    assert(!wui_tk_session_get_stats(s).count);
+    wui_tk_session_set_live(s, false);
+    assert(wui_tk_session_input_begin(&t, &input));
+    wui_tk_session_attach(&t, NULL);
+    wui_tk_session_input_end(&t, &input, WUI_TK_SESSION_KEY_PRESS);
+    assert(!wui_tk_session_get_stats(s).count);
+    assert(!wui_tk_session_track_begin(&t));
+    wui_tk_session_destroy(s);
+}
+
 static void test_save(const char *path) {
     wui_tk_session *s = wui_tk_session_create();
     assert(s);
@@ -105,7 +145,7 @@ static void test_save(const char *path) {
     assert(wui_tk_session_save(s, path) == WUI_TK_ERR_INVALID_ARG);
     wui_tk_session_input input;
     assert(wui_tk_session_input_begin(&b, &input));
-    wui_tk_session_input_end(&b, &input, "Pointer move");
+    wui_tk_session_input_end(&b, &input, WUI_TK_SESSION_POINTER_MOVE);
     assert(!b.input_ns);
     uint64_t token = submit(&a, true);
     report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
@@ -166,6 +206,7 @@ static void test_save(const char *path) {
 
 int main(void) {
     test_feedback();
+    test_dispatch_boundaries();
     char dir[PATH_MAX];
     assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-session-XXXXXX"));
     char path[PATH_MAX + 32];

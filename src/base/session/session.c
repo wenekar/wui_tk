@@ -167,7 +167,7 @@ bool wui_tk_session_input_begin(wui_tk_session_track *track, wui_tk_session_inpu
     return true;
 }
 
-void wui_tk_session_request_frame(wui_tk_session_track *track) {
+void wui_tk_session_note_redraw(wui_tk_session_track *track) {
     wui_tk_session_input *input = track->dispatch;
     if (input) {
         input->requested = true;
@@ -178,13 +178,19 @@ void wui_tk_session_request_frame(wui_tk_session_track *track) {
 }
 
 void wui_tk_session_input_end(wui_tk_session_track *track, wui_tk_session_input *input,
-                              const char *name) {
+                              wui_tk_session_input_kind kind) {
+    static const char *const names[] = {
+        "Other input", "Pointer move", "Pointer press", "Pointer release", "Pointer leave",
+        "Scroll", "Key press", "Key repeat", "Key release", "Text input", "Composition",
+        "Command", "Paste", "Drag", "Drop",
+    };
     if (track->dispatch != input) {
         return; /* An input handler replaced the observer. */
     }
     track->dispatch = input->outer;
     wui_tk_session *s = track->session;
     if (s->recording.running) {
+        const char *name = (unsigned)kind < sizeof(names) / sizeof(*names) ? names[kind] : names[0];
         struct session_id id = {track->window, input->requested ? track->frame + 1u : 0u};
         uint64_t duration_ns = wui_tk_time_now_ns() - input->start_ns;
         wui_tk_mutex_lock(&s->lock);
@@ -198,33 +204,41 @@ void wui_tk_session_input_end(wui_tk_session_track *track, wui_tk_session_input 
     }
 }
 
-void wui_tk_session_defer(wui_tk_session_track *track, const char *reason) {
+static const char *skip_reason_name(wui_tk_session_skip_reason reason) {
+    static const char *const names[] = {
+        "No damage", "Waiting for compositor", "Window suspended", "Display lost",
+        "No drawable", "No CPU buffer", "Invalid CPU buffer", "Scene build failed",
+        "Presentation failed", "Window closing",
+    };
+    return (unsigned)reason < sizeof(names) / sizeof(*names) ? names[reason] : "Unknown";
+}
+
+void wui_tk_session_defer(wui_tk_session_track *track, wui_tk_session_skip_reason reason,
+                          bool resume) {
     wui_tk_session *s = track->session;
     if (s && s->recording.running) {
         wui_tk_mutex_lock(&s->lock);
         wui_tk_session_append_locked(s, (struct session_event){
-            .category = SESSION_SKIP, .name = "Frame deferred", .reason = reason,
-            .id = {track->window, track->frame + 1u},
+            .category = SESSION_SKIP, .name = resume ? "Frame deferred" : "Frame canceled",
+            .reason = skip_reason_name(reason), .id = {track->window, track->frame + 1u},
             .start_ns = wui_tk_time_now_ns(), .instant = true,
         });
         wui_tk_mutex_unlock(&s->lock);
     }
-}
-
-void wui_tk_session_reset_input(wui_tk_session_track *track, const char *reason) {
-    if (track->input_ns) {
-        wui_tk_session_defer(track, reason);
+    if (!resume) {
+        ++track->frame;
         track->input_ns = 0;
     }
 }
 
-bool wui_tk_session_track_begin(wui_tk_session_track *track) {
-    if (!active(track->session)) {
-        return false;
+wui_tk_session *wui_tk_session_track_begin(wui_tk_session_track *track) {
+    wui_tk_session *s = track->session;
+    if (!wui_tk_session_frame_begin(s, track->window, track->frame + 1u, track->input_ns)) {
+        return NULL;
     }
-    uint64_t input_ns = track->input_ns;
+    ++track->frame;
     track->input_ns = 0;
-    return wui_tk_session_frame_begin(track->session, track->window, ++track->frame, input_ns);
+    return s;
 }
 
 bool wui_tk_session_frame_begin(wui_tk_session *s, uint32_t window, uint32_t frame,
@@ -257,6 +271,12 @@ void wui_tk_session_skip(wui_tk_session *s, const char *reason) {
     }
 }
 
+void wui_tk_session_frame_skip(wui_tk_session *s, wui_tk_session_skip_reason reason) {
+    if (s && s == current) {
+        wui_tk_session_skip(s, skip_reason_name(reason));
+    }
+}
+
 void wui_tk_session_render(wui_tk_session *s, const char *name, uint64_t start_ns,
                            const char *renderer, const char *skip_reason) {
     if (!s || !s->recording.running) {
@@ -276,6 +296,9 @@ void wui_tk_session_render(wui_tk_session *s, const char *name, uint64_t start_n
 }
 
 void wui_tk_session_frame_end(wui_tk_session *s, bool submitted) {
+    if (!s || s != current) {
+        return;
+    }
     const struct session_frame *f = &s->frame;
     uint64_t now = wui_tk_time_now_ns();
     if (submitted && !f->presented) {
