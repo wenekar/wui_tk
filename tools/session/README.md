@@ -17,11 +17,14 @@ Click a latency percentile or “Longest stall” to select the corresponding ev
 | Pan | Drag the timeline horizontally |
 | Zoom to a frame or an individual event | Inspector zoom button or `F` |
 | Show the full recording | “Fit” or `0` |
-| Filter the event list | Select a lane label or category, or search event names and reasons |
+| Filter the event list | Select a lane label or category, or search event names, renderers, and reasons |
+| Find a frame ID across windows | Enter the ID with a leading `#`, such as `#10` |
 
 ## Interpret the timing
 
 “Input → present” measures the time from dispatch of the first input that requested a redraw until submission. “Input → screen” uses [presentation feedback](../../docs/presentation-feedback.md) for that frame. The viewer lists estimates separately. A frame can have a submission time without a display sample.
+
+“Planned start” and “Start” are timestamps relative to the beginning of the recording. “Duration” includes time spent waiting. When available, “UI thread CPU time” measures the processor time that the UI thread spent on the frame.
 
 The summary uses all retained samples, including those outside the visible interval. P50 and P95 select the first sample at or above the 50th and 95th percentile ranks. “Max” selects the largest sample. A long gap between inputs alone does not indicate a stall. Check the stall events and the refresh interval in the inspector. Search for “No redraw requested” to identify inputs that did not start a latency sample.
 

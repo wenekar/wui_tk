@@ -169,6 +169,33 @@ class ViewerTests(unittest.TestCase):
         expect(page.locator("#seek")).to_have_value("1000018")
         expect(page.locator("#readout")).to_contain_text("1.000018 s")
 
+    def test_frame_search_and_timing_context(self):
+        frame = {"window": 1, "frame": 10}
+        self.load(recording([
+            event("frame", "Frame", 0, 1, window=1, frame=1),
+            event("skip", "Frame deferred", 100.001, reason="Waiting for compositor", **frame),
+            event("frame", "Frame", 1_000_000, 900.333, cpu_us=25.123,
+                  planned_start_us=999_000.789, refresh_us=16666.667, **frame),
+            event("render", "Render grid", 1_000_030, 70, renderer="CPU", reason="No damage", **frame),
+            event("frame", "Frame", 1_000_050, 10, cpu_us=0, window=2, frame=10),
+            event("frame", "Frame", 1_000_150, 20, window=1, frame=101),
+        ]))
+        page = self.page
+        page.locator("#query").fill("#10")
+        expect(page.locator("#rows tr")).to_have_count(4)
+        page.locator("#rows button").nth(1).click()
+        expect(page.locator("#identity")).to_have_text("Window 1 · Frame #10")
+        fields = dict(zip(page.locator("#details dt").all_inner_texts(),
+                          page.locator("#details dd").all_inner_texts()))
+        self.assertEqual(fields["Start"], "1000000 µs")
+        self.assertEqual(fields["Planned start"], "999000.789 µs")
+        self.assertEqual(fields["UI thread CPU time"], "25.123 µs")
+        self.assertEqual(fields["Refresh interval"], "16666.667 µs")
+        expect(page.locator("#related button").first).to_contain_text("Waiting for compositor")
+        expect(page.locator("#related button").last).to_contain_text("CPU · No damage")
+        page.locator("#query").fill("cpu")
+        expect(page.locator("#rows tr")).to_have_count(1)
+
     def test_invalid_and_untrusted_files(self):
         attack = '<img src=x onerror="window.executed=true">'
         self.load(recording([

@@ -118,7 +118,7 @@ td button {
   text-align: left; justify-content: flex-start; width: 100%;
 }
 td button:hover .clip { text-decoration: underline; }
-td .reason { color: var(--muted); }
+.context { color: var(--muted); }
 #details, #related { padding: 14px 16px; overflow-wrap: anywhere; }
 #details h2 { font-size: 1.12rem; }
 #details p { margin-top: 6px; }
@@ -250,7 +250,7 @@ dd { margin: 0; text-align: right; white-space: pre-wrap; }
         <div class="group wrap bar">
           <h2>Events</h2>
           <select id="category" aria-label="Filter by category"></select>
-          <input type="search" id="query" aria-label="Find an event or reason" placeholder="Event or reason">
+          <input type="search" id="query" aria-label="Find an event, renderer, reason, or frame ID" placeholder="Event, reason, #frame">
         </div>
         <table>
           <thead><tr><th>Start</th><th>Event</th><th>Frame</th><th>Duration</th></tr></thead>
@@ -334,6 +334,7 @@ function validate(event) {
   }
   return validCount(args.window ?? 0) && validCount(args.frame ?? 0) &&
     (args.reason === undefined || typeof args.reason === 'string') &&
+    (args.renderer === undefined || typeof args.renderer === 'string') &&
     (args.estimated === undefined || typeof args.estimated === 'boolean');
 }
 
@@ -602,16 +603,29 @@ function filterEvents() {
   trace.lanes.forEach((lane, i) => buttons[i].setAttribute('aria-pressed', lane.cat === cat));
   filtered = trace.lanes.find(lane => lane.cat === cat)?.indices || null;
   if (query) {
+    const frame = /^#[1-9][0-9]*$/.test(query) ? Number(query.slice(1)) : null;
     const matches = [];
     for (let j = 0; j < rowCount(); ++j) {
       const i = rowIndex(j), event = trace.events[i];
-      if (event.name.toLowerCase().includes(query) || event.args.reason?.toLowerCase().includes(query)) {
-        matches.push(i);
-      }
+      const match = frame !== null ? event.args.frame === frame :
+        event.name.toLowerCase().includes(query) || event.args.reason?.toLowerCase().includes(query) ||
+        event.args.renderer?.toLowerCase().includes(query);
+      if (match) matches.push(i);
     }
     filtered = matches;
   }
   showPage(0);
+}
+
+function eventButton({name, cat, ts, args}) {
+  const button = element('button');
+  const label = element('span', name, 'clip');
+  for (const extra of [args.renderer, args.reason]) {
+    if (extra) label.append(element('span', ' · ' + extra, 'context'));
+  }
+  button.append(dot(cat), label);
+  button.title = capitalize(cat) + ' · ' + label.textContent + ' at ' + exact(ts);
+  return button;
 }
 
 function showPage(number) {
@@ -622,17 +636,12 @@ function showPage(number) {
   rows.replaceChildren();
   for (let j = first; j < last; ++j) {
     const i = rowIndex(j);
-    const {ts, dur, name, cat, args, ph} = trace.events[i];
+    const {ts, dur, args, ph} = trace.events[i];
     const row = element('tr');
     row.dataset.index = i;
     row.setAttribute('aria-current', i === selected);
-    const button = element('button');
-    const label = element('span', name, 'clip');
-    if (args.reason) label.append(element('span', ' · ' + args.reason, 'reason'));
-    button.append(dot(cat), label);
-    button.title = capitalize(cat) + ' · ' + label.textContent;
     const event = element('td');
-    event.append(button);
+    event.append(eventButton(trace.events[i]));
     const frame = element('td', args.frame ? '#' + args.frame : '—', 'numeric');
     if (args.window) frame.title = 'Window ' + args.window;
     row.append(element('td', timestamp(ts), 'numeric'), event, frame,
@@ -661,10 +670,8 @@ function showRelated(indices, first) {
   const last = Math.min(first + pageSize, indices.length);
   for (let j = first; j < last; ++j) {
     const i = indices[j], event = trace.events[i];
-    const button = element('button');
-    button.append(dot(event.cat), element('span', event.name, 'clip'),
-      element('span', timestamp(event.ts), 'numeric push'));
-    button.title = capitalize(event.cat) + ' · ' + event.name + ' at ' + exact(event.ts);
+    const button = eventButton(event);
+    button.append(element('span', timestamp(event.ts), 'numeric push'));
     button.onclick = () => jump(i);
     button.setAttribute('aria-current', i === selected);
     related.append(button);
@@ -707,18 +714,22 @@ function inspect() {
   details.append(label);
   if (args.reason) details.append(element('p', args.reason));
   const fields = element('dl');
+  if (args.planned_start_us !== undefined) {
+    fields.append(element('dt', 'Planned start'), element('dd', exact(args.planned_start_us)));
+  }
   fields.append(element('dt', 'Start'), element('dd', exact(ts)));
   if (ph === 'X') {
     fields.append(element('dt', 'Duration'), element('dd', exact(dur)),
       element('dt', 'End'), element('dd', exact(ts + dur)));
   }
   for (const [key, value] of Object.entries(args)) {
-    if (['window', 'frame', 'reason'].includes(key)) continue;
+    if (['window', 'frame', 'reason', 'planned_start_us'].includes(key)) continue;
     if (displayed && key === 'estimated') continue;
     const microseconds = key.endsWith('_us') && typeof value === 'number';
     const label = microseconds ? key.slice(0, -3) : key;
     const title = element('dt', capitalize(label.replaceAll('_', ' ')));
     if (key === 'input_us') title.textContent = 'Input start';
+    if (key === 'cpu_us') title.textContent = 'UI thread CPU time';
     if (key === 'refresh_us') title.textContent = 'Refresh interval';
     title.title = key;
     fields.append(title, element('dd', microseconds ? exact(value) : value));
