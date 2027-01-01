@@ -60,6 +60,7 @@ struct session_frame {
     uint64_t dispatch_end_ns;
     uint64_t cpu_start_ns;
     uint64_t planned_start_ns;
+    uint64_t submit_ns;
     uint32_t refresh_ns;
     wui_tk_session *previous;
     bool skipped;

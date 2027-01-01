@@ -65,7 +65,7 @@ Open [`viewer.html`](../tools/session/viewer.html) locally and drop the recordin
 | Input | One dispatch on the UI thread. The first dispatch that requests a redraw starts the frame's latency sample. Coalesced requests share a frame. A passive motion event carries `No redraw requested`. |
 | Frame | Elapsed time for a frame attempt and UI thread CPU time when available. A planned start shows when the host intended to start work. |
 | Render | Elapsed time in a renderer entry point, including any blocking inside that call. GPU execution can continue after the call returns. |
-| Present | The submission point of an accepted frame. A host without a presentation hook uses the end of the submission attempt. |
+| Present | The submission point of an accepted frame. Vulkan uses the call to `vkQueuePresentKHR`. Metal uses the command buffer commit or explicit drawable presentation after encoding. A host without a submission timestamp uses the end of the accepted attempt. |
 | Display | Time between submission and the [presentation timestamp](presentation-feedback.md). Estimated presentation times carry `estimated: true`. |
 | Marker | When the host scheduled a retry or received presentation feedback. Feedback can arrive much later than the display timestamp. |
 | Skip | Why a frame was deferred or canceled, why rendering skipped a step, or why a submission has no usable display sample. A deferred frame can resume with the same ID. Canceling it ends that input sample. |

@@ -114,11 +114,16 @@ void wui_tk_session_finish_present_locked(wui_tk_session *s, bool submitted, uin
     if (!submitted) {
         return;
     }
+    /* A host can reserve its presentation token when acquiring a drawable,
+     * before the renderer uploads data or encodes commands. */
+    if (s->frame.submit_ns > p.submit_ns && s->frame.submit_ns <= now) {
+        p.submit_ns = s->frame.submit_ns;
+    }
     if (!p.token) {
         /* A host without a presentation hook can still time the accepted frame. */
         p = (struct session_present){
             .token = ++s->next_token, .id = s->frame.id,
-            .submit_ns = now, .input_ns = s->frame.input_ns,
+            .submit_ns = p.submit_ns ? p.submit_ns : now, .input_ns = s->frame.input_ns,
         };
         submit_event(s, &p, false);
         live_input(s, &p, 0, false);

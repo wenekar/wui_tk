@@ -347,6 +347,12 @@ wui_tk_session *wui_tk_session_current(void) {
     return current && current->recording.running ? current : NULL;
 }
 
+void wui_tk_session_submission_begin(void) {
+    if (current) {
+        current->frame.submit_ns = wui_tk_time_now_ns();
+    }
+}
+
 void wui_tk_session_skip(wui_tk_session *s, const char *reason) {
     if (s && s->recording.running) {
         s->frame.skipped = true;

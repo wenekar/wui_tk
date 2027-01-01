@@ -8,6 +8,7 @@
 
 #include "wui_tk/gpu.h"
 #include "base/spi/handle.h"
+#include "base/spi/session.h"
 #include "wui_tk/types.h"
 #include "render/gpu/metal/frame_log.h"
 #include "render/gpu/metal/metal_shader_source.h"
@@ -1517,6 +1518,24 @@ struct frame_log_submission {
     wui_tk_metal_frame_timing *timing;
 };
 
+static void mtl_commit(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
+                       bool transaction, const struct frame_log_submission *trace) {
+    if (drawable && !transaction) {
+        [cb presentDrawable:drawable];
+        wui_tk_session_submission_begin();
+    }
+    if (trace) {
+        trace->timing->commit_ns = wui_tk_time_now_ns();
+    }
+    [cb commit];
+    /* Transactional drawables are presented explicitly after scheduling. */
+    if (drawable && transaction) {
+        [cb waitUntilScheduled];
+        wui_tk_session_submission_begin();
+        [drawable present];
+    }
+}
+
 static wui_tk_status render_into_texture(
     wui_tk_gpu_context *ctx, const wui_tk_scene *scene, id<MTLTexture> target_tex,
     id<MTLRenderPipelineState> pipe, uint32_t width, uint32_t height,
@@ -1749,13 +1768,7 @@ static wui_tk_status render_into_texture(
     if (trace) {
         [trace->log watchFrame:trace->timing->frame command:cb drawable:drawable];
     }
-    if (drawable) {
-        [cb presentDrawable:drawable];
-    }
-    if (trace) {
-        trace->timing->commit_ns = wui_tk_time_now_ns();
-    }
-    [cb commit];
+    mtl_commit(cb, drawable, false, trace);
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     for (uint32_t w = 0u; w < wait_count; w++) {
@@ -3558,14 +3571,7 @@ static wui_tk_gpu_grid_status mtl_draw_grid_frame(
         mtl_publish_completed(ctx, serial);
         dispatch_semaphore_signal(ready_sem);
     }];
-    if (fb->transaction) {
-        [cb commit];
-        [cb waitUntilScheduled];
-        [drawable present];
-    } else {
-        [cb presentDrawable:drawable];
-        [cb commit];
-    }
+    mtl_commit(cb, drawable, fb->transaction, NULL);
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;
     for (uint32_t w = 0u; w < wait_count; w++) {
@@ -3679,14 +3685,7 @@ static wui_tk_gpu_grid_status mtl_present_pixels(
         mtl_publish_completed(ctx, serial);
         dispatch_semaphore_signal(ready_sem);
     }];
-    if (fb->transaction) {
-        [cb commit];
-        [cb waitUntilScheduled];
-        [drawable present];
-    } else {
-        [cb presentDrawable:drawable];
-        [cb commit];
-    }
+    mtl_commit(cb, drawable, fb->transaction, NULL);
     gs->pixels_size = fb->size;
     slot->submitted_serial = serial;
     ctx->submitted_serial = serial;

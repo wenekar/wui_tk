@@ -1,5 +1,6 @@
 /* Vulkan swapchain image acquisition, present-fence slot management, abandon, and present. */
 
+#include "base/spi/session.h"
 #include "render/gpu/vulkan/internal.h"
 
 #include <stdio.h>
@@ -644,6 +645,7 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
         pnext_tail = &regions_info.pNext;
     }
 
+    wui_tk_session_submission_begin();
     VkResult pres = ctx->vk.QueuePresentKHR(ctx->graphics_queue, &pinfo);
     bool tracked = hook != NULL && hook->report != NULL &&
                    (req.flags & WUI_TK_GPU_PRESENT_TRACK) != 0u;

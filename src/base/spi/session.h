@@ -12,6 +12,10 @@ bool wui_tk_session_frame_begin(wui_tk_session *session, uint32_t window,
 
 /* Returns NULL outside a recording frame on this thread. */
 wui_tk_session *wui_tk_session_current(void);
+/* Refines the current frame's submission timestamp after encoding, just
+ * before the renderer queues the drawable for presentation. */
+void wui_tk_session_submission_begin(void);
+
 /* Records why the renderer skipped the current step. */
 void wui_tk_session_skip(wui_tk_session *session, const char *reason);
 

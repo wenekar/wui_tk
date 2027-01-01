@@ -256,6 +256,32 @@ static void test_dispatch_boundaries(void) {
     wui_tk_session_destroy(s);
 }
 
+static void test_submission_clock(void) {
+    wui_tk_session_submission_begin();
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s);
+    wui_tk_session_track t;
+    wui_tk_session_attach(&t, wui_tk_session_observer(s));
+    for (int recording = 0; recording <= 1; ++recording) {
+        wui_tk_session_set_live(s, true);
+        if (recording) assert(wui_tk_session_start(s, 16) == WUI_TK_OK);
+        uint64_t token = begin_submit(&t, true);
+        uint64_t before = wui_tk_time_now_ns();
+        wui_tk_session_submission_begin();
+        uint64_t after = wui_tk_time_now_ns();
+        uint64_t shown = after + WUI_TK_MS_TO_NS(3);
+        report(s, token, shown, 0, false);
+        wui_tk_session_frame_end(s, true);
+        wui_tk_session_timing time = wui_tk_session_get_timing(s);
+        assert(time.has_input_screen && time.has_present_screen);
+        uint64_t commit = shown - time.present_to_screen_ns;
+        assert(before <= commit && commit <= after);
+        assert(time.input_to_present_ns + time.present_to_screen_ns == time.input_to_screen_ns);
+        wui_tk_session_set_live(s, false);
+    }
+    wui_tk_session_destroy(s);
+}
+
 static void test_input_retry(void) {
     wui_tk_session *s = wui_tk_session_create();
     assert(s && wui_tk_session_start(s, 48) == WUI_TK_OK);
@@ -393,6 +419,7 @@ int main(void) {
     test_feedback();
     test_dispatch_boundaries();
     test_input_retry();
+    test_submission_clock();
     char dir[PATH_MAX];
     assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-session-XXXXXX"));
     char path[PATH_MAX + 32];
