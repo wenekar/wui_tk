@@ -85,6 +85,8 @@ char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count) {
         *count = 0u;
     }
     return names;
+#elif defined(_WIN32)
+    return wui_tk_ft_dw_list_families(session, count);
 #else
     (void)session;
     return NULL;

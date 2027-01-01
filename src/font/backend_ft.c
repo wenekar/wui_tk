@@ -24,6 +24,8 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include "font/internal/cell_font.h"
+#  include "font/internal/shared.h"
 #elif defined(WUI_TK_HAVE_FC_DLOPEN)
 #  include <pthread.h>
 #endif
@@ -63,7 +65,7 @@ typedef struct wui_tk_ft_state {
 #ifdef _WIN32
 /* DirectWrite through a dynamically loaded dwrite.dll. The Windows SDK declares the
  * DirectWrite interfaces for C++ only, so this file declares the vtable prefixes that it
- * calls; each method keeps the slot order of dwrite.h. */
+ * calls. Each method keeps the slot order of dwrite.h. */
 typedef struct wui_tk_dw_unknown_vtbl {
     HRESULT (WINAPI *QueryInterface)(void *self, REFIID riid, void **out);
     ULONG (WINAPI *AddRef)(void *self);
@@ -97,6 +99,16 @@ typedef struct wui_tk_dw_family_vtbl {
     HRESULT (WINAPI *GetFirstMatchingFont)(void *self, int weight, int stretch,
                                                       int style, void **font);
 } wui_tk_dw_family_vtbl;
+
+typedef struct wui_tk_dw_strings_vtbl {
+    wui_tk_dw_unknown_vtbl unknown;
+    UINT32 (WINAPI *GetCount)(void *self);
+    HRESULT (WINAPI *FindLocaleName)(void *self, const WCHAR *locale, UINT32 *index, BOOL *exists);
+    HRESULT (WINAPI *GetLocaleNameLength)(void *self, UINT32 index, UINT32 *length);
+    HRESULT (WINAPI *GetLocaleName)(void *self, UINT32 index, WCHAR *locale, UINT32 size);
+    HRESULT (WINAPI *GetStringLength)(void *self, UINT32 index, UINT32 *length);
+    HRESULT (WINAPI *GetString)(void *self, UINT32 index, WCHAR *text, UINT32 size);
+} wui_tk_dw_strings_vtbl;
 
 typedef struct wui_tk_dw_font_vtbl {
     wui_tk_dw_unknown_vtbl unknown;
@@ -252,6 +264,65 @@ static bool dw_font_file_path(void *font, char *out_path, size_t out_path_cap,
     dw_release(file);
     dw_release(face);
     return ok;
+}
+
+static bool dw_family_name(void *family, const WCHAR *locale, WCHAR *name, UINT32 capacity) {
+    void *strings = NULL;
+    const wui_tk_dw_family_vtbl *fv = WUI_TK_DW_VTBL(family, wui_tk_dw_family_vtbl);
+    if (FAILED(fv->GetFamilyNames(family, &strings)) || !strings) {
+        return false;
+    }
+    const wui_tk_dw_strings_vtbl *sv = WUI_TK_DW_VTBL(strings, wui_tk_dw_strings_vtbl);
+    BOOL found = FALSE;
+    UINT32 index = 0;
+    if (!locale[0] || FAILED(sv->FindLocaleName(strings, locale, &index, &found)) || !found) {
+        if (FAILED(sv->FindLocaleName(strings, L"en-us", &index, &found)) || !found) {
+            index = 0;
+        }
+    }
+    bool ok = SUCCEEDED(sv->GetString(strings, index, name, capacity));
+    dw_release(strings);
+    return ok;
+}
+
+char **wui_tk_ft_dw_list_families(wui_tk_font_session *session, size_t *count) {
+    wui_tk_font_system *sys = wui_tk_font_shared_system(session);
+    if (!sys) return NULL;
+    /* Retain the same collection used by face lookup without blocking
+     * other glyph requests while DirectWrite reads localized names. */
+    wui_tk_font_mutex_lock(&sys->mutex);
+    void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
+    if (collection) WUI_TK_DW_VTBL(collection, wui_tk_dw_unknown_vtbl)->AddRef(collection);
+    wui_tk_font_mutex_unlock(&sys->mutex);
+    if (!collection) return NULL;
+
+    const wui_tk_dw_collection_vtbl *cv = WUI_TK_DW_VTBL(collection, wui_tk_dw_collection_vtbl);
+    UINT32 total = cv->GetFontFamilyCount(collection);
+    char **names = calloc(total, sizeof(*names));
+    WCHAR locale[LOCALE_NAME_MAX_LENGTH] = {0};
+    GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH);
+    for (UINT32 i = 0; names && i < total; ++i) {
+        void *family = NULL;
+        if (FAILED(cv->GetFontFamily(collection, i, &family)) || !family) continue;
+        WCHAR name[WUI_TK_FONT_FAMILY_NAME_MAX];
+        bool ok = dw_family_name(family, locale, name, WUI_TK_FONT_FAMILY_NAME_MAX);
+        dw_release(family);
+        if (!ok) continue;
+
+        char utf8[3 * WUI_TK_FONT_FAMILY_NAME_MAX];
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, utf8, sizeof(utf8),
+                                NULL, NULL) <= 1) continue;
+        names[*count] = _strdup(utf8);
+        if (!names[*count]) {
+            while (*count) free(names[--*count]);
+            free(names);
+            names = NULL;
+            break;
+        }
+        ++*count;
+    }
+    dw_release(collection);
+    return names;
 }
 
 /* Finds family_w in the system collection and writes the file of its face nearest to the CSS

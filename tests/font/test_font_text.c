@@ -616,12 +616,10 @@ static void test_platform_family_resolution(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
     bool pinned = pin_session_fc(s);
-#ifdef _WIN32
-    /* DirectWrite ships with every supported Windows version, although the Windows cell-font
-     * stack does not enumerate families. */
-    bool platform_lookup = true;
-#else
     bool platform_lookup = session_family_count(s) > 0u;
+#ifdef _WIN32
+    /* All supported Windows versions provide the DirectWrite system collection. */
+    assert(platform_lookup);
 #endif
     if (!platform_lookup) {
         printf("test_font_text: no platform family list; skipping platform family lookup\n");

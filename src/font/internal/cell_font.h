@@ -230,8 +230,14 @@ void wui_tk_font_global_set_aa_mode(
 void wui_tk_font_set_smoothing(wui_tk_font_session *session, bool enabled);
 void wui_tk_font_set_family(wui_tk_font_session *session, const char *name);
 const char *wui_tk_font_get_family(const wui_tk_font_session *session);
+/* Returns an owned array of UTF-8 names and sets count to its length.
+ * A missing collection produces an empty list. */
 char **wui_tk_font_list_families(wui_tk_font_session *session, size_t *count);
-
+#ifdef _WIN32
+/* Copies family names from the session's DirectWrite collection. Pass a
+ * zero count. Free each name and the returned array after use. */
+char **wui_tk_ft_dw_list_families(wui_tk_font_session *session, size_t *count);
+#endif
 
 /* Outcome of single-face shaping for a run. */
 typedef enum wui_tk_font_shape_result {
