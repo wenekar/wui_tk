@@ -372,7 +372,14 @@ void wui_tk_yasl_host_run_service(
     bool modal)
 {
     if (host && host->hooks.service) {
+        wui_tk_session *s = host->primary ? host->primary->timing.session : NULL;
+        wui_tk_session_task task;
+        bool timed = s && wui_tk_session_task_begin(s, &task);
         host->hooks.service(host->hooks.ud, now_ms, modal);
+        /* The callback can close windows or replace the observer. */
+        if (timed && host->primary && host->primary->timing.session == s) {
+            wui_tk_session_task_end(s, &task, WUI_TK_SESSION_HOST_SERVICE, 0);
+        }
     }
 }
 

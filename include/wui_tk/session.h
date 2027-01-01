@@ -47,7 +47,7 @@ typedef struct wui_tk_session_timing {
 WUI_TK_EXPORT wui_tk_session *wui_tk_session_create(void);
 
 /* Frees a session or accepts NULL. Detach its observer, finish any active
- * frame or input callback, and join any save worker first. */
+ * frame, input, or task callback, and join any save worker first. */
 WUI_TK_EXPORT void wui_tk_session_destroy(wui_tk_session *session);
 
 /* Returns the borrowed observer for wui_tk_app_desc.observer or
@@ -83,6 +83,31 @@ WUI_TK_EXPORT wui_tk_session_stats wui_tk_session_get_stats(
  * empty or NULL path, a NULL session, or no stopped recording. */
 WUI_TK_EXPORT wui_tk_status wui_tk_session_save(
     const wui_tk_session *session, const char *path);
+
+/* Fixed labels for work outside input dispatch and frame rendering. */
+typedef enum wui_tk_session_task_kind {
+    WUI_TK_SESSION_UI_TASK,
+    WUI_TK_SESSION_HOST_SERVICE,
+    WUI_TK_SESSION_IO_POLL,
+} wui_tk_session_task_kind;
+
+/* Caller-owned storage for one UI callback. Treat the fields as private. */
+typedef struct wui_tk_session_task {
+    uint64_t start_ns;
+    uint64_t cpu_start_ns;
+} wui_tk_session_task;
+
+/* Starts timing a UI callback only while recording. Returns false for
+ * NULL arguments or an inactive recording. Pair true with task_end. */
+WUI_TK_EXPORT bool wui_tk_session_task_begin(
+    wui_tk_session *session, wui_tk_session_task *task);
+
+/* Records stalls longer than one refresh interval. For timers, pass the
+ * scheduled start in wui_tk_time_now_ns() units to distinguish a late start
+ * from slow work. Pass zero for other callbacks. Accepts NULL. */
+WUI_TK_EXPORT void wui_tk_session_task_end(
+    wui_tk_session *session, const wui_tk_session_task *task,
+    wui_tk_session_task_kind kind, uint64_t due_ns);
 
 /* Enables live timing without requiring a recording. A change resets live
  * samples. Recording continues independently. Does nothing for NULL. */

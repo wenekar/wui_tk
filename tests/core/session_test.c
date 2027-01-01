@@ -150,13 +150,20 @@ static void test_thread_time(const char *path) {
     wui_tk_session_attach(&t, wui_tk_session_observer(s));
     wui_tk_session_set_live(s, true);
     assert(!wui_tk_session_get_timing(s).frame_elapsed_ns);
+    wui_tk_session_task task;
+    assert(!wui_tk_session_task_begin(s, &task));
     assert(wui_tk_session_start(s, 16) == WUI_TK_OK);
+    assert(!wui_tk_session_task_begin(s, NULL));
+    uint64_t due = wui_tk_time_now_ns();
     wui_tk_session_input input;
     assert(wui_tk_session_input_begin(&t, &input));
     struct timespec wait = { .tv_nsec = 24000000 };
     assert(nanosleep(&wait, NULL) == 0);
     wui_tk_session_note_redraw(&t);
     wui_tk_session_input_end(&t, &input, WUI_TK_SESSION_SCROLL);
+    assert(wui_tk_session_task_begin(s, &task));
+    assert(nanosleep(&wait, NULL) == 0);
+    wui_tk_session_task_end(s, &task, WUI_TK_SESSION_IO_POLL, due);
     assert(wui_tk_session_track_begin(&t));
     assert(nanosleep(&wait, NULL) == 0);
     wui_tk_session_frame_end(s, true);
@@ -168,14 +175,23 @@ static void test_thread_time(const char *path) {
     assert(f);
     char line[512];
     int samples = 0;
+    unsigned timers = 0;
     while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "Timer overdue")) {
+            assert(!strstr(line, "cpu_us") && !strstr(line, "window"));
+            ++timers;
+        }
+        if (strstr(line, "I/O poll")) {
+            assert(strstr(line, "cpu_us") && !strstr(line, "frame"));
+            ++timers;
+        }
         if (strstr(line, "\"cat\":\"input\"") || strstr(line, "\"cat\":\"frame\"") ||
             strstr(line, "\"name\":\"Input dispatch\"") || strstr(line, "\"name\":\"Frame work\"")) {
             assert(strstr(line, "\"cpu_us\":"));
             ++samples;
         }
     }
-    assert(!ferror(f) && samples == 4);
+    assert(!ferror(f) && samples == 4 && timers == 2);
     fclose(f);
     assert(remove(path) == 0);
     wui_tk_session_destroy(s);

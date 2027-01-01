@@ -736,6 +736,17 @@ static void close_tasks(wui_tk_app *app) {
     app->timers = NULL;
 }
 
+static void run_task(wui_tk_app *app, app_task *task) {
+    wui_tk_session *s = app->timing.session;
+    wui_tk_session_task timing;
+    bool timed = s && wui_tk_session_task_begin(s, &timing);
+    task->fn(app, task->userdata);
+    if (timed) {
+        wui_tk_session_task_end(s, &timing, WUI_TK_SESSION_UI_TASK, task->due_ns);
+    }
+    free(task);
+}
+
 static void run_tasks(wui_tk_app *app) {
     if (atomic_load_explicit(&app->post_pending, memory_order_acquire)) {
         lock(&app->post_mutex);
@@ -743,8 +754,7 @@ static void run_tasks(wui_tk_app *app) {
         unlock(&app->post_mutex);
         while (task && !atomic_load_explicit(&app->quit, memory_order_acquire)) {
             app_task *next = task->next;
-            task->fn(app, task->userdata);
-            free(task);
+            run_task(app, task);
             task = next;
         }
         free_tasks(task);
@@ -756,8 +766,7 @@ static void run_tasks(wui_tk_app *app) {
                 !atomic_load_explicit(&app->quit, memory_order_acquire)) {
             app_task *task = app->timers;
             app->timers = task->next;
-            task->fn(app, task->userdata);
-            free(task);
+            run_task(app, task);
         }
     }
 }

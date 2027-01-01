@@ -6,6 +6,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 #include <yasl/yasl.h>
 #include "../common/session_trace.h"
@@ -527,6 +532,40 @@ static void test_present_flush(void)
     f.w = NULL;
     fixture_done(&f);
     assert(log.reports == 4u);
+}
+
+static void slow_service(void *ud, uint64_t now_ms, bool modal)
+{
+    (void)now_ms;
+    if (modal) {
+        wui_tk_yasl_host_set_observer(ud, NULL);
+        return;
+    }
+#ifdef _WIN32
+    Sleep(25);
+#else
+    assert(nanosleep(&(struct timespec){.tv_nsec = 25000000}, NULL) == 0);
+#endif
+}
+
+static void test_session_service(void)
+{
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    f.host.hooks.service = slow_service;
+    f.host.hooks.ud = &f.host;
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session && wui_tk_session_start(session, 16) == WUI_TK_OK);
+    wui_tk_yasl_host_set_observer(&f.host, wui_tk_session_observer(session));
+    wui_tk_yasl_host_run_service(&f.host, 0, false);
+    wui_tk_yasl_host_run_service(&f.host, 0, true);
+    assert(!f.host.observer);
+    char *trace = read_session_trace(session);
+    assert(strstr(trace, "Host service") && strstr(trace, "\"cat\":\"stall\""));
+    assert(!strstr(trace, "frame") && !strstr(trace, "window"));
+    free(trace);
+    wui_tk_session_destroy(session);
+    fixture_done(&f);
 }
 
 static void test_session_detach_before_reap(void)
@@ -1393,6 +1432,7 @@ int main(void)
     test_present_eviction();
     test_present_observer_replaced();
     test_present_flush();
+    test_session_service();
     test_session_detach_before_reap();
 #ifndef __APPLE__
     test_present_frame_timer();

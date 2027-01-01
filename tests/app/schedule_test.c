@@ -968,6 +968,8 @@ static void nested_post(wui_tk_app *app, void *userdata) {
     assert(++test->calls == 3u);
     test->timer_start = now_ns();
     assert(wui_tk_app_timer(app, 5u, timer_done, test, NULL) == WUI_TK_OK);
+    /* Work in the post delays the timer without requesting a frame. */
+    sleep_until(test->timer_start + 28u * MS);
 }
 
 static void first_post(wui_tk_app *app, void *userdata) {
@@ -1020,6 +1022,8 @@ static void stop_tasks(void *userdata) {
 
 static void run_tasks_while_suspended(void) {
     g_host = (fake_host){ .mode = MODE_TASKS, .refresh_ns = FAST_REFRESH_NS };
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session && wui_tk_session_start(session, 32) == WUI_TK_OK);
     task_case test = {.root = wui_tk_column_new(NULL)};
     assert(test.root && wui_tk_widget_set_class(test.root, "task-root") == WUI_TK_OK);
     assert(wui_tk_app_run(&(wui_tk_app_desc){
@@ -1029,10 +1033,15 @@ static void run_tasks_while_suspended(void) {
         .theme = WUI_TK_THEME_LIGHT,
         .css = ".task-root { color: var(--text); }",
         .userdata = &test,
+        .observer = wui_tk_session_observer(session),
         .start = start_tasks,
         .stop = stop_tasks,
     }) == WUI_TK_OK);
     assert(test.calls == 4u);
+    char *trace = read_session_trace(session);
+    assert(strstr(trace, "UI task") && strstr(trace, "Timer overdue"));
+    free(trace);
+    wui_tk_session_destroy(session);
 }
 
 static void count_css_error(const wui_tk_css_diagnostic *diagnostic, void *userdata) {

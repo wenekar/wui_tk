@@ -332,9 +332,9 @@ WUI_TK_EXPORT void wui_tk_yasl_host_init(
     const wui_tk_yasl_host_hooks *hooks);
 /* Installs or replaces the host telemetry observer by copying *observer by value.
  * Call on the UI thread. Pass NULL to detach the current observer. Detaching or replacing
- * blocks until any in-flight display-thread presentation callback returns, so the caller
- * can release the previous observer's userdata immediately after this call returns.
- * Ignores a NULL host. */
+ * waits for any in-flight display-thread presentation callback before returning.
+ * A timing session must also outlive its UI callbacks and save workers, as described
+ * in wui_tk/session.h. Ignores a NULL host. */
 WUI_TK_EXPORT void wui_tk_yasl_host_set_observer(
     wui_tk_yasl_host *host,
     const wui_tk_host_observer *observer);

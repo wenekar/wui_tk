@@ -176,6 +176,39 @@ void wui_tk_session_stall_locked(wui_tk_session *s, struct session_id id, const 
     }
 }
 
+bool wui_tk_session_task_begin(wui_tk_session *s, wui_tk_session_task *task) {
+    if (!s || !task || !s->recording.running) {
+        return false;
+    }
+    task->start_ns = wui_tk_time_now_ns();
+    task->cpu_start_ns = thread_time_ns();
+    return true;
+}
+
+void wui_tk_session_task_end(wui_tk_session *s, const wui_tk_session_task *task,
+                             wui_tk_session_task_kind kind, uint64_t due_ns) {
+    if (!s || !task || !s->recording.running || task->start_ns < s->recording.start_ns) {
+        return;
+    }
+    static const char *const names[] = {"UI task", "Host service", "I/O poll"};
+    const char *name = (unsigned)kind < sizeof(names) / sizeof(*names) ? names[kind] : names[0];
+    uint64_t cpu_ns = thread_elapsed_ns(task->cpu_start_ns);
+    uint64_t end_ns = wui_tk_time_now_ns();
+    wui_tk_mutex_lock(&s->lock);
+    /* Host callbacks can serve several windows. Use the latest refresh
+     * period without attributing their work to a particular frame. */
+    struct session_id id = {0};
+    if (due_ns && due_ns < task->start_ns) {
+        wui_tk_session_stall_locked(s, id, "Timer overdue", due_ns,
+                                     task->start_ns - due_ns, 0, s->refresh_ns, 1);
+    }
+    if (end_ns > task->start_ns) {
+        wui_tk_session_stall_locked(s, id, name, task->start_ns,
+                                     end_ns - task->start_ns, cpu_ns, s->refresh_ns, 1);
+    }
+    wui_tk_mutex_unlock(&s->lock);
+}
+
 static bool active(const wui_tk_session *s) {
     return s && (s->recording.running || s->live_start_ns);
 }
