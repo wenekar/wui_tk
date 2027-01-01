@@ -841,6 +841,21 @@ static void test_present_native_gpu_pacing(void)
     wui_tk_yasl_window_redraw(f.w);
     assert(f.w->frame_timer == 0u && f.w->natives[0].needs_draw);
     assert(wait_for_frame(loop, f.w, 50) >= 0);
+    /* Once the draw pass consumes needs_draw, a withheld FIFO draw still
+     * owns its plan. More input must join it until REFRESH releases it. */
+    f.w->frame_start_ns = 0;
+    wui_tk_yasl_window_redraw(f.w);
+    assert(f.w->plan_fresh && f.w->natives[0].needs_draw && !f.w->frame_timer);
+    uint64_t deferred_start = f.w->plan.start_ns;
+    f.w->natives[0].needs_draw = false;
+    for (int i = 0; i < 100; ++i) {
+        wui_tk_yasl_window_redraw(f.w);
+    }
+    assert(!f.w->frame_timer && !f.w->natives[0].needs_draw);
+    assert(f.w->plan.start_ns == deferred_start);
+    fixture_dispatch(&f, (struct yasl_event){ .type = YASL_EVENT_REFRESH, .surface = f.surface });
+    assert(wait_for_frame(loop, f.w, 50) >= 0);
+    assert(f.w->active_plan.start_ns == deferred_start && !f.w->plan_fresh);
     f.w->present_caps &= ~WUI_TK_GPU_PRESENT_CAP_FIFO;
 
     /* (c) Input + redraw cancels an armed frame_timer and switches to immediate ON_DEMAND. */

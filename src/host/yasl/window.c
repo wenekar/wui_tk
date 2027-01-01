@@ -281,7 +281,11 @@ static void window_schedule_native_draw(
     wui_tk_yasl_window *w,
     struct wui_tk_yasl_native *n)
 {
-    if (n->needs_draw) {
+    /* The draw pass clears needs_draw before checking FIFO. The compositor
+     * resumes a deferred draw through REFRESH. Keep its target so more input
+     * cannot reserve a later refresh for the same frame. */
+    if (n->needs_draw || (w->plan_fresh && !w->frame_timer &&
+                          (w->present_caps & WUI_TK_GPU_PRESENT_CAP_FIFO))) {
         return;
     }
     if (w->frame_timer && !w->input_since_frame) {
