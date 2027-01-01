@@ -3,7 +3,7 @@
 #endif
 
 #include "base/spi/session.h"
-#include "../common/temp_path.h"
+#include "../common/session_trace.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -103,7 +103,7 @@ static void test_feedback(void) {
 
 /* A backend can report failure before its submission call returns. Only
  * the host knows whether the frame was actually accepted. */
-static void test_acceptance(const char *path) {
+static void test_acceptance(void) {
     wui_tk_session *s = wui_tk_session_create();
     assert(s);
     wui_tk_session_track t;
@@ -125,18 +125,10 @@ static void test_acceptance(const char *path) {
     wui_tk_session_timing after = wui_tk_session_get_timing(s);
     assert(after.input_to_screen_ns == good.input_to_screen_ns && !after.input_screen_estimated);
     assert(after.frame_elapsed_ns == good.frame_elapsed_ns && after.frame_cpu_ns == good.frame_cpu_ns);
-    wui_tk_session_stop(s);
-    assert(wui_tk_session_save(s, path) == WUI_TK_OK);
-    FILE *f = fopen(path, "rb");
-    assert(f);
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    assert(n && feof(f) && !ferror(f));
-    fclose(f);
-    buf[n] = '\0';
-    assert(!strstr(buf, "\"cat\":\"present\"") && !strstr(buf, "\"cat\":\"display\""));
-    assert(strstr(buf, "\"cat\":\"skip\""));
-    assert(remove(path) == 0);
+    char *trace = read_session_trace(s);
+    assert(!strstr(trace, "\"cat\":\"present\"") && !strstr(trace, "\"cat\":\"display\""));
+    assert(strstr(trace, "\"cat\":\"skip\""));
+    free(trace);
 
     token = begin_submit(&t, true);
     report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
@@ -326,7 +318,7 @@ int main(void) {
     char path[PATH_MAX + 32];
     int n = snprintf(path, sizeof(path), "%s/session.wui.json", dir);
     assert(n > 0 && (size_t)n < sizeof(path));
-    test_acceptance(path);
+    test_acceptance();
 #if defined(CLOCK_THREAD_CPUTIME_ID) && defined(__linux__)
     test_thread_time(path);
 #endif

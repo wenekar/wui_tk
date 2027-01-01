@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -5,6 +8,7 @@
 #include <string.h>
 
 #include <yasl/yasl.h>
+#include "../common/session_trace.h"
 #include "host/pacer.h"
 #include "host/yasl/internal.h"
 #include "wui_tk/gpu.h"
@@ -1260,6 +1264,11 @@ static void test_frame_input(void)
     wui_tk_session_set_live(session, true);
     wui_tk_yasl_host_set_observer(&f.host, wui_tk_session_observer(session));
     wui_tk_yasl_ui_prepare_frame(w, 2u);
+    /* An existing redraw must not make passive hover start an input sample. */
+    wui_tk_surface_request_frame(&w->ui.screen);
+    wui_tk_yasl_ui_test_route(w, &motion);
+    assert(!w->timing.input_ns && wui_tk_surface_frame_pending(&w->ui.screen));
+    wui_tk_yasl_ui_prepare_frame(w, 2u);
     /* Hovering within the same widget does not start a timer for a future redraw. */
     for (int i = 0; i < 1000; ++i) {
         motion.mouse.pos.x = 40 + i % 100;
@@ -1293,7 +1302,17 @@ static void test_frame_input(void)
         .kind = WUI_TK_INPUT_KIND_KEY,
         .key = { .action = WUI_TK_INPUT_PRESS },
     };
+    /* A non-input redraw can already be pending. A key that changes the
+     * same frame still starts a latency sample, even without another wake. */
+    wui_tk_surface_request_frame(&w->ui.screen);
+    assert(!w->timing.input_ns);
+    assert(wui_tk_session_start(session, 32) == WUI_TK_OK);
     wui_tk_yasl_ui_test_route(w, &key);
+    assert(w->timing.input_ns);
+    char *trace = read_session_trace(session);
+    const char *first = strstr(trace, "\"cat\":\"input\"");
+    assert(first && !strstr(first + 1, "\"cat\":\"input\""));
+    free(trace);
     token = wui_tk_yasl_window_test_mark_present(w);
     fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
                                          wui_tk_time_now_ns(), YASL_PRESENT_ESTIMATED));

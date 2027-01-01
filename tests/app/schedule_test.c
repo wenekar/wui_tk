@@ -15,7 +15,7 @@
 #include "app/testing.h"
 #include "font/internal.h"
 #include "font/internal/shared.h"
-#include "session_trace.h"
+#include "../common/session_trace.h"
 #include "wui_tk/app.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/font.h"

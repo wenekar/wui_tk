@@ -251,9 +251,10 @@ static enum wui_tk_yasl_input_result ui_input_dispatch(
         event = wui_tk_ui_event_pointer(
             wui_tk_yasl_ui_pointer_from_input(&ev->mouse), now_ms);
         wui_tk_surface_dispatch(surf, &event);
-        if ((ev->mouse.kind == WUI_TK_PTR_MOTION ||
-             ev->mouse.kind == WUI_TK_PTR_LEAVE) &&
-            !wui_tk_surface_take_frame_request(surf)) {
+        /* The surface already schedules a redraw when hover changes.
+         * Leave a pending request for frame preparation. It can belong
+         * to a different input or to an animation. */
+        if (ev->mouse.kind == WUI_TK_PTR_MOTION || ev->mouse.kind == WUI_TK_PTR_LEAVE) {
             return WUI_TK_YASL_INPUT_HANDLED;
         }
         break;
@@ -489,7 +490,14 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
         return;
     }
     wui_tk_session_input_kind kind = timing_kind(ev);
+    /* The retained surface coalesces redraws before it wakes the window.
+     * Observe requests during routing even when the host is already awake. */
+    wui_tk_session_track *previous = w->ui.screen.impl.timing;
+    if (!w->suspended && !w->display_lost) {
+        w->ui.screen.impl.timing = &w->timing;
+    }
     route_event(w, ev);
+    w->ui.screen.impl.timing = previous;
     wui_tk_session_input_end(&w->timing, &input, kind);
 }
 

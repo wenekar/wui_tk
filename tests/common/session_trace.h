@@ -1,21 +1,21 @@
-#ifndef WUI_TK_TESTS_APP_SESSION_TRACE_H
-#define WUI_TK_TESTS_APP_SESSION_TRACE_H
+#ifndef WUI_TK_TESTS_COMMON_SESSION_TRACE_H
+#define WUI_TK_TESTS_COMMON_SESSION_TRACE_H
 
-#include "../common/temp_path.h"
+#include "temp_path.h"
 #include "wui_tk/session.h"
 
 #include <assert.h>
 
-/* Stop the runner's recording and return the saved trace. The caller frees the text. */
+/* Stops a recording and returns the saved trace. The caller frees the text. */
 static char *read_session_trace(wui_tk_session *session) {
     wui_tk_session_stop(session);
     assert(!wui_tk_session_get_stats(session).dropped);
     char dir[PATH_MAX], path[PATH_MAX + 32];
-    assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-app-XXXXXX"));
+    assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-trace-XXXXXX"));
     int n = snprintf(path, sizeof(path), "%s/session.json", dir);
     assert(n > 0 && (size_t)n < sizeof(path));
     assert(wui_tk_session_save(session, path) == WUI_TK_OK);
-    char *trace = wui_tk_file_read(path, "app session");
+    char *trace = wui_tk_file_read(path, "timing session");
     assert(trace);
     assert(remove(path) == 0);
 #ifdef _WIN32

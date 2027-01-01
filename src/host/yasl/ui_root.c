@@ -122,7 +122,6 @@ static void window_ui_request_frame(void *userdata)
     if (!w) {
         return;
     }
-    /* Motion routing can consume the request before frame preparation. */
     w->ui.scene_valid = false;
     if (w->ui.in_tick) {
         return;

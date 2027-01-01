@@ -1227,7 +1227,7 @@ static wui_tk_session_input_kind input_kind(const wui_tk_ui_event *event) {
 /* Focus and capture notifications do not initiate an input sample. */
 static bool begin_input(wui_tk_session_track *track, const wui_tk_ui_event *event,
                         wui_tk_session_input *input, wui_tk_session_input_kind *kind) {
-    if (!track) return false;
+    if (!track || track->dispatch) return false;
     *kind = input_kind(event);
     return *kind != WUI_TK_SESSION_OTHER_INPUT && wui_tk_session_input_begin(track, input);
 }

@@ -4,7 +4,7 @@
 
 #include "wui_tk/app.h"
 #include "app/testing.h"
-#include "session_trace.h"
+#include "../common/session_trace.h"
 
 #include <assert.h>
 #include <stdatomic.h>
