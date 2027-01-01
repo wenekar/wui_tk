@@ -9,6 +9,7 @@
 | [UI library](ui-library-state.md) | Widgets, actions, layout, scrolling, CSS properties, and ownership |
 | [Build a window screen](ui-screen-guide.md) | Screen creation, mounting, SVG buttons, client-side decorations, custom widgets, and debugging |
 | [Font API](font-api.md) | Glyph ownership, caches, shaping, and thread rules |
+| [Recording a timing session](session-recording.md) | Capture, save, and replay input, frame, rendering, stall, and presentation timings |
 | [Presentation feedback](presentation-feedback.md) | Presentation timestamps, report sources, frame pacing, and D3D12 plug-in point |
 | [Font fallback benchmark](../benchmarks/font-fallback-bench.md) | FreeType font fallback lookup benchmark |
 | [YASL](../subprojects/yasl/README.md) | Vendored native windowing library and platform backends |

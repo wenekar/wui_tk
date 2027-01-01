@@ -4,6 +4,8 @@ Open [viewer.html](viewer.html) in a browser with JavaScript enabled. Choose a J
 
 Playback moves a cursor through recorded timing events, including idle gaps. The recording contains no screen images or input text. The viewer keeps the recording in memory until you open another file or close the tab.
 
+See [Recording a timing session](../../docs/session-recording.md) for a C example, stall thresholds, and the file format.
+
 ## Inspect a frame
 
 Click a percentile or “Longest stall” to select the corresponding event. Press `F` to zoom to the events with the same window and frame IDs. In the inspector, select a render call or a presentation report to see exact times in microseconds. If several events overlap on a lane, use the event list to select each one.

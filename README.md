@@ -23,6 +23,7 @@ meson test -C build-meson --print-errorlogs
 | [UI library](docs/ui-library-state.md) | Widgets, actions, layout, scrolling, CSS properties, and ownership |
 | [Build a window screen](docs/ui-screen-guide.md) | Screen creation, mounting, SVG buttons, client-side decorations, custom widgets, and debugging |
 | [Font API](docs/font-api.md) | Glyph ownership, caches, shaping, and thread rules |
+| [Recording a timing session](docs/session-recording.md) | Capture, save, and replay input, frame, rendering, stall, and presentation timings |
 | [Presentation feedback](docs/presentation-feedback.md) | Presentation timestamps, report sources, frame pacing, and D3D12 plug-in point |
 | [YASL](subprojects/yasl/README.md) | Vendored native windowing library and platform backends |
 
