@@ -1,0 +1,181 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "base/spi/session.h"
+#include "../common/temp_path.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint64_t submit(wui_tk_session_track *t, bool input) {
+    if (input) {
+        wui_tk_session_input dispatch;
+        assert(wui_tk_session_input_begin(t, &dispatch));
+        wui_tk_session_request_frame(t);
+        wui_tk_session_input_end(t, &dispatch, "Pointer press");
+    }
+    const wui_tk_host_observer *o = wui_tk_session_observer(t->session);
+    assert(wui_tk_session_track_begin(t));
+    uint64_t token = o->begin_present(o->userdata);
+    wui_tk_session_frame_end(t->session, true);
+    return token;
+}
+
+static void report(wui_tk_session *s, uint64_t token, uint64_t shown, uint32_t flags,
+                   bool discarded) {
+    const wui_tk_host_observer *o = wui_tk_session_observer(s);
+    o->on_presented(o->userdata, &(wui_tk_host_presentation){
+        .token = token, .presented_ns = shown, .received_ns = shown + WUI_TK_MS_TO_NS(2000),
+        .refresh_ns = 5555555u, .flags = flags, .discarded = discarded,
+    });
+}
+
+static void test_feedback(void) {
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s);
+    wui_tk_session_track t;
+    wui_tk_session_attach(&t, wui_tk_session_observer(s));
+    assert(!wui_tk_session_track_begin(&t));
+    wui_tk_session_set_live(s, true);
+    assert(!wui_tk_session_current());
+    uint64_t first = submit(&t, true);
+    uint64_t before = wui_tk_time_now_ns();
+    uint64_t second = submit(&t, true);
+    uint64_t after = wui_tk_time_now_ns();
+    report(s, second, after, 0, false);
+    wui_tk_session_timing time = wui_tk_session_get_timing(s);
+    assert(time.has_input_present && time.has_input_screen && time.has_present_screen);
+    assert(time.input_to_screen_ns <= after - before);
+    assert(time.input_to_present_ns + time.present_to_screen_ns == time.input_to_screen_ns);
+    assert(time.refresh_ns == 5555555u && !time.input_screen_estimated);
+    /* Older reports and duplicates cannot overwrite the latest display result. */
+    report(s, first, after + WUI_TK_MS_TO_NS(500), 0, false);
+    report(s, second, after + WUI_TK_MS_TO_NS(500), 0, false);
+    report(s, submit(&t, true), 0, 0, true);
+    report(s, submit(&t, true), 1, 0, false);
+    assert(wui_tk_session_get_timing(s).input_to_screen_ns == time.input_to_screen_ns);
+
+    uint64_t third = submit(&t, true);
+    report(s, third, wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(2100), 0, false);
+    time = wui_tk_session_get_timing(s);
+    assert(time.input_to_screen_ns >= WUI_TK_MS_TO_NS(2100));
+    /* The display metric can advance while the input pair remains intact. */
+    uint64_t idle = submit(&t, false);
+    report(s, idle, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
+    wui_tk_session_timing later = wui_tk_session_get_timing(s);
+    assert(later.input_to_screen_ns == time.input_to_screen_ns);
+    assert(later.present_screen_estimated && !later.input_screen_estimated);
+    uint64_t estimated = submit(&t, true);
+    report(s, estimated, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
+    assert(wui_tk_session_get_timing(s).input_screen_estimated);
+    report(s, submit(&t, true), 0, WUI_TK_HOST_PRESENT_UNTRACKED, true);
+    time = wui_tk_session_get_timing(s);
+    assert(time.has_input_present && !time.has_input_screen && !time.input_screen_estimated);
+
+    uint64_t old = submit(&t, true);
+    wui_tk_session_set_live(s, false);
+    wui_tk_session_set_live(s, true);
+    report(s, old, wui_tk_time_now_ns(), 0, false);
+    assert(!wui_tk_session_get_timing(s).has_input_screen);
+    old = submit(&t, true);
+    for (unsigned i = 0; i < 64; ++i) {
+        (void)submit(&t, true);
+    }
+    report(s, old, wui_tk_time_now_ns(), 0, false);
+    assert(!wui_tk_session_get_timing(s).has_input_screen);
+    assert(!wui_tk_session_get_stats(s).capacity);
+    wui_tk_session_destroy(s);
+}
+
+static void test_save(const char *path) {
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s);
+    wui_tk_session_track a, b;
+    wui_tk_session_attach(&a, wui_tk_session_observer(s));
+    wui_tk_session_attach(&b, wui_tk_session_observer(s));
+    assert(a.window && a.window != b.window);
+    assert(wui_tk_session_save(s, path) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_session_start(s, SIZE_MAX) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_session_start(s, 0) == WUI_TK_OK);
+    assert(wui_tk_session_get_stats(s).capacity == 65536u);
+    assert(wui_tk_session_start(s, 1u) == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_session_save(s, path) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_session_input input;
+    assert(wui_tk_session_input_begin(&b, &input));
+    wui_tk_session_input_end(&b, &input, "Pointer move");
+    assert(!b.input_ns);
+    uint64_t token = submit(&a, true);
+    report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
+    assert(wui_tk_session_track_begin(&b));
+    assert(wui_tk_session_current() == s);
+    wui_tk_session_render(s, "Draw \"grid\"", wui_tk_time_now_ns(), "CPU", "No damage");
+    wui_tk_session_frame_end(s, false);
+    assert(!wui_tk_session_current());
+    uint64_t pending = submit(&b, false);
+    wui_tk_session_stop(s);
+    wui_tk_session_stats stopped = wui_tk_session_get_stats(s);
+    assert(stopped.count > 5 && !stopped.recording && stopped.dropped == 0);
+    report(s, pending, wui_tk_time_now_ns(), 0, false);
+    wui_tk_session_stop(s);
+    assert(wui_tk_session_get_stats(s).count == stopped.count);
+    assert(wui_tk_session_get_stats(s).duration_ns == stopped.duration_ns);
+    assert(wui_tk_session_save(s, "") == WUI_TK_ERR_INVALID_ARG);
+    assert(wui_tk_session_save(s, path) == WUI_TK_OK);
+    assert(wui_tk_session_start(s, 2) == WUI_TK_OK);
+    assert(wui_tk_session_track_begin(&a));
+    wui_tk_session_render(s, "Evicted", wui_tk_time_now_ns(), "CPU", NULL);
+    wui_tk_session_skip(s, "Oldest");
+    wui_tk_session_skip(s, "Middle");
+    wui_tk_session_skip(s, "Newest");
+    wui_tk_session_stop(s);
+    wui_tk_session_frame_end(s, false);
+    stopped = wui_tk_session_get_stats(s);
+    assert(stopped.count == 2 && stopped.dropped == 2 && stopped.capacity == 2);
+    assert(wui_tk_session_save(s, path) == WUI_TK_ERR_IO);
+    char buf[16384];
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, f);
+    assert(feof(f) && !ferror(f) && n > 0);
+    buf[n] = '\0';
+    fclose(f);
+    assert(strstr(buf, "\"traceEvents\":[") && strstr(buf, "\"input_to_screen_us\":"));
+    assert(strstr(buf, "\"estimated\":true") && strstr(buf, "Draw \\\"grid\\\""));
+    assert(strstr(buf, "\"reason\":\"No damage\"") && strstr(buf, "No redraw requested"));
+    assert(strstr(buf, "\"window\":1,\"frame\":1") && strstr(buf, "\"window\":2,\"frame\":1"));
+    assert(remove(path) == 0);
+    assert(wui_tk_session_save(s, path) == WUI_TK_OK);
+    f = fopen(path, "rb");
+    assert(f);
+    n = fread(buf, 1, sizeof(buf) - 1u, f);
+    assert(feof(f) && !ferror(f) && n > 0);
+    buf[n] = '\0';
+    fclose(f);
+    assert(!strstr(buf, "Evicted") && !strstr(buf, "Oldest"));
+    assert(strstr(buf, "\"dropped\":2") && strstr(buf, "Middle") && strstr(buf, "Newest"));
+    assert(strstr(buf, "Middle") < strstr(buf, "Newest"));
+    assert(remove(path) == 0);
+    wui_tk_session_clear(s);
+    assert(!wui_tk_session_get_stats(s).capacity);
+    assert(wui_tk_session_save(s, path) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_session_destroy(s);
+}
+
+int main(void) {
+    test_feedback();
+    char dir[PATH_MAX];
+    assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-session-XXXXXX"));
+    char path[PATH_MAX + 32];
+    int n = snprintf(path, sizeof(path), "%s/session.wui.json", dir);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    test_save(path);
+#ifdef _WIN32
+    assert(_rmdir(dir) == 0);
+#else
+    assert(rmdir(dir) == 0);
+#endif
+    return 0;
+}

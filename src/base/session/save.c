@@ -1,0 +1,195 @@
+/* Stream Chrome Trace Event JSON without allocating a second recording. */
+
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "base/session/internal.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include "base/platform/win32/utf8.h"
+#include <wchar.h>
+#else
+#include <unistd.h>
+#endif
+
+/* Integer formatting preserves nanoseconds in locales with a decimal comma. */
+static void microseconds(FILE *out, uint64_t ns) {
+    fprintf(out, "%" PRIu64 ".%03u", ns / 1000u, (unsigned)(ns % 1000u));
+}
+
+static void string_value(FILE *out, const char *text) {
+    fputc('"', out);
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', out);
+        }
+        if (*p < 32u) {
+            fprintf(out, "\\u%04x", (unsigned)*p);
+        } else {
+            fputc(*p, out);
+        }
+    }
+    fputc('"', out);
+}
+
+static void field(FILE *out, bool *first, const char *key) {
+    fprintf(out, "%s\"%s\":", *first ? "" : ",", key);
+    *first = false;
+}
+
+static void write_event(FILE *out, const struct session_event *e, uint64_t start_ns) {
+    static const char *const categories[] = {
+        "input", "frame", "render", "present", "display", "skip", "stall", "marker",
+    };
+    /* Overlapping presentation spans need separate stacks in trace readers. */
+    unsigned tid = e->category == SESSION_DISPLAY ? 10u + e->lane : 1u + e->category;
+    fputs("{\"name\":", out);
+    string_value(out, e->name);
+    fprintf(out, ",\"cat\":\"%s\",\"ph\":\"%c\",\"ts\":",
+            categories[e->category], e->instant ? 'i' : 'X');
+    microseconds(out, e->start_ns - start_ns);
+    if (e->instant) {
+        fputs(",\"s\":\"t\"", out);
+    } else {
+        fputs(",\"dur\":", out);
+        microseconds(out, e->duration_ns);
+    }
+    fprintf(out, ",\"pid\":1,\"tid\":%u,\"args\":{", tid);
+    bool first = true;
+    if (e->id.window) {
+        field(out, &first, "window");
+        fprintf(out, "%" PRIu32, e->id.window);
+    }
+    if (e->id.frame) {
+        field(out, &first, "frame");
+        fprintf(out, "%" PRIu32, e->id.frame);
+    }
+    if (e->reason) {
+        field(out, &first, "reason");
+        string_value(out, e->reason);
+    }
+    if (e->category == SESSION_RENDER) {
+        if (e->detail.renderer) {
+            field(out, &first, "renderer");
+            string_value(out, e->detail.renderer);
+        }
+    } else if (e->detail.input_ns && e->detail.input_ns >= start_ns) {
+        field(out, &first, "input_us");
+        microseconds(out, e->detail.input_ns - start_ns);
+        if (e->category == SESSION_PRESENT) {
+            field(out, &first, "input_to_present_us");
+            microseconds(out, e->start_ns - e->detail.input_ns);
+        } else if (e->category == SESSION_DISPLAY) {
+            field(out, &first, "input_to_screen_us");
+            microseconds(out, e->start_ns - e->detail.input_ns + e->duration_ns);
+        }
+    }
+    if (e->refresh_ns) {
+        field(out, &first, "refresh_us");
+        microseconds(out, e->refresh_ns);
+    }
+    if (e->estimated) {
+        field(out, &first, "estimated");
+        fputs("true", out);
+    }
+    fputs("}}", out);
+}
+
+static bool write_recording(FILE *out, const struct session_recording *r) {
+    fputs("{\"wui_tk\":{\"version\":1,\"duration_us\":", out);
+    microseconds(out, r->duration_ns);
+    fprintf(out, ",\"capacity\":%zu,\"dropped\":%" PRIu64 "},\"traceEvents\":[",
+            r->capacity, r->dropped);
+    for (size_t i = 0, index = r->first; i < r->count; ++i) {
+        fputs(i ? ",\n" : "\n", out);
+        write_event(out, &r->events[index], r->start_ns);
+        if (ferror(out)) {
+            return false;
+        }
+        if (++index == r->capacity) {
+            index = 0;
+        }
+    }
+    return fputs("\n]}\n", out) >= 0 && !ferror(out);
+}
+
+/* Publish the complete file in its destination directory without a
+ * check-then-replace race. A failed write leaves the recording available. */
+static bool save_new(const char *path, char *temp, const struct session_recording *r) {
+#ifdef _WIN32
+    wchar_t *name = wui_tk_win32_wide(path);
+    wchar_t *part = wui_tk_win32_wide(temp);
+    FILE *out = NULL;
+    if (name && part && _wmktemp_s(part, wcslen(part) + 1u) == 0) {
+        (void)_wfopen_s(&out, part, L"wbx");
+    }
+#else
+    int fd = mkstemp(temp);
+    FILE *out = fd < 0 ? NULL : fdopen(fd, "wb");
+    if (!out && fd >= 0) {
+        int error = errno;
+        close(fd);
+        unlink(temp);
+        errno = error;
+    }
+#endif
+    bool ok = false;
+    if (out) {
+        ok = write_recording(out, r);
+        int error = ok ? 0 : errno;
+        if (fclose(out) != 0 && ok) {
+            ok = false;
+            error = errno;
+        }
+#ifdef _WIN32
+        if (ok && _wrename(part, name) != 0) {
+            ok = false;
+            error = errno;
+        }
+        if (!ok) {
+            _wremove(part);
+        }
+#else
+        if (ok && link(temp, path) != 0) {
+            ok = false;
+            error = errno;
+        }
+        unlink(temp);
+#endif
+        if (!ok) {
+            errno = error;
+        }
+    }
+#ifdef _WIN32
+    free(part);
+    free(name);
+#endif
+    return ok;
+}
+
+wui_tk_status wui_tk_session_save(const wui_tk_session *s, const char *path) {
+    if (!s || !path || !*path || s->recording.running || !s->recording.events) {
+        return WUI_TK_ERR_INVALID_ARG;
+    }
+    static const char suffix[] = ".part-XXXXXX";
+    size_t n = strlen(path);
+    if (n > SIZE_MAX - sizeof(suffix)) {
+        return WUI_TK_ERR_OVERFLOW;
+    }
+    char *temp = malloc(n + sizeof(suffix));
+    if (!temp) {
+        return WUI_TK_ERR_OUT_OF_MEMORY;
+    }
+    memcpy(temp, path, n);
+    memcpy(temp + n, suffix, sizeof(suffix));
+    bool ok = save_new(path, temp, &s->recording);
+    free(temp);
+    return ok ? WUI_TK_OK : WUI_TK_ERR_IO;
+}

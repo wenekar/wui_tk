@@ -207,6 +207,9 @@ set(WUI_TK_BASE_SOURCES
     src/base/path.c
     src/base/png.c
     src/base/proc.c
+    src/base/session/feedback.c
+    src/base/session/save.c
+    src/base/session/session.c
     src/base/signals.c
     src/base/srgb_tables.c
     src/base/str.c
@@ -250,6 +253,7 @@ set_source_files_properties(
     src/base/options.c
     src/base/path.c
     src/base/proc.c
+    src/base/session/save.c
     src/base/signals.c
     src/base/time.c
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
@@ -966,6 +970,12 @@ if(WUI_TK_BUILD_TESTS)
     target_link_libraries(wui_tk_test_core PRIVATE wui_tk::base)
     wui_tk_apply_test_flags(wui_tk_test_core)
     add_test(NAME wui_tk_core COMMAND wui_tk_test_core)
+
+    add_executable(wui_tk_test_session tests/core/session_test.c)
+    target_include_directories(wui_tk_test_session PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(wui_tk_test_session PRIVATE wui_tk::base)
+    wui_tk_apply_test_flags(wui_tk_test_session)
+    add_test(NAME wui_tk_session COMMAND wui_tk_test_session)
 
     add_executable(wui_tk_test_text_break tests/core/text_break_test.c)
     target_link_libraries(wui_tk_test_text_break PRIVATE wui_tk::base)

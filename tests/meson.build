@@ -51,6 +51,15 @@ test_core = executable(
 )
 test('wui_tk_core', test_core)
 
+test_session = executable(
+    'wui_tk_test_session',
+    files('core/session_test.c'),
+    c_args: test_assert_args,
+    include_directories: src_inc,
+    dependencies: [wui_tk_base_dep],
+)
+test('wui_tk_session', test_session)
+
 # Apple's libc does not ship <threads.h>; tests/compat provides a small
 # pthreads-backed shim for targets that include it. Other platforms use
 # their system header (the compat dir is only added on darwin).

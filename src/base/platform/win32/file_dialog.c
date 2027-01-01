@@ -7,6 +7,7 @@
 #include <shobjidl.h>
 
 #include "base/file_dialog_internal.h"
+#include "base/platform/win32/utf8.h"
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -102,25 +103,6 @@ typedef struct win32_dialog_ctx {
     wui_tk_file_dialog_done_fn done;
     void *userdata;
 } win32_dialog_ctx;
-
-static wchar_t *utf8_to_wide(const char *utf8) {
-    if (!utf8 || !utf8[0]) {
-        return NULL;
-    }
-    int need = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
-    if (need <= 0) {
-        return NULL;
-    }
-    wchar_t *out = (wchar_t *)malloc((size_t)need * sizeof(*out));
-    if (!out) {
-        return NULL;
-    }
-    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, need) <= 0) {
-        free(out);
-        return NULL;
-    }
-    return out;
-}
 
 static char *wide_to_utf8(const wchar_t *wide) {
     if (!wide || !wide[0]) {
@@ -435,21 +417,21 @@ wui_tk_status wui_tk_file_dialog_platform_show(const wui_tk_file_dialog_request 
     ctx->userdata = request->userdata;
 
     if (request->title && request->title[0]) {
-        ctx->title = utf8_to_wide(request->title);
+        ctx->title = wui_tk_win32_wide(request->title);
         if (!ctx->title) {
             win32_ctx_free(ctx);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
     }
     if (request->accept_label && request->accept_label[0]) {
-        ctx->accept_label = utf8_to_wide(request->accept_label);
+        ctx->accept_label = wui_tk_win32_wide(request->accept_label);
         if (!ctx->accept_label) {
             win32_ctx_free(ctx);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
     }
     if (request->default_dir && request->default_dir[0]) {
-        ctx->default_dir = utf8_to_wide(request->default_dir);
+        ctx->default_dir = wui_tk_win32_wide(request->default_dir);
         if (!ctx->default_dir) {
             win32_ctx_free(ctx);
             return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -462,7 +444,7 @@ wui_tk_status wui_tk_file_dialog_platform_show(const wui_tk_file_dialog_request 
         }
     }
     if (request->default_name && request->default_name[0]) {
-        ctx->default_name = utf8_to_wide(request->default_name);
+        ctx->default_name = wui_tk_win32_wide(request->default_name);
         if (!ctx->default_name) {
             win32_ctx_free(ctx);
             return WUI_TK_ERR_OUT_OF_MEMORY;
@@ -485,8 +467,8 @@ wui_tk_status wui_tk_file_dialog_platform_show(const wui_tk_file_dialog_request 
             }
             const char *name_utf8 = (request->filters[i].name && request->filters[i].name[0])
                 ? request->filters[i].name : "Files";
-            ctx->filters[i].name = utf8_to_wide(name_utf8);
-            ctx->filters[i].spec = utf8_to_wide(spec_utf8);
+            ctx->filters[i].name = wui_tk_win32_wide(name_utf8);
+            ctx->filters[i].spec = wui_tk_win32_wide(spec_utf8);
             free(spec_utf8);
             if (!ctx->filters[i].name || !ctx->filters[i].spec) {
                 free(first_ext);
@@ -495,7 +477,7 @@ wui_tk_status wui_tk_file_dialog_platform_show(const wui_tk_file_dialog_request 
             }
         }
         if (first_ext) {
-            ctx->default_ext = utf8_to_wide(first_ext);
+            ctx->default_ext = wui_tk_win32_wide(first_ext);
             free(first_ext);
         }
     }
