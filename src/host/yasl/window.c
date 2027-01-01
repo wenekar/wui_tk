@@ -229,7 +229,7 @@ void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w)
 /* Starts a frame of the main surface with the plan that a REFRESH or native
  * redraw made, or with a plan that starts the frame at once. The frame starts
  * now, so a pending frame timer has nothing left to start. */
-static void window_frame_begin(wui_tk_yasl_window *w)
+static wui_tk_session *window_frame_begin(wui_tk_yasl_window *w)
 {
     uint64_t now = wui_tk_time_now_ns();
     wui_tk_yasl_window_frame_timer_stop(w);
@@ -245,6 +245,7 @@ static void window_frame_begin(wui_tk_yasl_window *w)
     w->input_since_frame = false;
     w->motion_since_frame = false;
     w->frame_start_ns = now;
+    return w->timing.session ? wui_tk_session_track_begin(&w->timing) : NULL;
 }
 
 static uint64_t window_frame_due(void *userdata, uint64_t id, uint64_t interval_ns)
@@ -404,6 +405,7 @@ void wui_tk_yasl_window_display_lost(wui_tk_yasl_window *w)
         return;
     }
     w->display_lost = true;
+    wui_tk_session_defer(&w->timing, WUI_TK_SESSION_DISPLAY_LOST, false);
     w->ui.cursor_surface = NULL;
     wui_tk_yasl_window_present_stop(w);
     for (int i = 0; i < w->native_count; i++) {
@@ -462,10 +464,11 @@ uint64_t wui_tk_yasl_window_test_mark_present(wui_tk_yasl_window *w)
     if (!w || !w->surface) {
         return 0;
     }
-    window_frame_begin(w);
+    wui_tk_session *session = window_frame_begin(w);
     uint64_t token = wui_tk_yasl_present_mark(&w->present, &w->cpu_hook, w->surface,
                                               w->frame_start_ns);
     wui_tk_yasl_present_settle(&w->present, token, 0, wui_tk_time_now_ns());
+    wui_tk_session_frame_end(session, token != 0);
     return token;
 }
 
@@ -483,6 +486,9 @@ void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
 {
     if (!w || !w->surface || w->closed || w->suspended || w->display_lost) {
         return;
+    }
+    if (w->timing.dispatch) {
+        wui_tk_session_note_redraw(&w->timing);
     }
     if (w->unpaced) {
         /* The configuration asked for tearing, so a frame does not wait for
@@ -836,11 +842,13 @@ void wui_tk_yasl_window_native_draw(
      * Leave the input and frame plan intact until the compositor replies. */
     if (is_main && n->gpu_layer && (w->present_caps & WUI_TK_GPU_PRESENT_CAP_FIFO) &&
         yasl_surface_defer_present(s)) {
+        wui_tk_session_defer(&w->timing, WUI_TK_SESSION_WAIT_COMPOSITOR, true);
         return;
     }
 #endif
+    wui_tk_session *session = NULL;
     if (is_main) {
-        window_frame_begin(w);
+        session = window_frame_begin(w);
         wui_tk_yasl_frame_stats_tick(&w->stats);
         wui_tk_yasl_render_begin(&w->stats);
         if (!w->suspended) {
@@ -866,6 +874,7 @@ void wui_tk_yasl_window_native_draw(
                                       .sample = is_main,
                                   },
                                   w->refreshing, gpu_compose, &d)) {
+            wui_tk_session_frame_skip(session, WUI_TK_SESSION_NO_DRAWABLE);
             native_report(n, false, "gpu drawable", 0);
             attempted = false;
         }
@@ -876,9 +885,11 @@ void wui_tk_yasl_window_native_draw(
         if (acquired == -EAGAIN) {
             /* The surface is waiting for initial configure or a released
              * buffer, so mark the frame drawable to schedule a retry. */
+            wui_tk_session_frame_skip(session, WUI_TK_SESSION_NO_BUFFER);
             n->frame_drawable = true;
             attempted = false;
         } else if (acquired != 0) {
+            wui_tk_session_frame_skip(session, WUI_TK_SESSION_NO_BUFFER);
             native_report(n, false, "yasl_cpu_acquire", -acquired);
             attempted = false;
         } else if (!cf.pixels || cf.pixel_width <= 0 || cf.pixel_height <= 0 ||
@@ -888,6 +899,7 @@ void wui_tk_yasl_window_native_draw(
             /* wui_tk_framebuffer assumes tightly packed 32-bit rows without a
              * separate stride field, so discard buffers with a mismatched row
              * stride or invalid dimensions. */
+            wui_tk_session_frame_skip(session, WUI_TK_SESSION_INVALID_BUFFER);
             yasl_cpu_discard(s);
             native_report(n, false, "yasl_cpu_acquire", ENOTSUP);
             attempted = false;
@@ -921,6 +933,9 @@ void wui_tk_yasl_window_native_draw(
     }
     /* Re-lookup because compose callbacks may remove native surfaces or close popups. */
     n = native_find(w, s);
+    if (session) {
+        wui_tk_session_frame_end(session, n && n->frame_submitted);
+    }
     /* Three outcomes need the frame again: the GPU dropped it under load or the
      * presentation engine did not show it, no drawable was free, or the draw
      * reported no submit. A submitted frame is not on screen yet, so the

@@ -359,7 +359,7 @@ static enum wui_tk_yasl_input_result menu_input(
         : result;
 }
 
-void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
+static void route_event(wui_tk_yasl_window *w, wui_tk_input_event *ev)
 {
     if (ev->kind == WUI_TK_INPUT_KIND_KEY && ev->key.action != WUI_TK_INPUT_RELEASE) {
         wui_tk_yasl_ui_ptr(w)->key_to_keymap = false;
@@ -451,6 +451,46 @@ void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
     if (ev->kind == WUI_TK_INPUT_KIND_MOUSE && !wui_tk_yasl_window_closed(w)) {
         wui_tk_yasl_ui_update_cursor(w);
     }
+}
+
+static wui_tk_session_input_kind timing_kind(const wui_tk_input_event *ev)
+{
+    switch (ev->kind) {
+    case WUI_TK_INPUT_KIND_KEY:
+        if (ev->key.action == WUI_TK_INPUT_REPEAT) return WUI_TK_SESSION_KEY_REPEAT;
+        return ev->key.action == WUI_TK_INPUT_RELEASE
+            ? WUI_TK_SESSION_KEY_RELEASE : WUI_TK_SESSION_KEY_PRESS;
+    case WUI_TK_INPUT_KIND_MOUSE:
+        switch (ev->mouse.kind) {
+        case WUI_TK_PTR_PRESS:   return WUI_TK_SESSION_POINTER_PRESS;
+        case WUI_TK_PTR_RELEASE: return WUI_TK_SESSION_POINTER_RELEASE;
+        case WUI_TK_PTR_MOTION:  return WUI_TK_SESSION_POINTER_MOVE;
+        case WUI_TK_PTR_SCROLL:  return WUI_TK_SESSION_SCROLL;
+        case WUI_TK_PTR_LEAVE:   return WUI_TK_SESSION_POINTER_LEAVE;
+        default:                 return WUI_TK_SESSION_OTHER_INPUT;
+        }
+    case WUI_TK_INPUT_KIND_TEXT:       return WUI_TK_SESSION_TEXT;
+    case WUI_TK_INPUT_KIND_IME:        return WUI_TK_SESSION_IME;
+    case WUI_TK_INPUT_KIND_SHORTCUT:   return WUI_TK_SESSION_COMMAND;
+    case WUI_TK_INPUT_KIND_PASTE:      return WUI_TK_SESSION_PASTE;
+    case WUI_TK_INPUT_KIND_DRAG:       return WUI_TK_SESSION_DRAG;
+    case WUI_TK_INPUT_KIND_DROP_FILES:
+    case WUI_TK_INPUT_KIND_DROP:       return WUI_TK_SESSION_DROP;
+    default:                           return WUI_TK_SESSION_OTHER_INPUT;
+    }
+}
+
+void wui_tk_yasl_ui_route(wui_tk_yasl_window *w, wui_tk_input_event *ev)
+{
+    wui_tk_session_input input;
+    if (!w->timing.session || ev->kind == WUI_TK_INPUT_KIND_FOCUS ||
+        !wui_tk_session_input_begin(&w->timing, &input)) {
+        route_event(w, ev);
+        return;
+    }
+    wui_tk_session_input_kind kind = timing_kind(ev);
+    route_event(w, ev);
+    wui_tk_session_input_end(&w->timing, &input, kind);
 }
 
 static int32_t route_round_i32(double v)

@@ -120,6 +120,9 @@ void wui_tk_yasl_host_set_observer(
     wui_tk_yasl_observer_box *next = observer ? observer_box_new(observer) : NULL;
     wui_tk_yasl_observer_box *prev = host->observer;
     host->observer = next;
+    for (int i = 0; i < host->count; ++i) {
+        wui_tk_session_attach(&host->windows[i]->timing, next ? &next->observer : NULL);
+    }
     observer_box_detach(prev);
 }
 
@@ -274,6 +277,9 @@ bool wui_tk_yasl_host_add(wui_tk_yasl_host *host, wui_tk_yasl_window *w)
         host->cap = cap;
     }
     host->windows[host->count++] = w;
+    if (host->observer) {
+        wui_tk_session_attach(&w->timing, &host->observer->observer);
+    }
     if (!host->primary) {
         host->primary = w;
     }
@@ -547,6 +553,7 @@ static void window_geometry_event(
     if (suspended != w->suspended) {
         w->suspended = suspended;
         if (w->suspended) {
+            wui_tk_session_defer(&w->timing, WUI_TK_SESSION_SUSPENDED, false);
             wui_tk_yasl_window_frame_timer_stop(w);
             wui_tk_yasl_window_plan_discard(w);
         } else {

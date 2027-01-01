@@ -16,6 +16,7 @@
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/input.h"
 #include "wui_tk/scene.h"
+#include "wui_tk/session_spi.h"
 #include "wui_tk/view.h"
 #include "wui_tk/widgets.h"
 
@@ -188,6 +189,7 @@ struct wui_tk_yasl_window {
     wui_tk_host_frame_plan plan;
     wui_tk_host_frame_plan active_plan;
     uint64_t frame_start_ns;
+    wui_tk_session_track timing;
     /* The one-shot timer that starts a planned frame, or 0. It exists only
      * while a frame waits for its start. */
     uint64_t frame_timer;

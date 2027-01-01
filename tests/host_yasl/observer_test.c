@@ -11,6 +11,7 @@
 #include "wui_tk/host_yasl.h"
 #include "wui_tk/host_yasl_testing.h"
 #include "wui_tk/platform.h"
+#include "wui_tk/session.h"
 #include "wui_tk/types.h"
 #include "wui_tk/view.h"
 
@@ -1173,6 +1174,98 @@ static void test_window_scene_reuse(void)
     free(f);
 }
 
+static bool consume_input(wui_tk_widget *widget, const wui_tk_ui_event *event, void *ud)
+{
+    (void)ud;
+    if (event->kind == WUI_TK_EVENT_KEY || event->kind == WUI_TK_EVENT_TEXT) {
+        wui_tk_surface_request_frame(wui_tk_widget_surface(widget));
+        return true;
+    }
+    return event->kind == WUI_TK_EVENT_POINTER;
+}
+
+static void test_frame_input(void)
+{
+    struct present_fixture f;
+    fixture_init(&f, NULL);
+    wui_tk_yasl_window *w = f.w;
+    w->unpaced = true;
+    wui_tk_yasl_window_test_set_surface(w, NULL);
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_set_event_handler(&root, consume_input, NULL);
+    wui_tk_widget_set_focusable(&root, true);
+    assert(wui_tk_yasl_ui_mount(w, &(wui_tk_yasl_ui_spec){ .root = &root }));
+    wui_tk_yasl_window_test_set_surface(w, f.surface);
+    wui_tk_surface_resize(&w->ui.screen, wui_tk_vec2i_make(320, 200));
+    wui_tk_surface_focus(&w->ui.screen, &root);
+    wui_tk_yasl_ui_prepare_frame(w, 1u);
+
+    wui_tk_input_event motion = {
+        .kind = WUI_TK_INPUT_KIND_MOUSE,
+        .mouse = { .kind = WUI_TK_PTR_MOTION, .pos = { .x = 40, .y = 40 } },
+    };
+    wui_tk_input_event click = motion;
+    click.mouse.kind = WUI_TK_PTR_PRESS;
+    click.mouse.button = WUI_TK_POINTER_BUTTON_PRIMARY;
+    wui_tk_yasl_ui_test_route(w, &motion);
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session);
+    wui_tk_session_set_live(session, true);
+    wui_tk_yasl_host_set_observer(&f.host, wui_tk_session_observer(session));
+    wui_tk_yasl_ui_prepare_frame(w, 2u);
+    /* Hovering within the same widget does not start a timer for a future redraw. */
+    for (int i = 0; i < 1000; ++i) {
+        motion.mouse.pos.x = 40 + i % 100;
+        wui_tk_yasl_ui_test_route(w, &motion);
+    }
+    wui_tk_yasl_window_redraw(w);
+    uint64_t token = wui_tk_yasl_window_test_mark_present(w);
+    assert(token);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
+                                         wui_tk_time_now_ns(), 0));
+    wui_tk_session_timing timing = wui_tk_session_get_timing(session);
+    assert(timing.has_present_screen && !timing.has_input_present && !timing.has_input_screen);
+
+    uint64_t start = wui_tk_time_now_ns();
+    wui_tk_yasl_ui_test_route(w, &click);
+    uint64_t end = wui_tk_time_now_ns();
+    wui_tk_yasl_ui_test_route(w, &motion);
+    assert(wui_tk_yasl_window_native_add(w, (struct yasl_surface *)(void *)&root));
+    wui_tk_yasl_window_native_compose(w, 1, (wui_tk_framebuffer){0});
+    token = wui_tk_yasl_window_test_mark_present(w);
+    uint64_t shown = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(2100);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN, shown, 0));
+    timing = wui_tk_session_get_timing(session);
+    assert(timing.has_input_present && timing.has_input_screen);
+    uint64_t input = shown - timing.input_to_screen_ns;
+    assert(input >= start && input <= end);
+    assert(timing.input_to_screen_ns >= WUI_TK_MS_TO_NS(2100));
+
+    wui_tk_yasl_ui_prepare_frame(w, 3u);
+    wui_tk_input_event key = {
+        .kind = WUI_TK_INPUT_KIND_KEY,
+        .key = { .action = WUI_TK_INPUT_PRESS },
+    };
+    wui_tk_yasl_ui_test_route(w, &key);
+    token = wui_tk_yasl_window_test_mark_present(w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
+                                         wui_tk_time_now_ns(), YASL_PRESENT_ESTIMATED));
+    timing = wui_tk_session_get_timing(session);
+    assert(timing.has_input_screen && timing.input_screen_estimated);
+
+    wui_tk_yasl_ui_test_route(w, &click);
+    wui_tk_yasl_host_set_observer(&f.host, NULL);
+    wui_tk_yasl_host_set_observer(&f.host, wui_tk_session_observer(session));
+    token = wui_tk_yasl_window_test_mark_present(w);
+    fixture_dispatch(&f, presented_event(f.surface, token, YASL_PRESENTED_SHOWN,
+                                         wui_tk_time_now_ns(), 0));
+    assert(wui_tk_session_get_timing(session).input_screen_estimated);
+    fixture_done(&f);
+    wui_tk_widget_destroy(&root);
+    wui_tk_session_destroy(session);
+}
+
 static uint64_t next_widget_tick(wui_tk_widget *widget, uint64_t now_ms)
 {
     (void)widget;
@@ -1226,6 +1319,7 @@ static void test_transition_frame_pacing(void)
 int main(void)
 {
     test_window_scene_reuse();
+    test_frame_input();
     test_transition_frame_pacing();
     test_yasl_host_observer();
     test_present_round_trip();
