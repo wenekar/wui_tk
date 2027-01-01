@@ -48,6 +48,7 @@ static void independent_surfaces_test(void) {
     struct host_probe second_host = {0};
     const wui_tk_surface_host host = {
         .request_frame = request_frame,
+        .userdata = &first_host,
     };
     wui_tk_surface first = {0};
     wui_tk_surface second = {0};
@@ -56,8 +57,9 @@ static void independent_surfaces_test(void) {
     wui_tk_widget_init(&first_root, &OPS, (void *)(uintptr_t)0xff000001u);
     wui_tk_widget_init(&second_root, &OPS, (void *)(uintptr_t)0xff000002u);
 
-    wui_tk_surface_init(&first, &host, &first_host);
+    wui_tk_surface_init(&first, &host, NULL);
     wui_tk_surface_init(&second, &host, &second_host);
+    assert(host.userdata == &first_host);
     wui_tk_surface_set_root(&first, &first_root);
     wui_tk_surface_set_root(&second, &second_root);
     wui_tk_surface_set_scale(&first, (wui_tk_css_scale_ctx){

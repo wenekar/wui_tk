@@ -131,7 +131,7 @@ static bool tooltip_store_text(struct wui_tk_surface_tooltip *tip, const char *t
 
 static uint32_t tooltip_delay(const wui_tk_surface *surface) {
     uint32_t ms = surface->impl.host.tooltip_delay_ms
-        ? surface->impl.host.tooltip_delay_ms(surface->impl.host_userdata)
+        ? surface->impl.host.tooltip_delay_ms(surface->impl.host.userdata)
         : 0u;
     return ms ? ms : WUI_TK_TOOLTIP_DELAY_MS;
 }

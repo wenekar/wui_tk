@@ -1747,7 +1747,8 @@ typedef struct wui_tk_drop_hover {
 
 typedef struct wui_tk_surface_impl {
     wui_tk_surface_host host;
-    void *host_userdata;
+    /* Borrowed from the host for the lifetime of this surface. */
+    struct wui_tk_session_track *timing;
     struct wui_tk_widget *root;
     struct wui_tk_widget **overlays;
     size_t overlay_count;
@@ -1794,8 +1795,6 @@ typedef struct wui_tk_surface_impl {
     bool busy;
     bool owns_storage;
     bool pointer_modality;
-    /* The application runner lends its window track for the lifetime of this surface. */
-    struct wui_tk_session_track *timing;
 } wui_tk_surface_impl;
 
 /* Value-embeddable or heap-allocated retained UI surface. Zero-initialized {0} is valid. */
@@ -1803,7 +1802,8 @@ typedef struct wui_tk_surface {
     wui_tk_surface_impl impl;
 } wui_tk_surface;
 
-/* Initializes a caller-owned surface. Passing NULL host uses no-op defaults. */
+/* Initializes a caller-owned surface. Passing NULL host uses no-op defaults.
+ * A non-NULL host_userdata overrides host->userdata for this surface. */
 WUI_TK_EXPORT void wui_tk_surface_init(
     struct wui_tk_surface *surface,
     const wui_tk_surface_host *host,

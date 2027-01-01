@@ -29,7 +29,9 @@ void wui_tk_surface_init(
     if (host) {
         surface->impl.host = *host;
     }
-    surface->impl.host_userdata = host_userdata ? host_userdata : (host ? host->userdata : NULL);
+    if (host_userdata) {
+        surface->impl.host.userdata = host_userdata;
+    }
     surface->impl.palette = wui_tk_palette_preset(WUI_TK_THEME_DARK);
     surface->impl.metrics = wui_tk_metrics_default(1.0f);
     wui_tk_style_context_init(&surface->impl.style);
@@ -40,7 +42,7 @@ wui_tk_surface *wui_tk_surface_create(const wui_tk_surface_host *host) {
     if (!surface) {
         return NULL;
     }
-    wui_tk_surface_init(surface, host, host ? host->userdata : NULL);
+    wui_tk_surface_init(surface, host, NULL);
     surface->impl.owns_storage = true;
     return surface;
 }
@@ -57,7 +59,7 @@ bool wui_tk_surface_copy_text(wui_tk_surface *surface, const char *text) {
     if (!surface || !text || !surface->impl.host.copy_text) {
         return false;
     }
-    surface->impl.host.copy_text(surface->impl.host_userdata, wui_tk_cstr(text));
+    surface->impl.host.copy_text(surface->impl.host.userdata, wui_tk_cstr(text));
     return true;
 }
 
@@ -78,7 +80,7 @@ static bool request_paste(wui_tk_surface *surface, void (*request)(void *)) {
         surface->impl.paste_cap = cap;
     }
     surface->impl.paste_targets[surface->impl.paste_count++] = surface->impl.focused;
-    request(surface->impl.host_userdata);
+    request(surface->impl.host.userdata);
     return true;
 }
 
@@ -124,7 +126,7 @@ bool wui_tk_surface_copy_primary(wui_tk_surface *surface, const char *text) {
     if (!surface || !text || !surface->impl.host.copy_primary) {
         return false;
     }
-    surface->impl.host.copy_primary(surface->impl.host_userdata, wui_tk_cstr(text));
+    surface->impl.host.copy_primary(surface->impl.host.userdata, wui_tk_cstr(text));
     return true;
 }
 
@@ -138,7 +140,7 @@ bool wui_tk_surface_set_text_input(
     if (!surface || !surface->impl.host.set_text_input) {
         return false;
     }
-    surface->impl.host.set_text_input(surface->impl.host_userdata, input);
+    surface->impl.host.set_text_input(surface->impl.host.userdata, input);
     return true;
 }
 
@@ -146,7 +148,7 @@ bool wui_tk_surface_open_url(wui_tk_surface *surface, const char *target) {
     if (!surface || !target || !*target || !surface->impl.host.open_url) {
         return false;
     }
-    surface->impl.host.open_url(surface->impl.host_userdata, target);
+    surface->impl.host.open_url(surface->impl.host.userdata, target);
     return true;
 }
 
@@ -154,7 +156,7 @@ uint32_t wui_tk_surface_double_click_interval_ms(const wui_tk_surface *surface) 
     if (!surface || !surface->impl.host.double_click_interval_ms) {
         return WUI_TK_DOUBLE_CLICK_FALLBACK_MS;
     }
-    return surface->impl.host.double_click_interval_ms(surface->impl.host_userdata);
+    return surface->impl.host.double_click_interval_ms(surface->impl.host.userdata);
 }
 
 void wui_tk_surface_request_frame(wui_tk_surface *surface) {
@@ -170,7 +172,7 @@ void wui_tk_surface_request_frame(wui_tk_surface *surface) {
     }
     surface->impl.frame_requested = true;
     if (surface->impl.host.request_frame) {
-        surface->impl.host.request_frame(surface->impl.host_userdata);
+        surface->impl.host.request_frame(surface->impl.host.userdata);
     }
 }
 
