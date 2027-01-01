@@ -93,6 +93,7 @@ class ViewerTests(unittest.TestCase):
         expect(page.locator("#related button").last).to_contain_text("Presented")
         expect(page.locator("#latency")).to_contain_text("Input → screen (1)")
         expect(page.locator("#latency")).to_contain_text("Estimated input → screen (1)")
+        expect(page.locator("#costs")).to_be_hidden()
         page.get_by_role("button", name="Max 200 µs", exact=True).click()
         expect(page.locator("#identity")).to_have_text("Window 1 · Frame #2")
         expect(page.locator("#details")).to_contain_text("Presented")
@@ -177,7 +178,8 @@ class ViewerTests(unittest.TestCase):
             event("frame", "Frame", 1_000_000, 900.333, cpu_us=25.123,
                   planned_start_us=999_000.789, refresh_us=16666.667, **frame),
             event("render", "Render grid", 1_000_030, 70, renderer="CPU", reason="No damage", **frame),
-            event("frame", "Frame", 1_000_050, 10, cpu_us=0, window=2, frame=10),
+            event("frame", "Frame", 1_000_050, 10, cpu_us=0, window=2, frame=10,
+                  planned_start_us=1_000_050.125),
             event("frame", "Frame", 1_000_150, 20, window=1, frame=101),
         ]))
         page = self.page
@@ -189,12 +191,36 @@ class ViewerTests(unittest.TestCase):
                           page.locator("#details dd").all_inner_texts()))
         self.assertEqual(fields["Start"], "1000000 µs")
         self.assertEqual(fields["Planned start"], "999000.789 µs")
+        self.assertEqual(fields["Start vs. plan"], "999.211 µs late")
         self.assertEqual(fields["UI thread CPU time"], "25.123 µs")
         self.assertEqual(fields["Refresh interval"], "16666.667 µs")
         expect(page.locator("#related button").first).to_contain_text("Waiting for compositor")
         expect(page.locator("#related button").last).to_contain_text("CPU · No damage")
+        page.locator("#rows button").last.click()
+        expect(page.locator("#details")).to_contain_text("0.125 µs early")
         page.locator("#query").fill("cpu")
         expect(page.locator("#rows tr")).to_have_count(1)
+
+    def test_frame_percentiles_use_matching_samples(self):
+        self.load(recording([
+            event("frame", "Frame", 0, 500, cpu_us=0, window=1, frame=1),
+            event("frame", "Frame", 1_000, 80, cpu_us=60, window=1, frame=2),
+            event("frame", "Frame", 2_000, 100, cpu_us=30, window=1, frame=3),
+            event("frame", "Frame", 3_000, 1_000, window=1, frame=4),
+            event("present", "Submit", 3_050, window=1, frame=4, input_to_present_us=75),
+        ]))
+        page = self.page
+        expect(page.locator("#costs")).to_contain_text("UI thread CPU (3)")
+        expect(page.locator("#costs")).to_contain_text("Frame elapsed (3)")
+        for label, frame in [("P50 30 µs", 3), ("P95 60 µs", 2), ("Max 60 µs", 2),
+                             ("P50 100 µs", 3), ("P95 500 µs", 1), ("Max 500 µs", 1)]:
+            page.get_by_role("button", name=label, exact=True).click()
+            expect(page.locator("#identity")).to_have_text(f"Window 1 · Frame #{frame}")
+        for width in [1280, 900, 360]:
+            page.set_viewport_size({"width": width, "height": 800})
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        self.load(recording([]))
+        expect(page.locator("#costs")).to_be_hidden()
 
     def test_invalid_and_untrusted_files(self):
         attack = '<img src=x onerror="window.executed=true">'

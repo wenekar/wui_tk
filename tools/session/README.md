@@ -6,7 +6,7 @@ Playback moves a cursor through recorded timing events, including idle gaps. The
 
 ## Inspect a frame
 
-Click a latency percentile or “Longest stall” to select the corresponding event. Press `F` to zoom to the events with the same window and frame IDs. In the inspector, select a render call or a presentation report to see exact times in microseconds. If several events overlap on a lane, use the event list to select each one.
+Click a percentile or “Longest stall” to select the corresponding event. Press `F` to zoom to the events with the same window and frame IDs. In the inspector, select a render call or a presentation report to see exact times in microseconds. If several events overlap on a lane, use the event list to select each one.
 
 | Action | Control |
 |---|---|
@@ -24,7 +24,7 @@ Click a latency percentile or “Longest stall” to select the corresponding ev
 
 “Input → present” measures the time from dispatch of the first input that requested a redraw until submission. “Input → screen” uses [presentation feedback](../../docs/presentation-feedback.md) for that frame. The viewer lists estimates separately. A frame can have a submission time without a display sample.
 
-“Planned start” and “Start” are timestamps relative to the beginning of the recording. “Duration” includes time spent waiting. When available, “UI thread CPU time” measures the processor time that the UI thread spent on the frame.
+“Planned start” and “Start” are timestamps relative to the beginning of the recording. “Duration” includes time spent waiting. “UI thread CPU time” measures the processor time that the UI thread spent on the frame. The “UI thread CPU” and “Frame elapsed” summaries use the same frames with CPU samples. Each summary ranks the frames independently, so the P95 buttons can select different frames.
 
 The summary uses all retained samples, including those outside the visible interval. P50 and P95 select the first sample at or above the 50th and 95th percentile ranks. “Max” selects the largest sample. A long gap between inputs alone does not indicate a stall. Check the stall events and the refresh interval in the inspector. Search for “No redraw requested” to identify inputs that did not start a latency sample.
 

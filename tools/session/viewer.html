@@ -60,12 +60,18 @@ body.dragging::after {
   border: 2px dashed var(--accent); background: #101317ee; pointer-events: none; font-size: 1.3rem;
 }
 .summary { display: flex; flex-wrap: wrap; align-items: center; margin-bottom: 16px; gap: 12px 28px; }
-.summary > div:first-child { flex: 1 1 300px; min-width: 0; }
+.summary > div:first-child { flex: 1 1 200px; min-width: 0; }
 #name { font-size: 1.2rem; margin-bottom: 4px; }
 .clip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#latency { display: grid; gap: 4px; }
-#latency button, #longest { background: none; color: var(--accent); padding: 2px 4px; min-height: 0; }
-#latency button:hover, #longest:hover { background: var(--hover); }
+.metrics { display: grid; max-width: 100%; gap: 4px; }
+.metrics > span { grid-column: 1 / -1; }
+@media (min-width: 651px) {
+  .metrics { grid-template-columns: repeat(4, auto); column-gap: 6px; align-items: center; }
+  .metrics .group { display: contents; }
+}
+.metrics button, #longest { background: none; color: var(--accent); padding: 2px 4px; min-height: 0; }
+.metrics button:hover, #longest:hover { background: var(--hover); }
+#costs button { color: var(--frame); }
 #longest { color: var(--stall); }
 .transport { display: flex; gap: 10px; align-items: center; padding: 12px; flex-wrap: wrap; }
 #readout, .numeric, dd { font-family: var(--mono); font-size: .9rem; font-variant-numeric: tabular-nums; }
@@ -138,6 +144,9 @@ dd { margin: 0; text-align: right; white-space: pre-wrap; }
 #related button:hover { background: var(--hover); }
 #related button[aria-current=true] { background: var(--active); }
 #related .numeric { white-space: nowrap; }
+@media (max-width: 1280px) {
+  .summary > div:first-child { flex-basis: 100%; }
+}
 @media (max-width: 970px) {
   .panels { grid-template-columns: minmax(0, 1fr); }
   #inspector { order: -1; }
@@ -148,7 +157,7 @@ dd { margin: 0; text-align: right; white-space: pre-wrap; }
 @media (max-width: 650px) {
   header { gap: 8px; }
   header .muted, th:nth-child(3), td:nth-child(3) { display: none; }
-  #latency .group > span { flex-basis: 100%; }
+  .metrics .group > span { flex-basis: 100%; }
   .transport { gap: 6px; }
   .transport .group { gap: 4px; }
   .transport .icon { width: 32px; height: 34px; }
@@ -200,7 +209,8 @@ dd { margin: 0; text-align: right; white-space: pre-wrap; }
           <button type="button" id="longest" hidden></button>
         </div>
       </div>
-      <div id="latency"></div>
+      <div id="costs" class="metrics" hidden></div>
+      <div id="latency" class="metrics"></div>
     </section>
     <p id="warning" role="status" hidden></p>
     <section class="panel" aria-label="Timeline">
@@ -385,7 +395,7 @@ function parseTrace(text) {
   events.sort((a, b) => a.ts - b.ts);
   const lanes = categories.map(cat => ({cat, indices: [], longest: 0}));
   const frames = new Map();
-  const submitted = [], measured = [], estimated = [];
+  const timed = [], submitted = [], measured = [], estimated = [];
   let stall = -1;
   events.forEach((event, i) => {
     const lane = lanes[categories.indexOf(event.cat)];
@@ -397,13 +407,14 @@ function parseTrace(text) {
       frames.get(key).push(i);
     }
     if (event.cat === 'stall' && (stall < 0 || events[stall].dur < event.dur)) stall = i;
+    if (event.cat === 'frame' && event.ph === 'X' && event.args.cpu_us !== undefined) timed.push(i);
     if (event.cat === 'present' && event.args.input_to_present_us !== undefined) submitted.push(i);
     if (event.cat === 'display' && event.name === 'Presented' && event.args.input_to_screen_us !== undefined) {
       (event.args.estimated ? estimated : measured).push(i);
     }
   });
   return {
-    duration, events, frames, stall, submitted, measured, estimated,
+    duration, events, frames, stall, timed, submitted, measured, estimated,
     lanes: lanes.filter(lane => lane.indices.length),
     warning: warnings.join(' ')
   };
@@ -416,7 +427,7 @@ let timer = 0, lastTick, lastInspection;
 const canvas = $('timeline');
 
 function showSummary() {
-  const {events, duration, frames, warning, stall, submitted, measured, estimated} = trace;
+  const {events, duration, frames, warning, stall, timed, submitted, measured, estimated} = trace;
   $('summary').textContent = brief(duration) + ' · ' + quantity(events.length, 'event') + ' · ' +
     quantity(frames.size, 'frame ID');
   $('warning').textContent = warning;
@@ -428,31 +439,35 @@ function showSummary() {
     $('longest').onclick = () => jump(stall);
   }
 
-  const box = $('latency');
-  box.replaceChildren();
+  const costs = $('costs'), latency = $('latency');
+  costs.replaceChildren();
+  costs.hidden = !timed.length;
+  latency.replaceChildren();
+  // Compare the same frames, ranking each metric independently.
   const metrics = [
-    ['Input → present', submitted, 'input_to_present_us'],
-    ['Input → screen', measured, 'input_to_screen_us'],
-    ['Estimated input → screen', estimated, 'input_to_screen_us'],
+    [costs, 'UI thread CPU', timed, i => events[i].args.cpu_us],
+    [costs, 'Frame elapsed', timed.slice(), i => events[i].dur],
+    [latency, 'Input → present', submitted, i => events[i].args.input_to_present_us],
+    [latency, 'Input → screen', measured, i => events[i].args.input_to_screen_us],
+    [latency, 'Estimated input → screen', estimated, i => events[i].args.input_to_screen_us],
   ];
-  for (const [label, indices, field] of metrics) {
+  for (const [box, label, indices, value] of metrics) {
     if (!indices.length) continue;
-    const latency = i => events[i].args[field];
-    indices.sort((a, b) => latency(a) - latency(b));
+    indices.sort((a, b) => value(a) - value(b));
     const row = element('div', undefined, 'group wrap muted');
     row.append(element('span', label + ' (' + count(indices.length) + ')'));
     for (const percentile of [50, 95, 100]) {
       const i = indices[Math.ceil(indices.length * percentile / 100) - 1];
       const name = percentile === 100 ? 'Max' : 'P' + percentile;
-      const button = element('button', name + ' ' + brief(latency(i)));
-      button.title = 'Inspect ' + label.toLowerCase() + ' at ' + exact(events[i].ts);
+      const button = element('button', name + ' ' + brief(value(i)));
+      button.title = label + ' at ' + exact(events[i].ts);
       button.onclick = () => jump(i);
       row.append(button);
     }
     box.append(row);
   }
   if (!measured.length && !estimated.length) {
-    box.append(element('span', 'No input-to-screen samples', 'muted'));
+    latency.append(element('span', 'No input-to-screen samples', 'muted'));
   }
 }
 
@@ -715,10 +730,13 @@ function inspect() {
   details.append(label);
   if (args.reason) details.append(element('p', args.reason));
   const fields = element('dl');
-  if (args.planned_start_us !== undefined) {
-    fields.append(element('dt', 'Planned start'), element('dd', exact(args.planned_start_us)));
-  }
   fields.append(element('dt', 'Start'), element('dd', exact(ts)));
+  if (args.planned_start_us !== undefined) {
+    fields.prepend(element('dt', 'Planned start'), element('dd', exact(args.planned_start_us)));
+    const delta = Math.round((ts - args.planned_start_us) * 1000) / 1000;
+    const offset = delta === 0 ? 'On time' : exact(Math.abs(delta)) + (delta < 0 ? ' early' : ' late');
+    fields.append(element('dt', 'Start vs. plan'), element('dd', offset));
+  }
   if (ph === 'X') {
     fields.append(element('dt', 'Duration'), element('dd', exact(dur)),
       element('dt', 'End'), element('dd', exact(ts + dur)));
