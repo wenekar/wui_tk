@@ -6,6 +6,7 @@
 #if !defined(WUI_TK_USE_CORETEXT)
 #  include "font/internal/fc_dl.h"
 #  include "font/internal/freetype.h"
+#  include "font/internal/ft_bitmap.h"
 #  include FT_LCD_FILTER_H
 #  include <hb-ft.h>
 #endif
@@ -23,10 +24,6 @@
 _Static_assert((int)FT_LCD_FILTER_DEFAULT == 1,
                "api.c initializes hinting.lcd_filter to FT_LCD_FILTER_DEFAULT (1)");
 
-static inline bool is_subpixel_aa(wui_tk_font_aa_mode aa) {
-    return aa >= WUI_TK_FONT_AA_RGB && aa <= WUI_TK_FONT_AA_VBGR;
-}
-
 int wui_tk_font_ft_load_flags(const wui_tk_font_session *session) {
     wui_tk_font_hint_style style = session ? session->hinting.current_style : WUI_TK_FONT_HINT_AUTO;
     wui_tk_font_aa_mode aa = session ? session->hinting.current_aa : WUI_TK_FONT_AA_AUTO;
@@ -37,33 +34,7 @@ int wui_tk_font_ft_load_flags(const wui_tk_font_session *session) {
     if (style == WUI_TK_FONT_HINT_SLIGHT) {
         return hint | FT_LOAD_TARGET_LIGHT;
     }
-    switch (aa) {
-    case WUI_TK_FONT_AA_RGB:
-    case WUI_TK_FONT_AA_BGR:
-        return hint | FT_LOAD_TARGET_LCD;
-    case WUI_TK_FONT_AA_VRGB:
-    case WUI_TK_FONT_AA_VBGR:
-        return hint | FT_LOAD_TARGET_LCD_V;
-    default:
-        break;
-    }
-    return hint | FT_LOAD_TARGET_NORMAL;
-}
-
-FT_Render_Mode wui_tk_font_ft_render_mode(const wui_tk_font_session *session) {
-    wui_tk_font_aa_mode aa = session ? session->hinting.current_aa : WUI_TK_FONT_AA_AUTO;
-    switch (aa) {
-    case WUI_TK_FONT_AA_MONO:
-        return FT_RENDER_MODE_MONO;
-    case WUI_TK_FONT_AA_RGB:
-    case WUI_TK_FONT_AA_BGR:
-        return FT_RENDER_MODE_LCD;
-    case WUI_TK_FONT_AA_VRGB:
-    case WUI_TK_FONT_AA_VBGR:
-        return FT_RENDER_MODE_LCD_V;
-    default:
-        return FT_RENDER_MODE_NORMAL;
-    }
+    return hint | FT_LOAD_TARGET_(ft_render_mode(aa));
 }
 
 _Static_assert(WUI_TK_FONT_HINT_FULL < 16 && WUI_TK_FONT_AA_MONO < 16,
@@ -189,7 +160,7 @@ static void resolve_hinting(wui_tk_font_session *session) {
 }
 
 void wui_tk_font_hinting_init_library(const wui_tk_font_session *session, FT_Library lib) {
-    if (session && lib && is_subpixel_aa(session->hinting.current_aa)) {
+    if (session && lib && ft_lcd_mode(session->hinting.current_aa)) {
         FT_Library_SetLcdFilter(lib, (FT_LcdFilter)session->hinting.lcd_filter);
     }
 }

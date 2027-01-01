@@ -1476,6 +1476,48 @@ static void test_measurement_ignores_session_ratio(void) {
     printf("test_font_text: measurement independent of the session ratio OK\n");
 }
 
+#ifndef WUI_TK_USE_CORETEXT
+static void check_atlas_lcd_order(wui_tk_font_aa_mode rgb, wui_tk_font_aa_mode bgr) {
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    wui_tk_font_session *s = new_ratio_session(bytes, len);
+    const wui_tk_font_text_run_desc desc = { .size_px = 13.25f };
+    uint8_t first[32][32][3];
+    unsigned width = 0, height = 0;
+    bool colored_edge = false;
+    for (int pass = 0; pass < 2; pass++) {
+        const wui_tk_font_settings settings = {
+            .hinting = WUI_TK_FONT_HINT_NONE, .antialias = pass ? bgr : rgb,
+        };
+        assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
+        wui_tk_font_begin_frame(s, 1.0f);
+        wui_tk_font_text_run_layout layout;
+        assert(wui_tk_font_shape_text_run_px(s, &desc, WUI_TK_LIT("H"), &layout) == WUI_TK_OK);
+        assert(layout.glyph_count == 1u);
+        const wui_tk_font_run_glyph *g = layout.glyphs;
+        assert(g->flags & WUI_TK_GLYPH_SUBPX);
+        assert(g->width <= 32u && g->height <= 32u);
+        if (pass) assert(width == g->width && height == g->height);
+        width = g->width;
+        height = g->height;
+        for (unsigned y = 0; y < height; y++) {
+            const uint8_t *p = layout.atlas.rgba8_pixels +
+                (g->atlas_y + y) * layout.atlas.rgba8_stride + 4u * g->atlas_x;
+            for (unsigned x = 0; x < width; x++, p += 4) {
+                if (pass) {
+                    assert(first[y][x][0] == p[2] && first[y][x][1] == p[1] && first[y][x][2] == p[0]);
+                    colored_edge |= p[0] != p[2];
+                } else {
+                    memcpy(first[y][x], p, 3u);
+                }
+            }
+        }
+    }
+    assert(colored_edge);
+    wui_tk_font_done_session(s);
+}
+#endif
+
 static void test_run_cache_atlas_updates(void) {
     uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
     size_t len = build_fixture(FIXTURE_FAMILY, bytes);
@@ -1643,6 +1685,10 @@ int main(void) {
     test_fallback_miss_cache();
     test_dpr_conversion();
     test_measurement_ignores_session_ratio();
+#ifndef WUI_TK_USE_CORETEXT
+    check_atlas_lcd_order(WUI_TK_FONT_AA_RGB, WUI_TK_FONT_AA_BGR);
+    check_atlas_lcd_order(WUI_TK_FONT_AA_VRGB, WUI_TK_FONT_AA_VBGR);
+#endif
     test_run_cache_atlas_updates();
     test_caret_helpers_multibyte();
     test_attached_fixture_resolution();

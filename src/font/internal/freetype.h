@@ -250,7 +250,6 @@ void wui_tk_ft_reload_family(wui_tk_font_session *session, const char *family_li
 bool wui_tk_ft_family_ensure(wui_tk_font_session *session, const char *family_list);
 
 int wui_tk_font_ft_load_flags(const wui_tk_font_session *session);
-FT_Render_Mode wui_tk_font_ft_render_mode(const wui_tk_font_session *session);
 uint8_t wui_tk_raster_hint_key(const wui_tk_font_session *session);
 void wui_tk_ft_apply_hinting(wui_tk_font_session *session);
 void wui_tk_font_hinting_init_library(const wui_tk_font_session *session, FT_Library lib);
@@ -261,7 +260,9 @@ wui_tk_font_box wui_tk_ft_place_ink(int left, int above_baseline, int w, int h,
                                     int advance, int cols, int max_rows, bool color);
 bool wui_tk_ft_prepare_canvas(wui_tk_glyph *g, wui_tk_font_box *ink, const wui_tk_font_box *inked);
 bool wui_tk_ft_blank_overhang(const wui_tk_glyph *g, int cols, wui_tk_font_box *inked);
-void wui_tk_ft_blit_bitmap(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst);
+/* Composite bm into dst. bgr reverses the outer LCD samples before storing RGB. */
+void wui_tk_ft_blit_bitmap(wui_tk_glyph *g, const FT_Bitmap *bm,
+                           const wui_tk_font_box *dst, bool bgr);
 
 static inline int wui_tk_ft_bitmap_width(const FT_Bitmap *bm) {
     return bm->pixel_mode == FT_PIXEL_MODE_LCD ? (int)bm->width / 3 : (int)bm->width;

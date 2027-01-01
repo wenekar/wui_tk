@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE
 #include "font/internal/freetype.h"
+#include "font/internal/ft_bitmap.h"
 #include "font/internal/shaping.h"
 
 #include FT_SYNTHESIS_H
@@ -157,14 +158,13 @@ static const struct wui_tk_ft_raster_entry *raster_fetch(const wui_tk_font_sessi
     }
 
     FT_Int32 load_flags = (FT_Int32)wui_tk_font_ft_load_flags(session);
-    FT_Render_Mode render_mode = wui_tk_font_ft_render_mode(session);
-    /* Powerline extras rely on flush vertical cell edges that horizontal LCD
-     * subpixel filtering turns into color seams; rasterize them in grayscale. */
-    if (no_subpx && render_mode == FT_RENDER_MODE_LCD) {
-        render_mode = FT_RENDER_MODE_NORMAL;
-        if (FT_LOAD_TARGET_MODE(load_flags) == FT_RENDER_MODE_LCD) {
-            load_flags = (load_flags & ~FT_LOAD_TARGET_(15)) | FT_LOAD_TARGET_NORMAL;
+    FT_Render_Mode render_mode = ft_render_mode(session->hinting.current_aa);
+    /* Powerline joins need flush cell edges on either LCD axis. */
+    if (no_subpx && ft_lcd_mode(session->hinting.current_aa)) {
+        if (FT_LOAD_TARGET_MODE(load_flags) == render_mode) {
+            load_flags &= ~FT_LOAD_TARGET_(15);
         }
+        render_mode = FT_RENDER_MODE_NORMAL;
     }
 
     FT_Vector delta = { .x = (FT_Pos)phase * 16, .y = 0 };
@@ -378,7 +378,7 @@ struct run_ink {
     wui_tk_font_box boxes[WUI_TK_FONT_RUN_MAX];
     int left, top, right, bottom, drawn;
     int advance;
-    bool color;
+    bool color, bgr;
 };
 
 static int clamp_ink_coord(int64_t v) {
@@ -394,6 +394,7 @@ static bool collect_run_ink(const wui_tk_font_session *session, wui_tk_ft_tls_sl
     if (!raster_cache_ensure(ts, (unsigned)run->count)) {
         return false;
     }
+    out->bgr = ft_lcd_bgr(session->hinting.current_aa);
     ts->fit_pass++;
     for (int i = 0; i < run->count; i++) {
         const wui_tk_ft_shaped_glyph *sg = &run->glyphs[i];
@@ -453,7 +454,7 @@ static bool draw_run_ink(wui_tk_glyph *g, const struct run_ink *ri,
     for (int i = 0; i < ri->drawn; i++) {
         wui_tk_font_box dst = scale_box(&ri->boxes[i], box, ri->left, ri->top,
                                         run_w, run_h);
-        wui_tk_ft_blit_bitmap(g, &ri->ras[i]->glyph->bitmap, &dst);
+        wui_tk_ft_blit_bitmap(g, &ri->ras[i]->glyph->bitmap, &dst, ri->bgr);
     }
     return true;
 }
@@ -555,7 +556,7 @@ bool wui_tk_ft_fit_cells(const wui_tk_font_session *session, wui_tk_ft_tls_slot 
         for (int cell = first; cell <= last; cell++) {
             wui_tk_font_box slice = dst;
             slice.x -= cell * cw;
-            wui_tk_ft_blit_bitmap(&cells[cell], &ri.ras[i]->glyph->bitmap, &slice);
+            wui_tk_ft_blit_bitmap(&cells[cell], &ri.ras[i]->glyph->bitmap, &slice, ri.bgr);
             covered[cell] = 1u;
         }
     }

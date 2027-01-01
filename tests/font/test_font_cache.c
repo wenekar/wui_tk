@@ -38,6 +38,41 @@ static double cache_ink(wui_tk_font_instance *fi, uint32_t cp) {
     return ink;
 }
 
+#ifndef WUI_TK_USE_CORETEXT
+static void check_cell_lcd_order(wui_tk_font_aa_mode rgb, wui_tk_font_aa_mode bgr) {
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
+    wui_tk_font_settings settings = { .hinting = WUI_TK_FONT_HINT_NONE, .antialias = rgb };
+    assert(wui_tk_font_set_settings(session, &settings) == WUI_TK_OK);
+    assert(wui_tk_cell_font_init(session));
+    const wui_tk_font_instance_desc desc = { .size = { .pt = 10, .scale_120 = 120u } };
+    wui_tk_font_instance *fi = wui_tk_font_instance_acquire(session, &desc);
+    assert(fi);
+    wui_tk_glyph a = {0}, b = {0};
+    assert(wui_tk_font_instance_render_glyph(fi, 'H', WUI_TK_FONT_STYLE_NONE, &a));
+    settings.antialias = bgr;
+    assert(wui_tk_font_set_settings(session, &settings) == WUI_TK_OK);
+    assert(wui_tk_font_instance_render_glyph(fi, 'H', WUI_TK_FONT_STYLE_NONE, &b));
+    assert(a.has_subpx_ink && b.has_subpx_ink);
+    assert(a.width == b.width && wui_tk_glyph_rows(&a) == wui_tk_glyph_rows(&b));
+    bool colored_edge = false;
+    for (int y = 0; y < wui_tk_glyph_rows(&a); y++) {
+        for (int x = 0; x < a.width; x++) {
+            const uint8_t *p = a.subpx[y] + 3 * x;
+            const uint8_t *q = b.subpx[y] + 3 * x;
+            assert(p[0] == q[2] && p[1] == q[1] && p[2] == q[0]);
+            colored_edge |= p[0] != p[2];
+        }
+    }
+    assert(colored_edge);
+    wui_tk_glyph_release(&a);
+    wui_tk_glyph_release(&b);
+    wui_tk_font_instance_unref(fi);
+    wui_tk_glyph_cache_flush_frame(session);
+    wui_tk_font_done_session(session);
+}
+#endif
+
 static void test_parallel_window_drain(void) {
 #if defined(__APPLE__) && defined(WUI_TK_USE_CORETEXT)
     const char *initial_family = "CourierNewPS-BoldMT";
@@ -112,6 +147,10 @@ static void test_parallel_window_drain(void) {
 }
 
 int main(void) {
+#ifndef WUI_TK_USE_CORETEXT
+    check_cell_lcd_order(WUI_TK_FONT_AA_RGB, WUI_TK_FONT_AA_BGR);
+    check_cell_lcd_order(WUI_TK_FONT_AA_VRGB, WUI_TK_FONT_AA_VBGR);
+#endif
     test_parallel_window_drain();
     printf("test_font_cache: all assertions passed\n");
     return 0;

@@ -798,9 +798,13 @@ static void ft_ensure_os_prefs(wui_tk_ft_state *st) {
                         case WUI_TK_FC_RGBA_RGB:
                             mode = WUI_TK_FONT_AA_RGB;
                             break;
-                        case WUI_TK_FC_RGBA_NONE:
                         case WUI_TK_FC_RGBA_VRGB:
+                            mode = WUI_TK_FONT_AA_VRGB;
+                            break;
                         case WUI_TK_FC_RGBA_VBGR:
+                            mode = WUI_TK_FONT_AA_VBGR;
+                            break;
+                        case WUI_TK_FC_RGBA_NONE:
                         case WUI_TK_FC_RGBA_UNKNOWN:
                         default:
                             mode = WUI_TK_FONT_AA_GRAYSCALE;
@@ -895,8 +899,7 @@ static uint32_t ft_effective_aa_mode(wui_tk_font_system *sys, float dpr) {
             mode = WUI_TK_FONT_AA_GRAYSCALE;
         }
     }
-    if ((mode == WUI_TK_FONT_AA_RGB || mode == WUI_TK_FONT_AA_BGR) &&
-        !sys->atlas.enable_rgba8) {
+    if (ft_lcd_mode(mode) && !sys->atlas.enable_rgba8) {
         mode = WUI_TK_FONT_AA_GRAYSCALE;
     }
     return mode;
@@ -945,8 +948,7 @@ static bool ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
     }
 
     for (uint32_t r = 0u; r < h; r++) {
-        uint32_t src_r = (bm->pixel_mode == FT_PIXEL_MODE_LCD_V) ? (r * 3u + 1u) : r;
-        const uint8_t *src = ft_bitmap_row(bm, src_r);
+        const uint8_t *src = ft_bitmap_row(bm, r);
         uint8_t *dst_a = out_bm->alpha + (size_t)r * (size_t)w;
 
         if (color) {
@@ -956,40 +958,17 @@ static bool ft_copy_bitmap(const FT_Bitmap *bm, int32_t left, int32_t top,
                 ft_store_color(dst_rgba + (size_t)c * 4u, p[0], p[1], p[2], p[3]);
                 dst_a[c] = p[3];
             }
-        } else if (bm->pixel_mode == FT_PIXEL_MODE_LCD) {
-            uint8_t *dst_rgba = out_bm->rgba8 + (size_t)r * (size_t)w * 4u;
-            for (uint32_t c = 0u; c < w; c++) {
-                const uint8_t *p = src + (size_t)c * 3u;
-                uint8_t cr = p[subpx_bgr ? 2u : 0u];
-                uint8_t cg = p[1u];
-                uint8_t cb = p[subpx_bgr ? 0u : 2u];
-                uint8_t luma = (uint8_t)(((unsigned int)cr * 77u + (unsigned int)cg * 150u + (unsigned int)cb * 29u) >> 8);
-                if (luma == 0u && (cr | cg | cb) != 0u) {
-                    luma = 1u;
-                }
-                dst_rgba[c * 4u + 0u] = cr;
-                dst_rgba[c * 4u + 1u] = cg;
-                dst_rgba[c * 4u + 2u] = cb;
-                dst_rgba[c * 4u + 3u] = luma;
-                dst_a[c] = luma;
-            }
-        } else if (bm->pixel_mode == FT_PIXEL_MODE_LCD_V) {
-            uint8_t *dst_rgba = out_bm->rgba8 + (size_t)r * (size_t)w * 4u;
-            const uint8_t *src0 = ft_bitmap_row(bm, src_r - 1u);
-            const uint8_t *src2 = ft_bitmap_row(bm, src_r + 1u);
-            for (uint32_t c = 0u; c < w; c++) {
-                uint8_t cr = src0[c];
-                uint8_t cg = src[c];
-                uint8_t cb = src2[c];
-                uint8_t luma = (uint8_t)(((unsigned int)cr * 77u + (unsigned int)cg * 150u + (unsigned int)cb * 29u) >> 8);
-                if (luma == 0u && (cr | cg | cb) != 0u) {
-                    luma = 1u;
-                }
-                dst_rgba[c * 4u + 0u] = cr;
-                dst_rgba[c * 4u + 1u] = cg;
-                dst_rgba[c * 4u + 2u] = cb;
-                dst_rgba[c * 4u + 3u] = luma;
-                dst_a[c] = luma;
+        } else if (subpx) {
+            const struct ft_lcd_row row = ft_lcd_row_at(bm, r, subpx_bgr);
+            uint8_t *dst = out_bm->rgba8 + (size_t)r * w * 4u;
+            for (uint32_t c = 0u; c < w; c++, dst += 4) {
+                size_t i = (size_t)c * row.step;
+                dst[0] = row.r[i];
+                dst[1] = row.g[i];
+                dst[2] = row.b[i];
+                uint8_t luma = ft_subpx_luma(dst[0], dst[1], dst[2]);
+                if (luma == 0u && (dst[0] | dst[1] | dst[2]) != 0u) luma = 1u;
+                dst[3] = dst_a[c] = luma;
             }
         } else {
             for (uint32_t c = 0u; c < w; c++) {
@@ -1060,17 +1039,11 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     float adv_px = ((float)hb_adv_26 / 64.0f) * scale_x;
 
     uint32_t aa = ft_effective_aa_mode(sys, dpr);
-    if ((style_flags & WUI_TK_FONT_RASTER_NO_SUBPX) != 0u &&
-        (aa == WUI_TK_FONT_AA_RGB || aa == WUI_TK_FONT_AA_BGR)) {
+    if ((style_flags & WUI_TK_FONT_RASTER_NO_SUBPX) != 0u && ft_lcd_mode(aa)) {
         aa = WUI_TK_FONT_AA_GRAYSCALE;
     }
-    bool subpx_bgr = (aa == WUI_TK_FONT_AA_BGR);
-    FT_Render_Mode render_mode = FT_RENDER_MODE_NORMAL;
-    if (aa == WUI_TK_FONT_AA_MONO) {
-        render_mode = FT_RENDER_MODE_MONO;
-    } else if (aa == WUI_TK_FONT_AA_RGB || aa == WUI_TK_FONT_AA_BGR) {
-        render_mode = FT_RENDER_MODE_LCD;
-    }
+    bool subpx_bgr = ft_lcd_bgr(aa);
+    FT_Render_Mode render_mode = ft_render_mode(aa);
 
     if (bf->is_scalable) {
         double target_ppem_26 = (double)scale_y * (double)bf->ref_size_px * 64.0;
@@ -1086,8 +1059,7 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             }
         }
 
-        if (sys->hint_style == WUI_TK_FONT_HINT_AUTO ||
-            aa == WUI_TK_FONT_AA_RGB || aa == WUI_TK_FONT_AA_BGR) {
+        if (sys->hint_style == WUI_TK_FONT_HINT_AUTO || ft_lcd_mode(aa)) {
             ft_ensure_os_prefs(st);
         }
         uint32_t hint_style = sys->hint_style;
@@ -1102,15 +1074,7 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             break;
         case WUI_TK_FONT_HINT_MEDIUM:
         case WUI_TK_FONT_HINT_FULL:
-            if (render_mode == FT_RENDER_MODE_LCD) {
-                load_flags |= FT_LOAD_TARGET_LCD;
-            } else if (render_mode == FT_RENDER_MODE_LCD_V) {
-                load_flags |= FT_LOAD_TARGET_LCD_V;
-            } else if (render_mode == FT_RENDER_MODE_MONO) {
-                load_flags |= FT_LOAD_TARGET_MONO;
-            } else {
-                load_flags |= FT_LOAD_DEFAULT;
-            }
+            load_flags |= FT_LOAD_TARGET_(render_mode);
             if (sys->hint_style == WUI_TK_FONT_HINT_AUTO && st->os_autohint) {
                 load_flags |= FT_LOAD_FORCE_AUTOHINT;
             }

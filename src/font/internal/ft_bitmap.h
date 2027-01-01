@@ -1,10 +1,35 @@
 #ifndef WUI_TK_FONT_INTERNAL_FT_BITMAP_H
 #define WUI_TK_FONT_INTERNAL_FT_BITMAP_H
 
+#include "wui_tk/font.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+
+static inline bool ft_lcd_mode(uint32_t aa) {
+    return aa >= WUI_TK_FONT_AA_RGB && aa <= WUI_TK_FONT_AA_VBGR;
+}
+
+static inline bool ft_lcd_bgr(uint32_t aa) {
+    return aa == WUI_TK_FONT_AA_BGR || aa == WUI_TK_FONT_AA_VBGR;
+}
+
+static inline FT_Render_Mode ft_render_mode(uint32_t aa) {
+    switch (aa) {
+    case WUI_TK_FONT_AA_MONO:
+        return FT_RENDER_MODE_MONO;
+    case WUI_TK_FONT_AA_RGB:
+    case WUI_TK_FONT_AA_BGR:
+        return FT_RENDER_MODE_LCD;
+    case WUI_TK_FONT_AA_VRGB:
+    case WUI_TK_FONT_AA_VBGR:
+        return FT_RENDER_MODE_LCD_V;
+    default:
+        return FT_RENDER_MODE_NORMAL;
+    }
+}
 
 static inline uint8_t ft_subpx_luma(unsigned a, unsigned b, unsigned c) {
     return (uint8_t)((a * 77u + b * 150u + c * 29u) >> 8);
@@ -20,6 +45,22 @@ static inline const uint8_t *ft_bitmap_row(const FT_Bitmap *bm, unsigned r) {
     size_t apitch = (size_t)(pitch < 0 ? -(int64_t)pitch : pitch);
     unsigned y = pitch >= 0 ? r : bm->rows - 1u - r;
     return bm->buffer + (size_t)y * apitch;
+}
+
+/* FreeType returns samples in physical order. Both caches store RGB coverage. */
+struct ft_lcd_row {
+    const uint8_t *r, *g, *b;
+    unsigned step;
+};
+
+static inline struct ft_lcd_row ft_lcd_row_at(const FT_Bitmap *bm, unsigned y, bool bgr) {
+    bool vertical = bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
+    const uint8_t *first = ft_bitmap_row(bm, vertical ? 3u * y : y);
+    const uint8_t *middle = vertical ? ft_bitmap_row(bm, 3u * y + 1u) : first + 1;
+    const uint8_t *last = vertical ? ft_bitmap_row(bm, 3u * y + 2u) : first + 2;
+    return (struct ft_lcd_row){
+        bgr ? last : first, middle, bgr ? first : last, vertical ? 1u : 3u,
+    };
 }
 
 static inline uint8_t ft_lcdv_luma(const FT_Bitmap *bm, unsigned r, unsigned int c) {

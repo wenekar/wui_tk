@@ -114,7 +114,7 @@ bool wui_tk_ft_blank_overhang(const wui_tk_glyph *g, int cols, wui_tk_font_box *
     return left > g->x_offset || right < g->x_offset + (int)g->width;
 }
 
-static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
+static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm, bool bgr,
                             int dst_x, int dst_y, int r0, int r1, int c0, int c1) {
     int x0 = dst_x + c0;
     int n = c1 - c0;
@@ -122,7 +122,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
         uint64_t bit0 = UINT64_C(1) << x0;
         for (int r = r0; r < r1; r++) {
             int y = dst_y + r;
-            const uint8_t *p = ft_bitmap_row(bm, r) + (size_t)c0 * 3u;
+            const struct ft_lcd_row row = ft_lcd_row_at(bm, (unsigned)r, bgr);
             uint8_t *alpha = g->alpha[y] + x0;
             uint8_t *sp = g->subpx[y] + (size_t)x0 * 3u;
             uint64_t row_mask = g->row_masks[y];
@@ -132,9 +132,10 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
                  * planes on this row are zero, so a direct store matches the
                  * componentwise maximum. */
                 for (int i = 0; i < n; i++) {
-                    unsigned sr = p[(size_t)i * 3u + 0u];
-                    unsigned sg = p[(size_t)i * 3u + 1u];
-                    unsigned sb = p[(size_t)i * 3u + 2u];
+                    size_t src = (size_t)(c0 + i) * row.step;
+                    unsigned sr = row.r[src];
+                    unsigned sg = row.g[src];
+                    unsigned sb = row.b[src];
                     sp[(size_t)i * 3u + 0u] = (uint8_t)sr;
                     sp[(size_t)i * 3u + 1u] = (uint8_t)sg;
                     sp[(size_t)i * 3u + 2u] = (uint8_t)sb;
@@ -146,9 +147,10 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
                 }
             } else {
                 for (int i = 0; i < n; i++) {
-                    uint8_t sr = p[(size_t)i * 3u + 0u];
-                    uint8_t sg = p[(size_t)i * 3u + 1u];
-                    uint8_t sb = p[(size_t)i * 3u + 2u];
+                    size_t src = (size_t)(c0 + i) * row.step;
+                    uint8_t sr = row.r[src];
+                    uint8_t sg = row.g[src];
+                    uint8_t sb = row.b[src];
                     uint8_t dr = sp[(size_t)i * 3u + 0u];
                     uint8_t dg = sp[(size_t)i * 3u + 1u];
                     uint8_t db = sp[(size_t)i * 3u + 2u];
@@ -172,7 +174,7 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
 
     for (int r = r0; r < r1; r++) {
         int y = dst_y + r;
-        const uint8_t *p = ft_bitmap_row(bm, r) + (size_t)c0 * 3u;
+        const struct ft_lcd_row row = ft_lcd_row_at(bm, (unsigned)r, bgr);
         uint8_t *alpha = g->alpha[y] + x0;
         uint8_t *sp = g->subpx[y] + (size_t)x0 * 3u;
         uint64_t *masks = wui_tk_glyph_mask(g, y);
@@ -186,9 +188,10 @@ static void blit_direct_lcd(wui_tk_glyph *g, const FT_Bitmap *bm,
                 cur_w = w;
                 word_mask = masks[cur_w];
             }
-            uint8_t sr = p[(size_t)i * 3u + 0u];
-            uint8_t sg = p[(size_t)i * 3u + 1u];
-            uint8_t sb = p[(size_t)i * 3u + 2u];
+            size_t src = (size_t)(c0 + i) * row.step;
+            uint8_t sr = row.r[src];
+            uint8_t sg = row.g[src];
+            uint8_t sb = row.b[src];
             uint8_t dr = sp[(size_t)i * 3u + 0u];
             uint8_t dg = sp[(size_t)i * 3u + 1u];
             uint8_t db = sp[(size_t)i * 3u + 2u];
@@ -266,7 +269,7 @@ static void blit_direct_gray(wui_tk_glyph *g, const FT_Bitmap *bm,
     }
 }
 
-static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
+static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst, bool bgr) {
     int src_w = wui_tk_ft_bitmap_width(bm);
     int src_h = wui_tk_ft_bitmap_height(bm);
 
@@ -279,12 +282,12 @@ static void blit_direct(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_
         return;
     }
 
-    if (bm->pixel_mode == FT_PIXEL_MODE_LCD) {
+    if (bm->pixel_mode == FT_PIXEL_MODE_LCD || bm->pixel_mode == FT_PIXEL_MODE_LCD_V) {
         if (!g->has_subpx_ink) {
             wui_tk_glyph_subpx_plane(g);
         }
         if (g->has_subpx_ink && g->subpx) {
-            blit_direct_lcd(g, bm, dst->x, dst->y, r0, r1, c0, c1);
+            blit_direct_lcd(g, bm, bgr, dst->x, dst->y, r0, r1, c0, c1);
             return;
         }
     }
@@ -354,10 +357,10 @@ static void
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
+blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst, bool bgr) {
     int sw = wui_tk_ft_bitmap_width(bm), sh = wui_tk_ft_bitmap_height(bm);
     bool color = bm->pixel_mode == FT_PIXEL_MODE_BGRA;
-    bool is_lcd = bm->pixel_mode == FT_PIXEL_MODE_LCD;
+    bool is_lcd = bm->pixel_mode == FT_PIXEL_MODE_LCD || bm->pixel_mode == FT_PIXEL_MODE_LCD_V;
 
     if (is_lcd && !g->has_subpx_ink) {
         wui_tk_glyph_subpx_plane(g);
@@ -388,12 +391,12 @@ blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
             } else if (is_lcd && g->has_subpx_ink && g->subpx) {
                 uint64_t sum_r = 0u, sum_g = 0u, sum_b = 0u, count = 0u;
                 for (unsigned yy = sy; yy < sy_end; yy++) {
-                    const uint8_t *row = ft_bitmap_row(bm, yy);
+                    const struct ft_lcd_row row = ft_lcd_row_at(bm, yy, bgr);
                     for (unsigned xx = sx; xx < sx_end; xx++) {
-                        const uint8_t *p = row + (size_t)xx * 3u;
-                        sum_r += p[0];
-                        sum_g += p[1];
-                        sum_b += p[2];
+                        size_t i = (size_t)xx * row.step;
+                        sum_r += row.r[i];
+                        sum_g += row.g[i];
+                        sum_b += row.b[i];
                         count++;
                     }
                 }
@@ -429,15 +432,15 @@ blit_scaled(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
     }
 }
 
-void wui_tk_ft_blit_bitmap(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst) {
+void wui_tk_ft_blit_bitmap(wui_tk_glyph *g, const FT_Bitmap *bm, const wui_tk_font_box *dst, bool bgr) {
     int w = wui_tk_ft_bitmap_width(bm);
     int h = wui_tk_ft_bitmap_height(bm);
     if (dst->w <= 0 || dst->h <= 0 || w <= 0 || h <= 0) {
         return;
     }
     if (WUI_TK_EXPECT(dst->w == w && dst->h == h, 1)) {
-        blit_direct(g, bm, dst);
+        blit_direct(g, bm, dst, bgr);
     } else {
-        blit_scaled(g, bm, dst);
+        blit_scaled(g, bm, dst, bgr);
     }
 }
