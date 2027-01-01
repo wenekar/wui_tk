@@ -1,4 +1,10 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "../common/temp_path.h"
 #include "../font/fc_pin.h"
+#include "base/spi/session.h"
 #include "font/internal/cell_resolver.h"
 #include "render/cpu/blend.h"
 #include "render/cpu/cell_cache.h"
@@ -10,8 +16,10 @@
 #include "scene/spi/shape_math.h"
 #include "wui_tk/font.h"
 #include "wui_tk/grid.h"
+#include "wui_tk/platform.h"
 #include "wui_tk/render.h"
 #include "wui_tk/scene.h"
+#include "wui_tk/session.h"
 #include "wui_tk/unicode.h"
 
 #include <assert.h>
@@ -494,6 +502,96 @@ static wui_tk_renderer *create_cpu_renderer(int threads) {
     });
     assert(r != NULL);
     return r;
+}
+
+static void test_render_session(void) {
+    wui_tk_renderer *r = create_cpu_renderer(WUI_TK_RENDER_NONE);
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session);
+    assert(wui_tk_session_start(session, 0u) == WUI_TK_OK);
+    struct grid_fb gfb;
+    grid_fb_init(&gfb, 16, 16);
+    const wui_tk_damage unchanged = {0};
+    const wui_tk_grid_frame frame = {
+        .ui_damage = &unchanged, .base = 0xff204060u, .cpu_only = true,
+    };
+    assert(wui_tk_session_frame_begin(session, 1u, 1u, 0u));
+    wui_tk_grid_result result = wui_tk_renderer_draw_grid(r, &gfb.fb, &frame);
+    assert(!wui_tk_damage_is_empty(&result.damage));
+    wui_tk_session_frame_end(session, true);
+
+    assert(wui_tk_session_frame_begin(session, 1u, 2u, 0u));
+    gfb.fb.fresh = false;
+    result = wui_tk_renderer_draw_grid(r, &gfb.fb, &frame);
+    assert(wui_tk_damage_is_empty(&result.damage));
+    wui_tk_session_frame_end(session, false);
+
+    assert(wui_tk_session_frame_begin(session, 1u, 3u, 0u));
+    wui_tk_framebuffer missing = { .size = {16, 16} };
+    result = wui_tk_renderer_draw_grid(r, &missing, &frame);
+    assert(wui_tk_damage_is_all(&result.damage));
+    wui_tk_session_frame_end(session, false);
+
+    assert(wui_tk_session_frame_begin(session, 1u, 4u, 0u));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, 16, 16)) == WUI_TK_OK);
+    assert(wui_tk_renderer_render_xrgb(
+        r, &scene, gfb.fb.pixels, 16, 16, 16, (wui_tk_rect2i){0},
+        wui_tk_rgb(10, 20, 30), 1.0f, 0u) == WUI_TK_OK);
+    uint8_t rgba[16 * 16 * 4];
+    assert(wui_tk_renderer_render_offscreen(
+        r, &scene, 16, 16, 1.0f, wui_tk_rgb(10, 20, 30), 0u, rgba, sizeof(rgba)) == WUI_TK_OK);
+    assert(rgba[0] == 10 && rgba[1] == 20 && rgba[2] == 30 && rgba[3] == 255);
+    wui_tk_session_frame_end(session, true);
+
+    assert(wui_tk_session_frame_begin(session, 1u, 5u, 0u));
+    wui_tk_render_scene_cpu_clipped(
+        &scene, g_test_fonts, NULL, gfb.fb.pixels, 16, 16, 16, wui_tk_rect2i_make(20, 20, 4, 4));
+    wui_tk_session_frame_end(session, false);
+    wui_tk_scene_destroy(&scene);
+
+    /* A drawable requests GPU rendering, but this renderer has GPU support disabled. */
+    assert(wui_tk_session_frame_begin(session, 1u, 6u, 0u));
+    wui_tk_gpu_target_desc drawable = {0};
+    gfb.fb.drawable = &drawable;
+    wui_tk_grid_frame fallback = frame;
+    fallback.cpu_only = false;
+    fallback.repaint = true;
+    result = wui_tk_renderer_draw_grid(r, &gfb.fb, &fallback);
+    assert(!result.presented && !wui_tk_damage_is_empty(&result.damage));
+    assert(gfb.fb.pixels[0] == frame.base);
+    wui_tk_session_frame_end(session, true);
+
+    wui_tk_session_stop(session);
+    grid_fb_destroy(&gfb);
+    wui_tk_renderer_destroy(r);
+
+    char dir[PATH_MAX], path[PATH_MAX + 32];
+    assert(wui_tk_test_temp_dir(dir, sizeof(dir), "wui-render-session-XXXXXX"));
+    int n = snprintf(path, sizeof(path), "%s/session.json", dir);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    assert(wui_tk_session_save(session, path) == WUI_TK_OK);
+    wui_tk_session_destroy(session);
+    char *json = wui_tk_file_read(path, "render session");
+    assert(json);
+    assert(strstr(json, "\"name\":\"Render grid\""));
+    assert(strstr(json, "\"name\":\"Render XRGB\""));
+    assert(strstr(json, "\"name\":\"Render offscreen\""));
+    assert(strstr(json, "\"name\":\"Render clipped scene\""));
+    assert(strstr(json, "\"renderer\":\"CPU\""));
+    assert(strstr(json, "\"renderer\":\"CPU fallback\""));
+    assert(strstr(json, "\"reason\":\"No damage\""));
+    assert(strstr(json, "\"reason\":\"No CPU pixels\""));
+    assert(strstr(json, "\"reason\":\"Empty clip\""));
+    assert(strstr(json, "\"cat\":\"skip\""));
+    assert(!strstr(json, "No frame submitted"));
+    free(json);
+    assert(remove(path) == 0);
+#ifdef _WIN32
+    assert(_rmdir(dir) == 0);
+#else
+    assert(rmdir(dir) == 0);
+#endif
 }
 
 /* Renders one grid row through the scalar raster into dst, clipped to
@@ -2461,6 +2559,7 @@ int main(void) {
     assert(wui_tk_cell_font_init(g_test_fonts));
     bool fc_pinned = wui_tk_test_fc_pin(g_test_fonts);
     assert(wui_tk_font_instance_default(g_test_fonts) != NULL);
+    test_render_session();
     test_blend_modes_and_blend_rect();
     test_blend_span_backgrounds();
     test_wavy_underline_pixels();

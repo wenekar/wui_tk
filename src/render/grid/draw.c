@@ -7,6 +7,7 @@
 
 #include "font/spi/cell.h"
 #include "render/internal/grid_walk.h"
+#include "render/internal/session.h"
 #include "scene/spi/text_run.h"
 #include "wui_tk/font.h"
 #include "wui_tk/gpu.h"
@@ -157,6 +158,16 @@ static wui_tk_grid_result result_all(wui_tk_vec2i canvas) {
         wui_tk_damage_add(&res.damage, wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas));
     }
     return res;
+}
+
+static wui_tk_grid_result grid_draw_failed(
+    wui_tk_grid_surface *surface, wui_tk_vec2i canvas,
+    struct wui_tk_grid_trace *trace, const char *reason) {
+    wui_tk_grid_surface_invalidate(surface);
+    if (trace) {
+        trace->skip_reason = reason;
+    }
+    return result_all(canvas);
 }
 
 static bool pixels_ensure(wui_tk_framebuffer *fb) {
@@ -1798,7 +1809,8 @@ static bool slot_update_incremental(
 static wui_tk_grid_result grid_draw_exec_slots(
     struct wui_tk_grid_renderer *gr, const wui_tk_cpu_image_source *images,
     wui_tk_framebuffer *fb,
-    struct grid_history *gh, const wui_tk_grid_frame *frame, uint64_t ufont_version) {
+    struct grid_history *gh, const wui_tk_grid_frame *frame, uint64_t ufont_version,
+    struct wui_tk_grid_trace *trace) {
     const wui_tk_vec2i canvas = fb->size;
     const int32_t stride = canvas.x;
     const wui_tk_rect2i canvas_rect = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
@@ -2052,6 +2064,9 @@ static wui_tk_grid_result grid_draw_exec_slots(
     }
     wui_tk_glyph_cache_flush_frame(gr->fonts);
     if (cb_ctx.failed) {
+        if (trace) {
+            trace->skip_reason = "Grid slot rasterization failed";
+        }
         if (gh) {
             wui_tk_grid_surface_invalidate(&gh->main);
             for (uint32_t i = 0u; i < gh->slot_cap; i++) {
@@ -2076,6 +2091,35 @@ static wui_tk_grid_result grid_draw_exec_slots(
 
 #endif /* WUI_TK_ENABLE_CPU_RENDER */
 
+static const char *grid_drop_reason(const wui_tk_grid_surface *surface) {
+#ifdef WUI_TK_ENABLE_VULKAN
+    return wui_tk_vk_grid_drop_reason(surface);
+#else
+    (void)surface;
+    return "GPU dropped frame";
+#endif
+}
+
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+static void present_cpu_grid(
+    wui_tk_renderer *r, wui_tk_grid_surface *surface, const wui_tk_framebuffer *fb,
+    wui_tk_grid_result *result, struct wui_tk_grid_trace *trace) {
+    if (!fb->drawable && !fb->acquire) {
+        return;
+    }
+    (void)wui_tk_renderer_start_gpu(r);
+    wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
+    wui_tk_gpu_grid_status status = wui_tk_gpu_present_pixels(gpu, surface, fb, &result->damage);
+    result->presented = status == WUI_TK_GPU_GRID_PRESENTED;
+    if (trace && status != WUI_TK_GPU_GRID_UNUSED) {
+        trace->renderer = wui_tk_render_backend(gpu, true);
+        if (status == WUI_TK_GPU_GRID_DROPPED && !trace->skip_reason) {
+            trace->skip_reason = grid_drop_reason(surface);
+        }
+    }
+}
+#endif
+
 static inline bool grid_font_eq(wui_tk_grid_font a, wui_tk_grid_font b) {
     bool same_pt = (a.size_pt == b.size_pt) || (a.size_pt <= 0 && b.size_pt <= 0);
     uint32_t sa = a.scale_120 ? a.scale_120 : 120u;
@@ -2086,11 +2130,15 @@ static inline bool grid_font_eq(wui_tk_grid_font a, wui_tk_grid_font b) {
 wui_tk_grid_result wui_tk_grid_draw_exec(
     wui_tk_renderer *r, struct wui_tk_grid_renderer *gr,
     const struct wui_tk_cpu_image_source *images,
-    wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame) {
+    wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame, struct wui_tk_grid_trace *trace) {
 #ifndef WUI_TK_ENABLE_CPU_RENDER
     (void)images;
 #endif
     if (!r || !gr || !fb || !frame) {
+        if (trace) {
+            trace->renderer = "None";
+            trace->skip_reason = "Invalid grid frame";
+        }
         return (wui_tk_grid_result){0};
     }
 
@@ -2101,9 +2149,14 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         s = &gr->scratch;
     }
     const bool gpu_first = (fb->drawable || fb->acquire) && !frame->cpu_only;
-    if (fb->size.x <= 0 || fb->size.y <= 0 || (!gpu_first && !pixels_ensure(fb))) {
-        wui_tk_grid_surface_invalidate(s);
-        return result_all(fb->size);
+    if (fb->size.x <= 0 || fb->size.y <= 0) {
+        if (trace) {
+            trace->renderer = "None";
+        }
+        return grid_draw_failed(s, fb->size, trace, "Empty framebuffer");
+    }
+    if (!gpu_first && !pixels_ensure(fb)) {
+        return grid_draw_failed(s, fb->size, trace, "No CPU pixels");
     }
     const wui_tk_vec2i canvas = fb->size;
     const int stride = canvas.x;
@@ -2154,7 +2207,12 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
             .grid_slots = frame->grid_slots,
             .grid_slot_count = frame->grid_slot_count,
         };
-        switch (wui_tk_gpu_draw_grid_frame(gpu, fb, s, &gf)) {
+        wui_tk_gpu_grid_status status = wui_tk_gpu_draw_grid_frame(gpu, fb, s, &gf);
+        if (trace) {
+            trace->renderer = status == WUI_TK_GPU_GRID_UNUSED
+                ? "CPU fallback" : wui_tk_render_backend(gpu, false);
+        }
+        switch (status) {
         case WUI_TK_GPU_GRID_PRESENTED: {
             wui_tk_grid_surface_invalidate(s);
             wui_tk_grid_result res = result_all(canvas);
@@ -2162,6 +2220,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
             return res;
         }
         case WUI_TK_GPU_GRID_DROPPED:
+            if (trace) {
+                trace->skip_reason = grid_drop_reason(s);
+            }
             return (wui_tk_grid_result){0};
         case WUI_TK_GPU_GRID_UNUSED:
             break;
@@ -2178,8 +2239,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         : (wui_tk_grid_surface_key){ .canvas = canvas, .base = frame->base };
 
     if (!frame_reserve(gr, rows) || !wui_tk_grid_surface_reserve(s, rows)) {
-        wui_tk_grid_surface_invalidate(s);
-        return result_all(canvas);
+        return grid_draw_failed(s, canvas, trace, "Grid allocation failed");
     }
     const wui_tk_scene *scene = frame->ui;
     bool scene_ok = scene && wui_tk_scene_is_valid(scene);
@@ -2233,12 +2293,10 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     wui_tk_grid_plan_frame(&in, &out);
 
 #ifndef WUI_TK_ENABLE_CPU_RENDER
-    wui_tk_grid_surface_invalidate(s);
-    return result_all(canvas);
+    return grid_draw_failed(s, canvas, trace, "CPU renderer unavailable");
 #else
     if (!pixels_ensure(fb) || !cpu_ensure(gr)) {
-        wui_tk_grid_surface_invalidate(s);
-        return result_all(canvas);
+        return grid_draw_failed(s, canvas, trace, fb->pixels ? "CPU renderer unavailable" : "No CPU pixels");
     }
     if (fb->restore_pixels) {
         /* A grid can scroll from the previous frame. A UI-only plan fills
@@ -2248,13 +2306,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         fb->restore_pixels(fb->acquire_pixels_ud, overwrite);
     }
     if (!has_grid && frame->grid_slots && frame->grid_slot_count > 0u && scene_draws) {
-        wui_tk_grid_result res = grid_draw_exec_slots(gr, images, fb, gh, frame, ufont_version);
-        if (fb->drawable || fb->acquire) {
-            (void)wui_tk_renderer_start_gpu(r);
-            wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
-            res.presented =
-                (wui_tk_gpu_present_pixels(gpu, s, fb, &res.damage) == WUI_TK_GPU_GRID_PRESENTED);
-        }
+        wui_tk_grid_result res = grid_draw_exec_slots(
+            gr, images, fb, gh, frame, ufont_version, trace);
+        present_cpu_grid(r, s, fb, &res, trace);
         return res;
     }
     uint32_t *px = fb->pixels;
@@ -2409,8 +2463,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
             }
             wui_tk_cell_cache_publish(gr->cache, klass, gr->cache_workers, n_cache);
             wui_tk_glyph_cache_flush_frame(gr->fonts);
-            wui_tk_grid_surface_invalidate(s);
-            return result_all(canvas);
+            return grid_draw_failed(s, canvas, trace, "Grid rasterization failed");
         }
         if (sample_paint) {
             int active_workers = n_jobs < gr->n_workers ? n_jobs : gr->n_workers;
@@ -2482,12 +2535,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
         res.damage.rects[0] = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
         res.damage.count = 1;
     }
-    if (fb->drawable || fb->acquire) {
-        (void)wui_tk_renderer_start_gpu(r);
-        wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(r);
-        res.presented =
-            (wui_tk_gpu_present_pixels(gpu, s, fb, &res.damage) == WUI_TK_GPU_GRID_PRESENTED);
-    }
+    present_cpu_grid(r, s, fb, &res, trace);
     return res;
 #endif /* WUI_TK_ENABLE_CPU_RENDER */
 }

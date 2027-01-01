@@ -10,6 +10,7 @@
 #include "render/cpu/blend.h"
 #include "render/cpu/image_source.h"
 #include "render/internal/ink.h"
+#include "render/internal/session.h"
 #include "render/internal/wave.h"
 #include "render/gpu/grid_build.h"
 #include "render/internal/instance_image.h"
@@ -2192,12 +2193,14 @@ wui_tk_status wui_tk_render_scene_cpu(
     wui_tk_color clear,
     float dpr,
     uint32_t frame_time_ms) {
-    return wui_tk_render_scene_cpu_images(
+    struct wui_tk_render_span span = wui_tk_render_begin();
+    wui_tk_status status = wui_tk_render_scene_cpu_images(
         scene, NULL, atlas, NULL, out_xrgb, width, height, stride_pixels,
         paint_clip, clear, dpr, frame_time_ms);
+    return wui_tk_render_end(span, "Render XRGB", NULL, status);
 }
 
-static void render_scene_cpu_clipped_images(
+static const char *render_scene_cpu_clipped_images(
     const wui_tk_scene *scene,
     wui_tk_font_session *fonts,
     const wui_tk_grid_font *ui_font,
@@ -4887,7 +4890,7 @@ static void px_rclips_apply_mask(
     }
 }
 
-static void render_scene_cpu_clipped_images(
+static const char *render_scene_cpu_clipped_images(
     const wui_tk_scene *scene,
     wui_tk_font_session *fonts,
     const wui_tk_grid_font *ui_font,
@@ -4902,14 +4905,14 @@ static void render_scene_cpu_clipped_images(
     void *grid_slot_user) {
     if (!out_xrgb || !wui_tk_scene_is_valid(scene) ||
         width <= 0 || height <= 0 || stride_pixels < width) {
-        return;
+        return "Invalid CPU scene or target";
     }
     wui_tk_rect2i full = wui_tk_rect2i_make(0, 0, width, height);
     wui_tk_rect2i active = wui_tk_rect2i_is_empty(clip)
         ? full
         : wui_tk_rect2i_intersect(clip, full);
     if (wui_tk_rect2i_is_empty(active)) {
-        return;
+        return "Empty clip";
     }
 
     wui_tk_font_instance *fi = NULL;
@@ -5276,6 +5279,7 @@ static void render_scene_cpu_clipped_images(
     if (stack != inline_stack) {
         free(stack);
     }
+    return NULL;
 }
 
 void wui_tk_render_scene_cpu_clipped_ex(
@@ -5305,9 +5309,13 @@ void wui_tk_render_scene_cpu_clipped(
     int32_t height,
     int32_t stride_pixels,
     wui_tk_rect2i clip) {
-    render_scene_cpu_clipped_images(
+    struct wui_tk_render_span span = wui_tk_render_begin();
+    const char *reason = render_scene_cpu_clipped_images(
         scene, fonts, ui_font, NULL, out_xrgb, width, height, stride_pixels, clip,
         0u, NULL, NULL);
+    if (span.session) {
+        wui_tk_session_render(span.session, "Render clipped scene", span.start_ns, "CPU", reason);
+    }
 }
 
 wui_tk_status wui_tk_render_scene_cpu_rgba8(
@@ -5321,9 +5329,11 @@ wui_tk_status wui_tk_render_scene_cpu_rgba8(
     wui_tk_color clear,
     float dpr,
     uint32_t frame_time_ms) {
-    return wui_tk_render_scene_cpu_rgba8_images(
+    struct wui_tk_render_span span = wui_tk_render_begin();
+    wui_tk_status status = wui_tk_render_scene_cpu_rgba8_images(
         scene, NULL, atlas, NULL, out_rgba8, width, height, stride_bytes,
         paint_clip, clear, dpr, frame_time_ms);
+    return wui_tk_render_end(span, "Render RGBA", NULL, status);
 }
 
 wui_tk_status wui_tk_render_scene_cpu_rgba8_images(

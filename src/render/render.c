@@ -8,6 +8,7 @@
 #include "render/internal/gpu_atlas.h"
 #include "render/internal/gpu_external.h"
 #include "render/internal/gpu_image_resolve.h"
+#include "render/internal/session.h"
 #ifdef WUI_TK_ENABLE_CPU_RENDER
 #include "render/cpu/image_source.h"
 #include "render/cpu/isa.h"
@@ -548,19 +549,35 @@ wui_tk_status wui_tk_renderer_render_xrgb(
     wui_tk_color clear,
     float dpr,
     uint32_t frame_time_ms) {
+    struct wui_tk_render_span span = wui_tk_render_begin();
     if (!r || !scene || !out_xrgb || width <= 0 || height <= 0 || stride_pixels < width) {
-        return WUI_TK_ERR_INVALID_ARG;
+        return wui_tk_render_end(span, "Render XRGB", NULL, WUI_TK_ERR_INVALID_ARG);
     }
     wui_tk_glyph_atlas_view scratch;
     wui_tk_cpu_image_source images = { .lookup = renderer_image_lookup, .user = r };
-    return wui_tk_render_scene_cpu_images(
+    wui_tk_status status = wui_tk_render_scene_cpu_images(
         scene, r->fonts, cpu_atlas(r, &scratch), &images,
         out_xrgb, width, height, stride_pixels,
         paint_clip, clear, dpr, frame_time_ms);
+    return wui_tk_render_end(span, "Render XRGB", NULL, status);
 }
 #endif
 
-wui_tk_status wui_tk_renderer_render_offscreen(
+static wui_tk_status renderer_prepare_gpu(wui_tk_renderer *r) {
+    if (!r || !r->gpu) {
+        return WUI_TK_ERR_UNSUPPORTED;
+    }
+    if (r->atlas_from_font) {
+        wui_tk_status st = wui_tk_renderer_sync_font_atlas(r);
+        if (st != WUI_TK_OK) {
+            return st;
+        }
+    }
+    renderer_images_sync_gpu(r);
+    return WUI_TK_OK;
+}
+
+static wui_tk_status render_offscreen(
     wui_tk_renderer *r, const wui_tk_scene *scene,
     uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
     uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes) {
@@ -568,13 +585,10 @@ wui_tk_status wui_tk_renderer_render_offscreen(
         return WUI_TK_ERR_INVALID_ARG;
     }
     if (r->gpu) {
-        if (r->atlas_from_font) {
-            wui_tk_status st = wui_tk_renderer_sync_font_atlas(r);
-            if (st != WUI_TK_OK) {
-                return st;
-            }
+        wui_tk_status status = renderer_prepare_gpu(r);
+        if (status != WUI_TK_OK) {
+            return status;
         }
-        renderer_images_sync_gpu(r);
         return wui_tk_gpu_render_offscreen_at(
             r->gpu, scene, width, height, dpr, clear, frame_time_ms, out_rgba8, out_bytes);
     }
@@ -604,20 +618,25 @@ wui_tk_status wui_tk_renderer_render_offscreen(
 #endif
 }
 
+wui_tk_status wui_tk_renderer_render_offscreen(
+    wui_tk_renderer *r, const wui_tk_scene *scene,
+    uint32_t width, uint32_t height, float dpr, wui_tk_color clear,
+    uint32_t frame_time_ms, uint8_t *out_rgba8, size_t out_bytes) {
+    struct wui_tk_render_span span = wui_tk_render_begin();
+    wui_tk_status status = render_offscreen(
+        r, scene, width, height, dpr, clear, frame_time_ms, out_rgba8, out_bytes);
+    return wui_tk_render_end(span, "Render offscreen", r ? r->gpu : NULL, status);
+}
+
 wui_tk_status wui_tk_renderer_present_target(
     wui_tk_renderer *r, wui_tk_gpu_target *target,
     const wui_tk_scene *scene, float dpr, wui_tk_color clear, uint32_t frame_time_ms) {
-    if (!r || !r->gpu) {
-        return WUI_TK_ERR_UNSUPPORTED;
+    struct wui_tk_render_span span = wui_tk_render_begin();
+    wui_tk_status status = renderer_prepare_gpu(r);
+    if (status == WUI_TK_OK) {
+        status = wui_tk_gpu_target_present(target, scene, dpr, clear, frame_time_ms);
     }
-    if (r->atlas_from_font) {
-        wui_tk_status st = wui_tk_renderer_sync_font_atlas(r);
-        if (st != WUI_TK_OK) {
-            return st;
-        }
-    }
-    renderer_images_sync_gpu(r);
-    return wui_tk_gpu_target_present(target, scene, dpr, clear, frame_time_ms);
+    return wui_tk_render_end(span, "Render target", r ? r->gpu : NULL, status);
 }
 
 wui_tk_status wui_tk_renderer_capture_target(
@@ -630,18 +649,13 @@ wui_tk_status wui_tk_renderer_capture_target(
     if (out_height) {
         *out_height = 0u;
     }
-    if (!r || !r->gpu) {
-        return WUI_TK_ERR_UNSUPPORTED;
+    struct wui_tk_render_span span = wui_tk_render_begin();
+    wui_tk_status status = renderer_prepare_gpu(r);
+    if (status == WUI_TK_OK) {
+        status = wui_tk_gpu_target_capture(
+            target, scene, dpr, clear, frame_time_ms, out_rgba8, out_bytes, out_width, out_height);
     }
-    if (r->atlas_from_font) {
-        wui_tk_status st = wui_tk_renderer_sync_font_atlas(r);
-        if (st != WUI_TK_OK) {
-            return st;
-        }
-    }
-    renderer_images_sync_gpu(r);
-    return wui_tk_gpu_target_capture(
-        target, scene, dpr, clear, frame_time_ms, out_rgba8, out_bytes, out_width, out_height);
+    return wui_tk_render_end(span, "Capture target", r ? r->gpu : NULL, status);
 }
 
 void wui_tk_framebuffer_history_release(wui_tk_framebuffer_history *h) {
@@ -674,6 +688,7 @@ static struct wui_tk_grid_renderer *grid_renderer_ensure(wui_tk_renderer *r) {
 
 wui_tk_grid_result wui_tk_renderer_draw_grid(
     wui_tk_renderer *r, wui_tk_framebuffer *fb, const wui_tk_grid_frame *frame) {
+    struct wui_tk_render_span span = wui_tk_render_begin();
     struct wui_tk_grid_renderer *gr = grid_renderer_ensure(r);
     if (!gr) {
         wui_tk_grid_result res = {0};
@@ -682,14 +697,29 @@ wui_tk_grid_result wui_tk_renderer_draw_grid(
             wui_tk_damage_add(
                 &res.damage, wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), fb->size));
         }
+        if (span.session) {
+            wui_tk_session_render(span.session, "Render grid", span.start_ns, "None",
+                                  r ? "Grid allocation failed" : "Invalid renderer");
+        }
         return res;
     }
 #ifdef WUI_TK_ENABLE_CPU_RENDER
-    wui_tk_cpu_image_source images = { .lookup = renderer_image_lookup, .user = r };
-    return wui_tk_grid_draw_exec(r, gr, &images, fb, frame);
+    wui_tk_cpu_image_source source = { .lookup = renderer_image_lookup, .user = r };
+    const wui_tk_cpu_image_source *images = &source;
 #else
-    return wui_tk_grid_draw_exec(r, gr, NULL, fb, frame);
+    const struct wui_tk_cpu_image_source *images = NULL;
 #endif
+    if (!span.session) {
+        return wui_tk_grid_draw_exec(r, gr, images, fb, frame, NULL);
+    }
+    struct wui_tk_grid_trace trace = { .renderer = "CPU" };
+    wui_tk_grid_result result = wui_tk_grid_draw_exec(r, gr, images, fb, frame, &trace);
+    if (!result.presented && !trace.skip_reason && wui_tk_damage_is_empty(&result.damage)) {
+        trace.skip_reason = "No damage";
+    }
+    wui_tk_session_render(span.session, "Render grid", span.start_ns,
+                          trace.renderer, trace.skip_reason);
+    return result;
 }
 
 bool wui_tk_renderer_cursor_band(

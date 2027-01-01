@@ -20,6 +20,7 @@
 #include "wui_tk/host_spi.h"
 #include "wui_tk/scene.h"
 #ifdef WUI_TK_ENABLE_CELL_GRID
+#include "render/internal/grid_draw.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/grid.h"
 #endif
@@ -756,6 +757,8 @@ static void grid_pre_submit_drop(struct grid_case *gc, enum grid_kind kind, wui_
     }
     pump(0);
     assert(st == WUI_TK_GPU_GRID_DROPPED);
+    assert(strcmp(wui_tk_vk_grid_drop_reason(&gc->surface),
+                  fail_submit ? "GPU submission failed" : "Command buffer unavailable") == 0);
     assert(seen.presents == presents);
     assert(seen.swapchains == swapchains);
     if (gc->ctx->maint1) {
@@ -898,6 +901,7 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface,
         bool expect_rebuild = !ctx->maint1 || !is_enqueue_failure(REJECTED_AFTER_SUBMIT[i]);
         inject.present = REJECTED_AFTER_SUBMIT[i];
         assert(grid_present(&gc, GRID_FRAME, resized, NULL) == WUI_TK_GPU_GRID_DROPPED);
+        assert(strcmp(wui_tk_vk_grid_drop_reason(&gc.surface), "Presentation rejected") == 0);
         assert(seen.copied_texels == IMAGE_W * IMAGE_H);
         swapchains = seen.swapchains;
         wui_tk_gpu_grid_status st = grid_present(&gc, GRID_FRAME, resized, NULL);
@@ -930,6 +934,7 @@ static void grid_cases(wui_tk_gpu_context *ctx, VkSurfaceKHR vk_surface,
         bool expect_rebuild = !ctx->maint1 || !is_enqueue_failure(REJECTED_AFTER_SUBMIT[i]);
         inject.present = REJECTED_AFTER_SUBMIT[i];
         assert(grid_present(&gc, GRID_PIXELS, resized, &damage) == WUI_TK_GPU_GRID_DROPPED);
+        assert(strcmp(wui_tk_vk_grid_drop_reason(&gc.surface), "Presentation rejected") == 0);
         assert(seen.copied_texels == 64u);
         swapchains = seen.swapchains;
         if (grid_present(&gc, GRID_PIXELS, resized, &damage) != WUI_TK_GPU_GRID_PRESENTED ||

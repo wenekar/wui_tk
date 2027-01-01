@@ -4,6 +4,7 @@
 
 #include "render/gpu/grid_build.h"
 #include "render/gpu/vulkan/vulkan_grid_shaders_spv.h"
+#include "render/internal/grid_draw.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/geom.h"
 #include "wui_tk/gpu.h"
@@ -122,6 +123,7 @@ struct grid_image_damage {
 struct wui_tk_vk_grid_surface {
     wui_tk_gpu_context *ctx;
     wui_tk_gpu_target *target;
+    const char *drop_reason;
     struct grid_image_damage damage;
     struct wui_tk_vk_grid_texture pixels;
     wui_tk_vec2i request_size;
@@ -906,6 +908,16 @@ void wui_tk_vk_grid_last_stats(const wui_tk_gpu_context *ctx, wui_tk_vk_grid_sta
 }
 
 #ifdef WUI_TK_ENABLE_CELL_GRID
+static wui_tk_gpu_grid_status grid_drop(struct wui_tk_vk_grid_surface *gs, const char *reason) {
+    gs->drop_reason = reason;
+    return WUI_TK_GPU_GRID_DROPPED;
+}
+
+const char *wui_tk_vk_grid_drop_reason(const wui_tk_grid_surface *surface) {
+    const struct wui_tk_vk_grid_surface *gs = surface->gpu;
+    return gs && gs->drop_reason ? gs->drop_reason : "GPU dropped frame";
+}
+
 void wui_tk_gpu_grid_surface_free(void *gpu_state) {
     struct wui_tk_vk_grid_surface *gs = (struct wui_tk_vk_grid_surface *)gpu_state;
     if (!gs) {
@@ -2219,7 +2231,7 @@ static wui_tk_gpu_grid_status draw_built(
         !grid_image_acquire(ctx, g, gs, fb, td, wait_ns, observed_completed, img)) {
         wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, "Swapchain image unavailable");
     }
     const struct wui_tk_vk_grid_pipe_set *pset =
         pipelines_ensure(ctx, g, gs->target->sc.surface_format.format);
@@ -2227,20 +2239,20 @@ static wui_tk_gpu_grid_status draw_built(
     if (!pset || !frame_begin(ctx, slot)) {
         wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, pset ? "Command buffer unavailable" : "Pipeline unavailable");
     }
     if (g->build.n_gpu_images > 0 && !wui_tk_vk_flush_image_uploads(ctx, slot, slot->cmd)) {
         (void)ctx->vk.EndCommandBuffer(slot->cmd);
         wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, "Image upload failed");
     }
     if (!uploads_record(ctx, g, slot->cmd, slot_idx)) {
         (void)ctx->vk.EndCommandBuffer(slot->cmd);
         wui_tk_vk_wait_list_release(&extra_waits);
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, "Atlas upload failed");
     }
 
     VkClearColorValue clear = {0};
@@ -2270,12 +2282,12 @@ static wui_tk_gpu_grid_status draw_built(
     if (submit == SUBMIT_FAILED) {
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, "GPU submission failed");
     }
     wui_tk_vk_commit_image_uploads(ctx);
     *out_submitted = true;
     if (submit != SUBMIT_PRESENTED) {
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, "Presentation rejected");
     }
     wui_tk_damage_reset(&gs->damage.pending[img->index]);
     wui_tk_damage_reset(&gs->damage.unshown);
@@ -2300,7 +2312,7 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     uint32_t slot_idx = 0u;
     uint64_t completed = 0u;
     if (!slot_acquire(ctx, g, resizing ? GRID_RESIZE_WAIT_NS : 0u, &slot_idx, &completed)) {
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, "No GPU frame slot");
     }
     wui_tk_gpu_collect_retirements(ctx);
     /* A partial redraw needs the image before the build, because the damage depends on the frame
@@ -2312,7 +2324,7 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
     if (!resizing && gs->damage.chain != 0u && !wui_tk_damage_is_all(&gs->damage.unshown)) {
         if (!grid_image_acquire(ctx, g, gs, fb, frame_drawable_desc(fb), wait_ns,
                                 &completed, &img)) {
-            return WUI_TK_GPU_GRID_DROPPED;
+            return grid_drop(gs, "Swapchain image unavailable");
         }
         region = image_damage_region(gs, img.index, fb->size, &storage);
     }
@@ -2539,18 +2551,18 @@ wui_tk_status wui_tk_gpu_grid_redraw_offscreen(
                   : WUI_TK_ERR_INVALID_ARG;
 }
 
-static bool present_pixels(
+static wui_tk_gpu_grid_status present_pixels(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     struct wui_tk_vk_grid_surface *gs, uint32_t slot_idx, uint64_t *observed_completed,
     const wui_tk_framebuffer *fb, const wui_tk_damage *damage, uint64_t wait_ns) {
     const wui_tk_gpu_target_desc *td = frame_drawable_desc(fb);
     if (!grid_target_prepare(ctx, g, gs, td, fb->size, fb->transaction)) {
-        return false;
+        return grid_drop(gs, "GPU target unavailable");
     }
     const struct wui_tk_vk_grid_pipe_set *pset =
         pipelines_ensure(ctx, g, gs->target->sc.surface_format.format);
     if (!pset) {
-        return false;
+        return grid_drop(gs, "Pipeline unavailable");
     }
 
     bool whole = !gs->pixels.image || !wui_tk_vec2i_eq(gs->pixels.size, fb->size) ||
@@ -2569,7 +2581,7 @@ static bool present_pixels(
             ctx, &g->grid_instances[slot_idx], sizeof(quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
         (bytes && !wui_tk_vk_buffer_ensure(
             ctx, &g->grid_uploads[slot_idx], bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))) {
-        return false;
+        return grid_drop(gs, "Pixel upload allocation failed");
     }
     memcpy(g->grid_instances[slot_idx].mapped, &quad, sizeof(quad));
     if (bytes) {
@@ -2580,12 +2592,12 @@ static bool present_pixels(
     uint32_t acq_idx = 0u;
     if (!grid_swapchain_acquire(ctx, g, gs, fb->size, td->allow_tearing, fb->transaction,
                                 wait_ns, observed_completed, &image_index, &acq_idx)) {
-        return false;
+        return grid_drop(gs, "Swapchain image unavailable");
     }
     wui_tk_vk_frame_slot *slot = &ctx->slots[slot_idx];
     if (!frame_begin(ctx, slot)) {
         wui_tk_vk_abandon_image(gs->target, image_index, acq_idx, 0u);
-        return false;
+        return grid_drop(gs, "Command buffer unavailable");
     }
 
     VkCommandBuffer cmd = slot->cmd;
@@ -2617,7 +2629,7 @@ static bool present_pixels(
         (void)ctx->vk.EndCommandBuffer(cmd);
         gs->pixels.layout = prev_layout;
         wui_tk_vk_abandon_image(gs->target, image_index, acq_idx, 0u);
-        return false;
+        return grid_drop(gs, "Pixel upload failed");
     }
 
     pass_begin(ctx, g, cmd, gs->target, image_index, fb->size, NULL, NULL);
@@ -2638,9 +2650,10 @@ static bool present_pixels(
         NULL, 0u, NULL, td->allow_tearing, fb->transaction, td->present);
     if (submit == SUBMIT_FAILED) {
         gs->pixels.layout = prev_layout;
-        return false;
+        return grid_drop(gs, "GPU submission failed");
     }
-    return submit == SUBMIT_PRESENTED;
+    return submit == SUBMIT_PRESENTED ? WUI_TK_GPU_GRID_PRESENTED
+                                      : grid_drop(gs, "Presentation rejected");
 }
 
 wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
@@ -2661,14 +2674,12 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     uint32_t slot_idx = 0u;
     uint64_t completed = 0u;
     if (!slot_acquire(ctx, g, resizing ? GRID_RESIZE_WAIT_NS : 0u, &slot_idx, &completed)) {
-        return WUI_TK_GPU_GRID_DROPPED;
+        return grid_drop(gs, "No GPU frame slot");
     }
     wui_tk_gpu_collect_retirements(ctx);
     return present_pixels(
         ctx, g, gs, slot_idx, &completed, fb, damage,
-        resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS)
-        ? WUI_TK_GPU_GRID_PRESENTED
-        : WUI_TK_GPU_GRID_DROPPED;
+        resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS);
 }
 
 #endif /* WUI_TK_ENABLE_CELL_GRID */
