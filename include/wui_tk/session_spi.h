@@ -47,7 +47,7 @@ typedef enum wui_tk_session_skip_reason {
 typedef struct wui_tk_session_input {
     struct wui_tk_session_input *outer;
     uint64_t start_ns;
-    bool requested;
+    uint32_t frame;
 } wui_tk_session_input;
 
 /* Zero-initialized storage per window. The host may check session and

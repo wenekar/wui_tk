@@ -72,6 +72,12 @@ static void test_feedback(void) {
     wui_tk_session_timing later = wui_tk_session_get_timing(s);
     assert(later.input_to_screen_ns == time.input_to_screen_ns);
     assert(later.present_screen_estimated && !later.input_screen_estimated);
+    const wui_tk_host_observer *o = wui_tk_session_observer(s);
+    uint64_t no_refresh = submit(&t, false);
+    o->on_presented(o->userdata, &(wui_tk_host_presentation){
+        .token = no_refresh, .presented_ns = wui_tk_time_now_ns(),
+    });
+    assert(!wui_tk_session_get_timing(s).refresh_ns);
     uint64_t estimated = submit(&t, true);
     report(s, estimated, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
     assert(wui_tk_session_get_timing(s).input_screen_estimated);
@@ -199,6 +205,12 @@ static void test_save(const char *path) {
     assert(wui_tk_session_input_begin(&b, &input));
     wui_tk_session_input_end(&b, &input, WUI_TK_SESSION_POINTER_MOVE);
     assert(!b.input_ns);
+    /* The frame can be canceled synchronously during input dispatch.
+     * Its input still belongs to the canceled frame. */
+    assert(wui_tk_session_input_begin(&b, &input));
+    wui_tk_session_note_redraw(&b);
+    wui_tk_session_defer(&b, WUI_TK_SESSION_SUSPENDED, false);
+    wui_tk_session_input_end(&b, &input, WUI_TK_SESSION_KEY_PRESS);
     uint64_t token = submit(&a, true);
     report(s, token, wui_tk_time_now_ns(), WUI_TK_HOST_PRESENT_ESTIMATED, false);
     uint64_t planned_start = wui_tk_time_now_ns();
@@ -243,6 +255,9 @@ static void test_save(const char *path) {
     assert(strstr(buf, "\"estimated\":true") && strstr(buf, "Draw \\\"grid\\\""));
     assert(strstr(buf, "\"reason\":\"No damage\"") && strstr(buf, "No redraw requested"));
     assert(strstr(buf, "\"window\":1,\"frame\":1") && strstr(buf, "\"window\":2,\"frame\":1"));
+    const char *key = strstr(buf, "\"name\":\"Key press\"");
+    const char *id = key ? strstr(key, "\"window\":2,\"frame\":1") : NULL;
+    assert(id && id < strchr(key, '\n'));
     assert(remove(path) == 0);
     assert(wui_tk_session_save(s, path) == WUI_TK_OK);
     f = fopen(path, "rb");

@@ -96,6 +96,7 @@ struct wui_tk_session {
     uint64_t last_input_token;
     uint64_t last_display_token;
     uint32_t refresh_ns;
+    uint32_t refresh_window;
     wui_tk_session_timing timing;
 };
 

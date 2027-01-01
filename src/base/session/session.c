@@ -155,7 +155,10 @@ void wui_tk_session_append_locked(wui_tk_session *s, struct session_event event)
 void wui_tk_session_stall_locked(wui_tk_session *s, struct session_id id, const char *name,
                                  uint64_t start_ns, uint64_t duration_ns, uint32_t refresh_ns,
                                  unsigned periods) {
-    uint32_t period = refresh_ns ? refresh_ns : s->refresh_ns;
+    uint32_t period = refresh_ns;
+    if (!period && id.window == s->refresh_window) {
+        period = s->refresh_ns;
+    }
     if (!period) {
         period = SESSION_DEFAULT_PERIOD_NS;
     }
@@ -190,8 +193,12 @@ bool wui_tk_session_input_begin(wui_tk_session_track *track, wui_tk_session_inpu
 void wui_tk_session_note_redraw(wui_tk_session_track *track) {
     wui_tk_session_input *input = track->dispatch;
     if (input) {
-        input->requested = true;
-        if (!in_scope(track->session, track->input_ns)) {
+        /* A nested handler can cancel or complete this frame before
+         * dispatch returns. Keep the ID of the original request. */
+        if (!input->frame) {
+            input->frame = track->frame + 1u;
+        }
+        if (!in_scope(track->session, track->input_ns) || input->start_ns < track->input_ns) {
             track->input_ns = input->start_ns;
             track->dispatch_end_ns = 0;
         }
@@ -212,16 +219,16 @@ void wui_tk_session_input_end(wui_tk_session_track *track, wui_tk_session_input 
     wui_tk_session *s = track->session;
     if (s->recording.running) {
         const char *name = (unsigned)kind < sizeof(names) / sizeof(*names) ? names[kind] : names[0];
-        struct session_id id = {track->window, input->requested ? track->frame + 1u : 0u};
+        struct session_id id = {track->window, input->frame};
         uint64_t end = wui_tk_time_now_ns();
         uint64_t duration_ns = end - input->start_ns;
-        if (input->requested && track->input_ns == input->start_ns) {
+        if (input->frame && track->input_ns == input->start_ns) {
             track->dispatch_end_ns = end;
         }
         wui_tk_mutex_lock(&s->lock);
         wui_tk_session_append_locked(s, (struct session_event){
             .category = SESSION_INPUT, .name = name, .id = id,
-            .reason = input->requested ? NULL : "No redraw requested",
+            .reason = input->frame ? NULL : "No redraw requested",
             .start_ns = input->start_ns, .duration_ns = duration_ns,
         });
         wui_tk_session_stall_locked(s, id, "Input dispatch", input->start_ns, duration_ns, 0, 1);
@@ -253,6 +260,7 @@ void wui_tk_session_defer(wui_tk_session_track *track, wui_tk_session_skip_reaso
     if (!resume) {
         ++track->frame;
         track->input_ns = 0;
+        track->dispatch_end_ns = 0;
     }
 }
 
