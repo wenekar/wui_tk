@@ -294,6 +294,7 @@ if has_yasl
         'host_registry',
         'host_veto',
         'observer',
+        'popup_close_live',
         'stats',
         'translate_event',
         'window_present',

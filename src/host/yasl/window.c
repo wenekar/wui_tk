@@ -1122,9 +1122,19 @@ void wui_tk_yasl_window_close(wui_tk_yasl_window *w)
         wui_tk_yasl_ui_closing(w);
     }
     wui_tk_yasl_window_present_stop(w);
-    wui_tk_yasl_window_native_remove(w, w->surface);
-    yasl_surface_destroy(w->surface);
-    w->surface = NULL;
+    /* A menu popup whose dispatch called this function stays open until that dispatch
+     * returns. YASL destroys popups with their parent, so leave both to window_destroy. */
+    bool popup_busy = false;
+    if (host && wui_tk_yasl_window_mounted(w) && wui_tk_yasl_ui_ptr(w)->menu_popup) {
+        for (int d = 0; d < WUI_TK_MENU_MAX_LEVELS; d++) {
+            popup_busy |= wui_tk_yasl_ui_ptr(w)->menu_popup[d].surface != NULL;
+        }
+    }
+    if (!popup_busy) {
+        wui_tk_yasl_window_native_remove(w, w->surface);
+        yasl_surface_destroy(w->surface);
+        w->surface = NULL;
+    }
     if (host) {
         /* Report empty after teardown so hooks.empty may safely reap or destroy the host. */
         wui_tk_yasl_host_report_empty(host, w);

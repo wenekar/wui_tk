@@ -1042,6 +1042,7 @@ if(WUI_TK_BUILD_TESTS)
                 host_registry
                 host_veto
                 observer
+                popup_close_live
                 stats
                 translate_event
                 window_present
@@ -1061,6 +1062,7 @@ if(WUI_TK_BUILD_TESTS)
                 wui_tk_apply_test_flags(wui_tk_test_yasl_${WUI_TK_YASL_TEST})
                 add_test(NAME wui_tk_yasl_${WUI_TK_YASL_TEST} COMMAND wui_tk_test_yasl_${WUI_TK_YASL_TEST})
             endforeach()
+            set_tests_properties(wui_tk_yasl_popup_close_live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
             if(WUI_TK_ENABLE_ACCESSIBILITY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 add_executable(wui_tk_test_yasl_accessibility tests/host_yasl/accessibility_test.c)
