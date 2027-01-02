@@ -84,7 +84,7 @@ static void test_queue(void)
     assert(input_queue_pop(&q, &out));
     assert(out.text.data && !out.text.len && out.text.data[0] == '\0');
     struct yasl_private_event in = {.surface = &surface, .type = YASL_PRIVATE_EVENT_TEXT,
-                                 .text = {"owned", 5}};
+                                 .text = {.data = "owned", .len = 5}};
     assert(input_queue_push(&q, &in));
     assert(input_queue_pop(&q, &out));
     const char *last = out.text.data;
@@ -99,7 +99,7 @@ static void test_queue(void)
     assert(out.surface == &surface);
     assert(input_queue_pop(&q, &out) && out.type == YASL_PRIVATE_EVENT_KEY);
     assert(!input_queue_pop(&q, &out));
-    in = (struct yasl_private_event){.type = YASL_PRIVATE_EVENT_PASTE, .text = {"pending", 7}};
+    in = (struct yasl_private_event){.type = YASL_PRIVATE_EVENT_PASTE, .text = {.data = "pending", .len = 7}};
     assert(input_queue_push(&q, &in));
     input_queue_clear(&q);
     input_queue_clear(&q);

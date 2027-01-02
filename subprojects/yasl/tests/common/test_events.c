@@ -37,7 +37,7 @@ static void test_order_and_lifetimes(void)
     assert(yasl_private_surface_userdata(&a) == &b);
     char text[] = "text";
     assert(input_queue_push(&a.input, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &a, .text = {text, 4}}));
+        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &a, .text = {.data = text, .len = 4}}));
     memset(text, 'x', 4);
     yasl_private_surface_notify_state(&b, YASL_PRIVATE_STATE_MAXIMIZED);
     yasl_private_surface_notify_configure(&a, (struct yasl_private_geometry){{640, 480}, 180});
@@ -62,7 +62,7 @@ static void test_order_and_lifetimes(void)
     }
     assert(!yasl_private_display_poll_event(&d, &ev));
     assert(input_queue_push(&a.input, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &a, .text = {"kept", 4}}));
+        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &a, .text = {.data = "kept", .len = 4}}));
     assert(yasl_private_display_poll_event(&d, &ev));
     const char *borrowed = ev.text.data;
     assert(input_queue_push(&a.input, &(struct yasl_private_event){.type = YASL_PRIVATE_EVENT_KEY, .surface = &a}));
@@ -93,7 +93,7 @@ static void test_failures(void)
     assert(!yasl_private_clipboard_request(&a, YASL_PRIVATE_CLIPBOARD) && errno == ENOTSUP);
     /* Queued native event allocation/validation failure must be observable. */
     assert(!yasl_private_events_push(&d, &a, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &a, .text = {"x", SIZE_MAX}}));
+        .type = YASL_PRIVATE_EVENT_TEXT, .surface = &a, .text = {.data = "x", .len = SIZE_MAX}}));
     assert(yasl_private_events_error(&d) == ENOMEM);
     teardown(&d, &a, &b);
 }
@@ -129,13 +129,13 @@ static void test_drop_and_edit_text_owned(void)
     struct input_queue standalone = {0};
     char drop[] = "drop", edit[] = "edit";
     assert(yasl_private_events_push(&d, &a, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_DROP, .surface = &a, .text = {drop, 4}}));
+        .type = YASL_PRIVATE_EVENT_DROP, .surface = &a, .text = {.data = drop, .len = 4}}));
     assert(yasl_private_events_push(&d, &a, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT_EDIT, .surface = &a, .text_edit = {edit, 4}}));
+        .type = YASL_PRIVATE_EVENT_TEXT_EDIT, .surface = &a, .text_edit = {.data = edit, .len = 4}}));
     assert(input_queue_push(&standalone, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_TEXT_EDIT, .text_edit = {edit, 4}}));
+        .type = YASL_PRIVATE_EVENT_TEXT_EDIT, .text_edit = {.data = edit, .len = 4}}));
     assert(input_queue_push(&standalone, &(struct yasl_private_event){
-        .type = YASL_PRIVATE_EVENT_DROP, .text = {drop, 4}}));
+        .type = YASL_PRIVATE_EVENT_DROP, .text = {.data = drop, .len = 4}}));
     memset(drop, 'x', 4);
     memset(edit, 'x', 4);
     struct yasl_private_event ev;

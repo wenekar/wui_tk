@@ -21,7 +21,7 @@ int main(void)
     for (int failure = 0; failure < 2; failure++) {
         struct input_queue q = {0};
         struct yasl_private_event in = {.surface = surface, .type = YASL_PRIVATE_EVENT_PASTE,
-                                     .text = {"payload", 7}}, out;
+                                     .text = {.data = "payload", .len = 7}}, out;
         /* Fail either payload allocation or the initial event-array allocation. */
         allocations = failure;
         assert(!input_queue_push(&q, &in));
