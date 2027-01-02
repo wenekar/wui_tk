@@ -1091,6 +1091,7 @@ void wui_tk_yasl_window_native_draw(
     }
     /* Re-lookup because compose callbacks may remove native surfaces or close popups. */
     n = native_find(w, s);
+    bool recovering = false;
     bool retry = n && !w->closed && n->frame_drawable && !n->frame_submitted && !w->suspended;
     if (n && is_main && !w->closed && n->gpu_layer) {
         if (n->frame_submitted) {
@@ -1099,13 +1100,16 @@ void wui_tk_yasl_window_native_draw(
                 window_settle_schedule(w);
             }
         } else if (w->gpu_loss != WUI_TK_GPU_LOSS_NONE) {
-            /* Another frame would fail the same way. */
+            /* The recovery timer replaces the normal redraw. Keep the input
+             * for the replacement frame only if this window can reattach. */
             retry = false;
             window_gpu_schedule(w);
+            recovering = w->gpu_timer && !w->suspended &&
+                (w->gpu_loss != WUI_TK_GPU_LOSS_DEVICE || w->acquire_device);
         }
     }
     if (session) {
-        if (retry) {
+        if (retry || recovering) {
             wui_tk_session_frame_retry(&w->timing);
         }
         wui_tk_session_frame_end(session, n && n->frame_submitted);

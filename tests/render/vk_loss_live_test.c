@@ -3,11 +3,16 @@
  * attach new surfaces for windows with a device provider. Returns 77 without a display or
  * a presentable Vulkan surface. */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #ifdef NDEBUG
 #  undef NDEBUG
 #endif
 
+#include "host/yasl/internal.h"
 #include "render/gpu/vulkan/internal.h"
+#include "../common/session_trace.h"
 #include "wui_tk/font.h"
 #include "wui_tk/gpu.h"
 #include "wui_tk/grid.h"
@@ -96,6 +101,7 @@ typedef struct loss_state {
     unsigned attached; /* Windows that took the device since the last injection. */
     bool delay_acquire;
     unsigned released;
+    unsigned requests;
     unsigned presented[N_WINDOWS];
 } loss_state;
 
@@ -154,7 +160,11 @@ static void expect_frames(struct yasl_loop *loop, loss_state *st, wui_tk_yasl_wi
     unsigned want[N_WINDOWS];
     for (int i = 0; i < N_WINDOWS; i++) {
         want[i] = st->presented[i] + 2u;
+        wui_tk_session_input input;
+        assert(wui_tk_session_input_begin(&windows[i]->timing, &input));
         wui_tk_yasl_window_redraw(windows[i]);
+        wui_tk_session_input_end(&windows[i]->timing, &input, WUI_TK_SESSION_KEY_PRESS);
+        ++st->requests;
     }
     uint64_t deadline = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(TIMEOUT_MS);
     for (int i = 0; i < N_WINDOWS; i++) {
@@ -225,6 +235,9 @@ int main(void) {
     wui_tk_yasl_host host;
     wui_tk_yasl_host_init(&host, loop, &CONFIG, &hooks);
     wui_tk_yasl_host_set_fonts(&host, fonts);
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session && wui_tk_session_start(session, 16384) == WUI_TK_OK);
+    wui_tk_yasl_host_set_observer(&host, wui_tk_session_observer(session));
 
     wui_tk_yasl_window *windows[N_WINDOWS] = {0};
     window_state states[N_WINDOWS];
@@ -294,6 +307,18 @@ int main(void) {
     }
 
     wui_tk_yasl_host_destroy(&host);
+    if (ready) {
+        /* Exactly one successful submission must account for each input,
+         * including a key press whose first frame lost the device. */
+        char *trace = read_session_trace(session);
+        unsigned submits = 0;
+        for (const char *p = trace; (p = strstr(p, "\"input_to_present_us\"")); ++p) {
+            ++submits;
+        }
+        assert(submits == st.requests);
+        free(trace);
+    }
+    wui_tk_session_destroy(session);
     wui_tk_renderer_destroy(retired);
     wui_tk_scene_destroy(&st.scene);
     wui_tk_renderer_destroy(st.renderer);
