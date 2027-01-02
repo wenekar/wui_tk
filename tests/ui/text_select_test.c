@@ -510,6 +510,34 @@ static void drag_selects_a_range_test(void) {
     destroy_fixture(&f);
 }
 
+/* A double click keeps the word as the smallest selection of the drag. An edit under the held
+ * button can make the text shorter than that word. */
+static void drag_after_edit_stays_in_text_test(void) {
+    for (int clicks = 2; clicks <= 3; clicks++) {
+        select_fixture f = {0};
+        wui_tk_input_init(&f.input);
+        assert(wui_tk_input_set_text(&f.input, "alpha bravo") == WUI_TK_OK);
+        init_fixture(&f, wui_tk_input_widget(&f.input), NULL);
+        wui_tk_vec2i end = { .x = 84, .y = 8 };
+        uint64_t now = 100u;
+        for (int i = 1; i < clicks; i++, now += 50u) {
+            click_at(&f, end, now);
+        }
+        assert(pointer_ev(&f, WUI_TK_POINTER_PRESS, end, now));
+        assert(!input_selected(&f.input).empty);
+        assert(wui_tk_input_set_text(&f.input, "ab") == WUI_TK_OK);
+        assert(pointer_ev(&f, WUI_TK_POINTER_MOTION, (wui_tk_vec2i){ .x = 2, .y = 8 }, now + 10u));
+
+        size_t lo = 0u, hi = 0u;
+        (void)wui_tk_input_selection(&f.input, &lo, &hi);
+        assert(lo <= hi && hi <= 2u && wui_tk_input_caret(&f.input) <= 2u);
+        wui_tk_ui_event text = wui_tk_ui_event_text("x", 1u, now + 20u);
+        assert(wui_tk_surface_dispatch(&f.surface, &text));
+        assert(strlen(wui_tk_input_text(&f.input)) <= 3u);
+        destroy_fixture(&f);
+    }
+}
+
 static uint32_t short_interval(void *userdata) {
     (void)userdata;
     return 100u;
@@ -550,6 +578,7 @@ int main(void) {
     timing_click_reset_guards_test();
     keyboard_reset_and_shift_click_test();
     drag_selects_a_range_test();
+    drag_after_edit_stays_in_text_test();
     click_interval_comes_from_the_surface_test();
     wui_tk_ui_shutdown();
     return 0;

@@ -210,6 +210,8 @@ bool wui_tk_text_select_drag(
     if (!sel->dragged || !sel->selects) {
         return false;
     }
+    sel->gesture_start = clamp_offset(text, len, sel->gesture_start);
+    sel->gesture_end = clamp_offset(text, len, sel->gesture_end);
     size_t at = offset <= len ? offset : len;
     if (sel->clicks >= 4u) {
         sel->anchor = 0u;
