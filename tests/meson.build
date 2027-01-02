@@ -600,6 +600,16 @@ if has_vulkan and has_yasl and system == 'linux'
     test('wui_tk_vk_pixel_capture_live', test_vk_pixel_capture_live, env: render_test_env, timeout: 60)
 
     if has_cell_grid
+        test_vk_loss_live = executable(
+            'wui_tk_test_vk_loss_live',
+            files('render/vk_loss_live_test.c'),
+            c_args: test_assert_args,
+            include_directories: src_inc,
+            dependencies: [wui_tk_render_dep, wui_tk_host_yasl_dep, yasl_dep, thread_dep] + vulkan_headers,
+            override_options: ['werror=true'],
+        )
+        test('wui_tk_vk_loss_live', test_vk_loss_live, env: render_test_env, timeout: 60)
+
         wayland_client_dep = dependency('wayland-client', required: false)
         if wayland_client_dep.found()
             test_vk_display_loss_live = executable(

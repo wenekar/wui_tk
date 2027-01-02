@@ -48,6 +48,7 @@ static struct wui_tk_yasl_native *native_find(
     wui_tk_yasl_window *w,
     const struct yasl_surface *s);
 static void stats_collect_presented(wui_tk_yasl_window *w);
+static void window_gpu_schedule(wui_tk_yasl_window *w);
 
 /* The data types that a window takes from external drops, best first. */
 static const char *const window_drop_types[] = {
@@ -363,6 +364,14 @@ bool wui_tk_yasl_window_defer_refresh(wui_tk_yasl_window *w)
 void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w)
 {
     wui_tk_yasl_window_frame_timer_stop(w);
+    if (w->gpu_timer) {
+        yasl_loop_del_timer(w->host->loop, w->gpu_timer);
+        w->gpu_timer = 0;
+    }
+    if (w->settle_timer) {
+        yasl_loop_del_timer(w->host->loop, w->settle_timer);
+        w->settle_timer = 0;
+    }
     wui_tk_yasl_window_plan_discard(w);
     wui_tk_yasl_present_flush(&w->present);
 }
@@ -408,6 +417,17 @@ static void native_release_gpu(
     }
 }
 
+static void window_gpu_detach(wui_tk_yasl_window *w)
+{
+    wui_tk_yasl_window_present_stop(w);
+    for (int i = 0; i < w->native_count; i++) {
+        struct wui_tk_yasl_native *n = &w->natives[i];
+        n->needs_draw = false;
+        n->repaint = true;
+        native_release_gpu(w, n, true);
+    }
+}
+
 void wui_tk_yasl_window_display_lost(wui_tk_yasl_window *w)
 {
     if (!w) {
@@ -416,13 +436,151 @@ void wui_tk_yasl_window_display_lost(wui_tk_yasl_window *w)
     w->display_lost = true;
     wui_tk_session_defer(&w->timing, WUI_TK_SESSION_DISPLAY_LOST, false);
     w->ui.cursor_surface = NULL;
-    wui_tk_yasl_window_present_stop(w);
+    window_gpu_detach(w);
+}
+
+/* Attaches every detached surface of w to the GPU that its owner supplies now.
+ * Returns false when a surface stays detached. */
+static bool window_gpu_attach(wui_tk_yasl_window *w)
+{
+    bool acquired = false;
     for (int i = 0; i < w->native_count; i++) {
         struct wui_tk_yasl_native *n = &w->natives[i];
-        n->needs_draw = false;
-        n->repaint = true;
-        native_release_gpu(w, n, true);
+        if (!n->surface || !n->gpu_detached) {
+            continue;
+        }
+        if (!acquired && w->acquire_device) {
+            const wui_tk_gpu_native_handles *device = w->acquire_device(w->device_ud);
+            if (!device) {
+                return false;
+            }
+            w->gpu_device = *device;
+            w->has_gpu_device = true;
+            /* The device works, so a surface that fails below needs no new one. */
+            w->gpu_loss = WUI_TK_GPU_LOSS_SURFACE;
+            acquired = true;
+        }
+        if (!w->has_gpu_device) {
+            return false;
+        }
+#if !defined(__APPLE__)
+        if (!yasl_has_feature(YASL_FEATURE_VULKAN)) {
+            return false;
+        }
+#endif
+        void *layer = wui_tk_yasl_gpu_attach(n->surface, &w->gpu_device);
+        if (!layer) {
+            return false;
+        }
+        n->gpu_layer = layer;
+        n->gpu_detached = false;
+        n->failing = false;
     }
+    w->gpu_loss = WUI_TK_GPU_LOSS_NONE;
+    return true;
+}
+
+static bool window_uses_device(
+    const wui_tk_yasl_window *w,
+    const wui_tk_gpu_native_handles *device)
+{
+    return device->vk_device && w->gpu_device.vk_device == device->vk_device &&
+           w->gpu_device.vk_instance == device->vk_instance;
+}
+
+/* Replaces the GPU surface of one window after a loss. A lost device takes
+ * every window that uses it along, because a context owns the Vulkan instance
+ * of its surfaces and must outlive them. */
+static uint64_t window_gpu_recover(void *userdata, uint64_t id, uint64_t interval_ns)
+{
+    (void)id;
+    (void)interval_ns;
+    wui_tk_yasl_window *w = userdata;
+    wui_tk_yasl_host *host = w->host;
+    w->gpu_timer = 0;
+    if (w->closed || w->display_lost) {
+        return 0;
+    }
+    const wui_tk_gpu_native_handles lost = w->gpu_device;
+    const bool device_lost = w->gpu_loss == WUI_TK_GPU_LOSS_DEVICE;
+    enum { DETACH, RELEASE, ATTACH, STEPS };
+    for (int step = 0; step < STEPS; step++) {
+        for (int i = 0; i < host->count; i++) {
+            wui_tk_yasl_window *x = host->windows[i];
+            if (x != w && !(device_lost && window_uses_device(x, &lost))) {
+                continue;
+            }
+            if (step == DETACH) {
+                window_gpu_detach(x);
+                if (device_lost) {
+                    x->gpu_loss = WUI_TK_GPU_LOSS_DEVICE;
+                }
+            } else if (step == RELEASE && device_lost && x->release_device) {
+                x->release_device(x->device_ud);
+            } else if (step == ATTACH && !x->display_lost) {
+                if (window_gpu_attach(x)) {
+                    wui_tk_yasl_window_repaint_all(x);
+                    wui_tk_yasl_window_native_request_draw(x, x->surface);
+                    wui_tk_yasl_host_schedule(host);
+                } else {
+                    window_gpu_schedule(x);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* Attaches the GPU of w again: at once after the first loss, then after 100 ms,
+ * doubling up to 3.2 s while no frame reaches the display. */
+static void window_gpu_schedule(wui_tk_yasl_window *w)
+{
+    if (w->gpu_timer || w->closed || w->display_lost || !w->host || !w->host->loop) {
+        return;
+    }
+    const unsigned n = w->gpu_attempts;
+    if (n == 0u) {
+        fprintf(stderr, "window: the GPU %s is lost, attaching it again\n",
+                w->gpu_loss == WUI_TK_GPU_LOSS_DEVICE ? "device" : "surface");
+    }
+    if (n < 6u) {
+        w->gpu_attempts = n + 1u;
+    }
+    w->gpu_timer = yasl_loop_add_timer(
+        w->host->loop, n ? WUI_TK_MS_TO_NS(100) << (n - 1u) : 0u, window_gpu_recover, w);
+}
+
+/* The present hook calls it while a frame is drawn, so it only takes note. */
+static void window_gpu_lost(void *userdata, wui_tk_gpu_loss loss)
+{
+    wui_tk_yasl_window *w = userdata;
+    if (loss > w->gpu_loss) {
+        w->gpu_loss = loss;
+    }
+}
+
+static uint64_t window_settle_due(void *userdata, uint64_t id, uint64_t interval_ns)
+{
+    (void)id;
+    (void)interval_ns;
+    wui_tk_yasl_window *w = userdata;
+    w->settle_timer = 0;
+    wui_tk_yasl_window_redraw(w);
+    return 0;
+}
+
+/* A live resize ends without an event that asks for a frame, so the last scaled
+ * frame would stay on screen. Redraws it once the size holds for 100 ms. */
+static void window_settle_schedule(wui_tk_yasl_window *w)
+{
+    if (!w->host || !w->host->loop) {
+        return;
+    }
+    if (w->settle_timer) {
+        yasl_loop_del_timer(w->host->loop, w->settle_timer);
+    }
+    w->settle_timer = yasl_loop_add_timer(
+        w->host->loop, WUI_TK_MS_TO_NS(100), window_settle_due, w);
 }
 
 void wui_tk_yasl_window_display_restored(wui_tk_yasl_window *w)
@@ -437,34 +595,13 @@ void wui_tk_yasl_window_display_restored(wui_tk_yasl_window *w)
     }
     w->display_lost = false;
     wui_tk_yasl_window_repaint_all(w);
+    if (w->gpu_loss == WUI_TK_GPU_LOSS_DEVICE || !window_gpu_attach(w)) {
+        window_gpu_schedule(w);
+    }
     for (int i = 0; i < w->native_count; i++) {
-        struct wui_tk_yasl_native *n = &w->natives[i];
-        if (!n->surface) {
-            continue;
+        if (w->natives[i].surface && !w->natives[i].gpu_detached) {
+            wui_tk_yasl_window_native_request_draw(w, w->natives[i].surface);
         }
-        if (n->gpu_detached) {
-            if (!w->has_gpu_device) {
-                continue;
-            }
-#if !defined(__APPLE__)
-            if (!yasl_has_feature(YASL_FEATURE_VULKAN)) {
-                fprintf(stderr, "window: Vulkan unavailable after display restore\n");
-                continue;
-            }
-#endif
-            void *layer = wui_tk_yasl_gpu_attach(n->surface, &w->gpu_device);
-            if (!layer) {
-                fprintf(stderr,
-                        "window: failed to re-attach GPU surface after display restore: %s\n",
-                        strerror(errno));
-                continue;
-            }
-            n->gpu_layer = layer;
-            n->gpu_detached = false;
-            n->failing = false;
-        }
-        n->repaint = true;
-        wui_tk_yasl_window_native_request_draw(w, n->surface);
     }
 }
 
@@ -503,7 +640,7 @@ void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
         /* The configuration asked for tearing, so a frame does not wait for
          * the display. */
         for (int i = 0; i < w->native_count; i++) {
-            if (w->natives[i].surface) {
+            if (w->natives[i].surface && !w->natives[i].gpu_detached) {
                 wui_tk_yasl_window_native_request_draw(w, w->natives[i].surface);
             }
         }
@@ -516,7 +653,8 @@ void wui_tk_yasl_window_redraw(wui_tk_yasl_window *w)
     for (int i = 0; i < w->native_count; i++) {
         struct wui_tk_yasl_native *n = &w->natives[i];
         struct yasl_surface *s = n->surface;
-        if (!s) {
+        /* The attach redraws a surface that waits for the GPU. */
+        if (!s || n->gpu_detached) {
             continue;
         }
 #ifndef __APPLE__
@@ -943,6 +1081,18 @@ void wui_tk_yasl_window_native_draw(
     /* Re-lookup because compose callbacks may remove native surfaces or close popups. */
     n = native_find(w, s);
     bool retry = n && !w->closed && n->frame_drawable && !n->frame_submitted && !w->suspended;
+    if (n && is_main && !w->closed && n->gpu_layer) {
+        if (n->frame_submitted) {
+            w->gpu_attempts = 0u;
+            if (w->present_caps & WUI_TK_GPU_PRESENT_CAP_SCALED) {
+                window_settle_schedule(w);
+            }
+        } else if (w->gpu_loss != WUI_TK_GPU_LOSS_NONE) {
+            /* Another frame would fail the same way. */
+            retry = false;
+            window_gpu_schedule(w);
+        }
+    }
     if (session) {
         if (retry) {
             wui_tk_session_frame_retry(&w->timing);
@@ -1038,6 +1188,11 @@ wui_tk_yasl_window *wui_tk_yasl_window_create(
     if (spec) {
         w->compose = spec->compose;
         w->compose_ud = spec->compose_ud;
+        if (!spec->graphics_device) {
+            w->acquire_device = spec->acquire_device;
+            w->release_device = spec->release_device;
+            w->device_ud = spec->device_ud;
+        }
     }
     if (!wui_tk_yasl_host_add(host, w)) {
         free(w->title);
@@ -1064,8 +1219,17 @@ wui_tk_yasl_window *wui_tk_yasl_window_create(
         .started_ns = yasl_time_ns(),
         .frame_min_ms = 1e18,
     };
-    w->hook = (wui_tk_gpu_present_hook){ window_present_prepare, window_present_report, w };
-    w->cpu_hook = (wui_tk_gpu_present_hook){ window_present_prepare, window_present_report_cpu, w };
+    w->hook = (wui_tk_gpu_present_hook){
+        .prepare = window_present_prepare,
+        .report = window_present_report,
+        .userdata = w,
+        .lost = window_gpu_lost,
+    };
+    w->cpu_hook = (wui_tk_gpu_present_hook){
+        .prepare = window_present_prepare,
+        .report = window_present_report_cpu,
+        .userdata = w,
+    };
     w->main_watch = wui_tk_yasl_present_watch_new();
     wui_tk_host_reset_pacer(&w->pacer, 0, 0);
     return w;

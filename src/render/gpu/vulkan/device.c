@@ -1411,7 +1411,7 @@ static bool upload_fallback_images(wui_tk_gpu_context *ctx) {
         .signalSemaphoreInfoCount = 1u,
         .pSignalSemaphoreInfos = &sig,
     };
-    bool ok = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE) == VK_SUCCESS;
+    bool ok = wui_tk_vk_queue_submit(ctx, &sinfo);
     if (ok) {
         ctx->submitted_serial = serial;
         ok = wui_tk_gpu_wait_serial(ctx, serial, UINT64_MAX);
@@ -1986,10 +1986,9 @@ uint64_t wui_tk_gpu_completed_serial(const wui_tk_gpu_context *ctx) {
         return 0u;
     }
     uint64_t value = 0u;
-    if (ctx->vk.GetSemaphoreCounterValue(ctx->device, ctx->frame_semaphore, &value) != VK_SUCCESS) {
-        return 0u;
-    }
-    return value;
+    VkResult vr = ctx->vk.GetSemaphoreCounterValue(ctx->device, ctx->frame_semaphore, &value);
+    /* A lost device completes no more work, so a caller that only polls must still learn of it. */
+    return wui_tk_vk_check((wui_tk_gpu_context *)(void *)ctx, NULL, vr) ? value : 0u;
 }
 
 uint64_t wui_tk_gpu_last_gpu_duration_ns(const wui_tk_gpu_context *ctx) {
@@ -2014,7 +2013,7 @@ bool wui_tk_gpu_wait_serial(wui_tk_gpu_context *ctx, uint64_t serial, uint64_t t
         .pSemaphores = &ctx->frame_semaphore,
         .pValues = &serial,
     };
-    return ctx->vk.WaitSemaphores(ctx->device, &wait, timeout_ns) == VK_SUCCESS;
+    return wui_tk_vk_check(ctx, NULL, ctx->vk.WaitSemaphores(ctx->device, &wait, timeout_ns));
 }
 
 void wui_tk_gpu_collect_retirements(wui_tk_gpu_context *ctx) {

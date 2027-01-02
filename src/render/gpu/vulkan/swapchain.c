@@ -66,8 +66,9 @@ bool wui_tk_vk_mode_from_vk(VkPresentModeKHR vk_mode, uint32_t *out_mode) {
     }
 }
 
-static bool select_surface_format(wui_tk_gpu_context *ctx, VkSurfaceKHR surface,
-                                  VkSurfaceFormatKHR *out) {
+static bool select_surface_format(wui_tk_gpu_target *target, VkSurfaceFormatKHR *out) {
+    wui_tk_gpu_context *ctx = target->ctx;
+    VkSurfaceKHR surface = target->surface;
     static const VkFormat preferred[4] = {
         VK_FORMAT_B8G8R8A8_UNORM,
         VK_FORMAT_R8G8B8A8_UNORM,
@@ -76,7 +77,8 @@ static bool select_surface_format(wui_tk_gpu_context *ctx, VkSurfaceKHR surface,
     };
 
     uint32_t count = 0u;
-    if (ctx->vk.GetPhysicalDeviceSurfaceFormatsKHR(ctx->physical_device, surface, &count, NULL) != VK_SUCCESS ||
+    if (!wui_tk_vk_check(ctx, target, ctx->vk.GetPhysicalDeviceSurfaceFormatsKHR(
+                                          ctx->physical_device, surface, &count, NULL)) ||
         count == 0u) {
         return false;
     }
@@ -201,9 +203,7 @@ bool wui_tk_vk_swapchain_flush_deferred_releases(wui_tk_gpu_target *target, uint
         sc->deferred_release_mask &= ~(1u << idx);
     }
     if (vr != VK_SUCCESS) {
-        if (vr == VK_ERROR_DEVICE_LOST) {
-            ctx->device_lost = true;
-        }
+        (void)wui_tk_vk_check(ctx, target, vr);
         target->needs_rebuild = true;
         return false;
     }
@@ -237,9 +237,7 @@ static bool swapchain_is_idle(wui_tk_gpu_context *ctx, wui_tk_vk_swapchain *sc, 
             if (vr == VK_NOT_READY) {
                 return false;
             }
-            if (vr == VK_ERROR_DEVICE_LOST) {
-                ctx->device_lost = true;
-            }
+            (void)wui_tk_vk_check(ctx, NULL, vr);
             slot->state = WUI_TK_VK_PSLOT_FREE;
             slot->gate_serial = 0u;
         } else if (slot->state == WUI_TK_VK_PSLOT_SERIAL) {
@@ -304,9 +302,7 @@ static void wait_swapchain_idle(wui_tk_gpu_context *ctx, wui_tk_vk_swapchain *sc
             fprintf(stderr,
                     "wui_tk vulkan: present fence wait failed (%d); falling back to device idle\n",
                     (int)vr);
-            if (vr == VK_ERROR_DEVICE_LOST) {
-                ctx->device_lost = true;
-            }
+            (void)wui_tk_vk_check(ctx, NULL, vr);
             need_device_idle = true;
         }
     }
@@ -741,12 +737,9 @@ static bool probe_surface_mode_caps(wui_tk_gpu_target *target, vk_surface_probe 
         }
     }
 
-    if (!ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR ||
-        ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(
-            ctx->physical_device, target->surface, &out->base_caps) != VK_SUCCESS) {
-        return false;
-    }
-    return true;
+    return ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR &&
+           wui_tk_vk_check(ctx, target, ctx->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(
+                                            ctx->physical_device, target->surface, &out->base_caps));
 }
 
 typedef struct vk_resolved_timing_caps {
@@ -875,6 +868,8 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         }
     }
 
+    VkExtent2D old_extent = target->sc.extent;
+    target->sc.scaled = false;
     if (!target->needs_rebuild && target->sc.swapchain) {
         if (target->sc.extent.width == req_w && target->sc.extent.height == req_h) {
             return true;
@@ -882,13 +877,14 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         if (wui_tk_vk_can_scale_during_resize(
                 target->sc.stretch_scaling, &target->sc.scaling_caps, transaction,
                 target->sc.extent.width, target->sc.extent.height, req_w, req_h)) {
+            target->sc.scaled = true;
             return true;
         }
     }
 
     VkSurfaceFormatKHR surface_format = target->sc.surface_format;
     if (surface_format.format == VK_FORMAT_UNDEFINED) {
-        if (!select_surface_format(ctx, target->surface, &surface_format)) {
+        if (!select_surface_format(target, &surface_format)) {
             return false;
         }
     }
@@ -1061,7 +1057,7 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
         wait_swapchain_idle(ctx, &sync_destroy);
         destroy_swapchain_bundle(ctx, &sync_destroy);
     }
-    if (create_vr != VK_SUCCESS) {
+    if (!wui_tk_vk_check(ctx, target, create_vr)) {
         target->needs_rebuild = true;
         return false;
     }
@@ -1168,6 +1164,10 @@ bool wui_tk_vk_target_ensure_swapchain(wui_tk_gpu_target *target, uint32_t req_w
 
     target->needs_rebuild = false;
     target->surface_lost = false;
+    if (target->sc.extent.width != old_extent.width ||
+        target->sc.extent.height != old_extent.height) {
+        target->suboptimal_ns = 0u;
+    }
     return true;
 }
 

@@ -1258,6 +1258,13 @@ if(WUI_TK_BUILD_TESTS)
             add_test(NAME wui_tk_vk_present_live COMMAND wui_tk_test_vk_present_live)
             set_tests_properties(wui_tk_vk_present_live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+            add_executable(wui_tk_test_vk_loss_live tests/render/vk_loss_live_test.c)
+            target_include_directories(wui_tk_test_vk_loss_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_link_libraries(wui_tk_test_vk_loss_live PRIVATE
+                wui_tk::render wui_tk::host_common wui_tk::host_yasl Threads::Threads $<BUILD_INTERFACE:wui_tk_vk_headers>)
+            wui_tk_apply_test_flags(wui_tk_test_vk_loss_live)
+            add_test(NAME wui_tk_vk_loss_live COMMAND wui_tk_test_vk_loss_live)
+            set_tests_properties(wui_tk_vk_loss_live PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
             add_executable(wui_tk_test_vk_pixel_capture_live tests/render/vk_pixel_capture_live_test.c)
             target_include_directories(wui_tk_test_vk_pixel_capture_live PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
             target_link_libraries(wui_tk_test_vk_pixel_capture_live PRIVATE

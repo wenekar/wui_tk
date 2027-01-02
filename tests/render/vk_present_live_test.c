@@ -518,6 +518,18 @@ static void target_cases(wui_tk_gpu_context *ctx, wui_tk_gpu_target *t) {
     assert(t->needs_rebuild);
     expect_target_shown(t, &scene, true, "a SUBOPTIMAL present");
 
+    /* Some surfaces stay suboptimal. The next report at the same size keeps the swapchain until
+     * a second has passed. */
+    inject.present = VK_SUBOPTIMAL_KHR;
+    assert(target_present(t, &scene) == WUI_TK_OK);
+    assert(!t->needs_rebuild);
+    inject.acquire = VK_SUBOPTIMAL_KHR;
+    expect_target_shown(t, &scene, false, "a repeated SUBOPTIMAL present");
+    t->suboptimal_ns -= UINT64_C(1000000000);
+    inject.present = VK_SUBOPTIMAL_KHR;
+    assert(target_present(t, &scene) == WUI_TK_OK);
+    assert(t->needs_rebuild);
+    expect_target_shown(t, &scene, true, "a SUBOPTIMAL present after a second");
     /* An out-of-date acquire drops the frame before its present. */
     unsigned presents = seen.presents;
     inject.acquire = VK_ERROR_OUT_OF_DATE_KHR;

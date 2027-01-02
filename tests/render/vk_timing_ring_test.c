@@ -990,7 +990,8 @@ static void test_formulas_and_qpc(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
     stub_past_batch b = make_past_one(
@@ -1021,7 +1022,8 @@ static void test_partial_out_of_order_and_duplicate(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     for (uint32_t i = 0u; i < 3u; i++) {
         assert(wui_tk_vk_present(&target, i, i, 2u + i, NULL, false, false, &hook) ==
@@ -1175,7 +1177,8 @@ static void test_timeout_hung_and_late_result_slot_accounting(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* Frame 1 hangs until hung bound B. */
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
@@ -1238,7 +1241,8 @@ static void test_ring_full_untracked_no_rebuild(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     for (uint32_t i = 0u; i < WUI_TK_VK_TIMING_RING_CAP; i++) {
         assert(wui_tk_vk_present(&target, 0u, 0u, 2u + i, NULL, false, false, &hook) ==
@@ -1280,7 +1284,8 @@ static void test_switch_to_newest_id_after_timeout(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
     while (!atomic_load_explicit(&env.wait2_in_call, memory_order_acquire)) {
@@ -1354,7 +1359,8 @@ static void test_present_and_wait_error_rows(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     static const struct {
         VkResult err;
@@ -1418,7 +1424,8 @@ static void test_present_and_wait_error_rows(void) {
         setup_target(&ctx, &target, true, 6u);
         log_init(&log);
         hc = (hook_ctx){ .log = &log, .track = true };
-        hook = (wui_tk_gpu_present_hook){ test_prepare, test_report, &hc };
+        hook = (wui_tk_gpu_present_hook){
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
         assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) ==
                WUI_TK_VK_PRESENT_SHOWN);
@@ -1449,7 +1456,8 @@ static void test_detach_without_waiting_and_u5b_grace_collection(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     VkSwapchainKHR sc1 = target.sc.swapchain;
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
@@ -1554,7 +1562,8 @@ static void test_retire_list_eviction_waits_for_busy_chain(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* Block waiter on sc1, then retire WUI_TK_VK_RETIRE_MAX swapchains with pending entries. */
     VkSwapchainKHR sc1 = target.sc.swapchain;
@@ -1617,7 +1626,8 @@ static void test_target_destroy_joins_within_slice(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
     while (!atomic_load_explicit(&env.wait2_in_call, memory_order_acquire)) {
@@ -1662,7 +1672,8 @@ static void test_received_ns_refresh_hint_and_counters(void) {
         .track = true,
         .refresh_hint_ns = UINT64_C(16666667),
     };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     uint64_t shown1 = wui_tk_time_now_ns();
     stub_past_batch b1 = make_past_one(
@@ -1759,7 +1770,8 @@ static void test_calibration_offsets_deviation_and_seqlock(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* 10a + 10b: PRESENT_STAGE_LOCAL with 3 samples (dev 200us, 80us, 120us -> picks 80us). */
     env.cal_samples[0] = (stub_cal_sample){
@@ -1913,7 +1925,8 @@ static void test_fallback_collector_without_present_wait2(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* Frame 1 completes on fallback timed sleep without ever calling WaitForPresent2KHR. */
     uint64_t shown_t = wui_tk_time_now_ns();
@@ -1954,7 +1967,8 @@ static void test_wait2_out_of_date_after_detach_preserves_u5b_grace(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     VkSwapchainKHR sc1 = target.sc.swapchain;
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
@@ -2007,7 +2021,8 @@ static void test_submitting_resolves_on_concurrent_loss(void) {
         report_log log;
         log_init(&log);
         hook_ctx hc = { .log = &log, .track = true };
-        wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+        wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
         wui_tk_gpu_present_request req = {
             .flags = WUI_TK_GPU_PRESENT_TRACK,
             .token = 77u + k,
@@ -2153,7 +2168,8 @@ static void test_mailbox_fifo_switch_and_flr_targets(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* 1. Untargeted synced present uses MAILBOX and advertises CAP_TARGET. */
     hc.req_target_ns = 0u;
@@ -2308,7 +2324,8 @@ static void test_relative_targets_and_reset(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* 0. Untargeted present switches to MAILBOX so the next targeted present switches back. */
     assert(wui_tk_vk_present(&target, 0u, 0u, 1u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
@@ -2410,7 +2427,8 @@ static void test_vrr_timing_props_and_x11_override(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true, .refresh_hint_ns = UINT64_C(16666667) };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* 1. VRR: refreshInterval == UINT64_MAX -> info.rate and report both VARIABLE_RATE. */
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
@@ -2494,7 +2512,8 @@ static void test_calibration_ttl_reuse_expiry_and_invalidation(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* 1. Initial calibration caches both QUEUE_OPERATIONS_END and display_stage. */
     env.cal_samples[0] = (stub_cal_sample){
@@ -2756,7 +2775,8 @@ static void test_waiter_active_inline_collect_skip_and_fallbacks(void) {
     report_log log;
     log_init(&log);
     hook_ctx hc = { .log = &log, .track = true };
-    wui_tk_gpu_present_hook hook = { test_prepare, test_report, &hc };
+    wui_tk_gpu_present_hook hook = {
+        .prepare = test_prepare, .report = test_report, .userdata = &hc };
 
     /* 1. Waiter active, outstanding (1) < queue_size (2), retire_count == 0 -> skips inline. */
     assert(wui_tk_vk_present(&target, 0u, 0u, 2u, NULL, false, false, &hook) == WUI_TK_VK_PRESENT_SHOWN);
@@ -2833,7 +2853,8 @@ static void test_waiter_active_inline_collect_skip_and_fallbacks(void) {
         report_log log2;
         log_init(&log2);
         hook_ctx hc2 = { .log = &log2, .track = true };
-        wui_tk_gpu_present_hook hook2 = { test_prepare, test_report, &hc2 };
+        wui_tk_gpu_present_hook hook2 = {
+            .prepare = test_prepare, .report = test_report, .userdata = &hc2 };
 
         assert(wui_tk_vk_present(&target2, 0u, 0u, 2u, NULL, false, false, &hook2) ==
                WUI_TK_VK_PRESENT_SHOWN);

@@ -68,8 +68,9 @@ struct wui_tk_yasl_native {
      * surface paints every pixel. */
     bool repaint;
     bool failing;
-    /* The GPU layer was detached on display loss and awaits re-attachment on
-     * display restore; never fall back to CPU draws on this native surface. */
+    /* The GPU layer was detached when the display, the surface, or the GPU was
+     * lost, and waits for a new one. Never fall back to CPU draws on this
+     * native surface. */
     bool gpu_detached;
 };
 
@@ -232,10 +233,21 @@ struct wui_tk_yasl_window {
     uint32_t scale_120;
     int modifiers;
 
-    /* Retained copy of the GPU device handles passed when opening this window,
-     * used to re-attach GPU surfaces after YASL_EVENT_DISPLAY_RESTORED. */
+    /* The GPU device handles of the last attach, and the callbacks of the
+     * owner that replace them. */
     wui_tk_gpu_native_handles gpu_device;
     bool has_gpu_device;
+    void *(*acquire_device)(void *ud);
+    void (*release_device)(void *ud);
+    void *device_ud;
+    /* What the renderer lost since the last successful attach. */
+    wui_tk_gpu_loss gpu_loss;
+    /* Attach attempts since the GPU last took a frame of the main surface. */
+    unsigned gpu_attempts;
+    /* The one-shot timer that attaches the GPU again, or 0. */
+    uint64_t gpu_timer;
+    /* The one-shot timer that redraws a frame which the display scales, or 0. */
+    uint64_t settle_timer;
     bool display_lost;
     bool key_text_pending;
     /* The pen tip touches the surface. Pen events carry no button mask. */
@@ -268,7 +280,7 @@ void wui_tk_yasl_window_configure_pacer(
 /* Deletes the frame timer of w and discards its pending plan, if any. */
 void wui_tk_yasl_window_plan_discard(wui_tk_yasl_window *w);
 void wui_tk_yasl_window_frame_timer_stop(wui_tk_yasl_window *w);
-/* Deletes the frame timer of w, discards any pending plan, and reports every
+/* Deletes every timer of w, discards any pending plan, and reports every
  * tracked frame of w that has no report yet as untracked. */
 void wui_tk_yasl_window_present_stop(wui_tk_yasl_window *w);
 bool wui_tk_yasl_surface_offline(const struct yasl_surface *s);

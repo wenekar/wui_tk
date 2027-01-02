@@ -958,9 +958,9 @@ wui_tk_status wui_tk_gpu_render_offscreen_at(
         .signalSemaphoreInfoCount = 1u,
         .pSignalSemaphoreInfos = &sig,
     };
-    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    bool submitted = wui_tk_vk_queue_submit(ctx, &sinfo);
     wui_tk_vk_wait_list_release(&extra_waits);
-    if (submit_res != VK_SUCCESS) {
+    if (!submitted) {
         abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
         return WUI_TK_ERR_IO;
@@ -1064,10 +1064,7 @@ static wui_tk_status vk_target_render_internal(
                         "wui_tk vulkan: capture readback wait timed out; "
                         "falling back to device idle\n");
                 if (ctx->vk.DeviceWaitIdle) {
-                    VkResult dvr = ctx->vk.DeviceWaitIdle(ctx->device);
-                    if (dvr == VK_ERROR_DEVICE_LOST) {
-                        ctx->device_lost = true;
-                    }
+                    (void)wui_tk_vk_check(ctx, NULL, ctx->vk.DeviceWaitIdle(ctx->device));
                 }
             }
             target->capture_last_serial = 0u;
@@ -1267,9 +1264,9 @@ static wui_tk_status vk_target_render_internal(
         .signalSemaphoreInfoCount = 2u,
         .pSignalSemaphoreInfos = sigs,
     };
-    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    bool submitted = wui_tk_vk_queue_submit(ctx, &sinfo);
     wui_tk_vk_wait_list_release(&waits);
-    if (submit_res != VK_SUCCESS) {
+    if (!submitted) {
         abort_pending_uploads(ctx);
         if (has_px) wui_tk_vk_grid_abort_scene(ctx, px_uploads_recorded);
         wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);

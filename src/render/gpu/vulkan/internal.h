@@ -321,6 +321,8 @@ typedef struct wui_tk_vk_swapchain {
     uint32_t current_mode;
     wui_tk_vk_scaling_caps scaling_caps;
     bool stretch_scaling;
+    /* The presentation engine stretches the images to the surface during a live resize. */
+    bool scaled;
     bool deferred_alloc;
     bool uses_maint1;
     bool capture_supported;
@@ -460,6 +462,8 @@ struct wui_tk_gpu_target {
     bool allow_tearing;
     bool needs_rebuild;
     bool surface_lost;
+    /* wui_tk_time_now_ns() of the last rebuild that VK_SUBOPTIMAL_KHR caused at this extent, or 0. */
+    uint64_t suboptimal_ns;
     uint32_t req_width;
     uint32_t req_height;
 
@@ -601,6 +605,13 @@ enum wui_tk_vk_present_status {
     WUI_TK_VK_PRESENT_SHOWN = 0,
     WUI_TK_VK_PRESENT_NOT_SHOWN = 1
 };
+
+/* Records the loss that vr reports: of the device in ctx, or of the surface in target when
+ * target is not NULL. Returns true when vr is VK_SUCCESS. */
+bool wui_tk_vk_check(wui_tk_gpu_context *ctx, wui_tk_gpu_target *target, VkResult vr);
+
+/* Submits one batch to the graphics queue. Returns false on failure and records a lost device. */
+bool wui_tk_vk_queue_submit(wui_tk_gpu_context *ctx, const VkSubmitInfo2 *info);
 
 bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
                              uint64_t *observed_completed,

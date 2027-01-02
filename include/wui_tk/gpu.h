@@ -161,6 +161,9 @@ typedef struct wui_tk_glyph_atlas_view {
 /* Untargeted synced frames wait in FIFO order. Hosts can coalesce input
  * before drawing to avoid a queue of obsolete frames. */
 #define WUI_TK_GPU_PRESENT_CAP_FIFO      (1u << 3)
+/* The presentation engine scales this frame from swapchain images of another size, as during
+ * a live resize. Draw once more after the resize to show the frame at its own size. */
+#define WUI_TK_GPU_PRESENT_CAP_SCALED    (1u << 4)
 
 /* Request bit of wui_tk_gpu_present_request.flags: the renderer reports the present exactly
  * once through wui_tk_gpu_present_hook.report. */
@@ -224,18 +227,34 @@ typedef struct wui_tk_gpu_present_report {
     uint64_t queue_done_ns;
 } wui_tk_gpu_present_report;
 
+/* What a swapchain target lost, passed to wui_tk_gpu_present_hook.lost. */
+typedef enum wui_tk_gpu_loss {
+    WUI_TK_GPU_LOSS_NONE = 0,
+    /* The native surface takes no more frames. Release the target, then create a new
+     * VkSurfaceKHR for the window. */
+    WUI_TK_GPU_LOSS_SURFACE,
+    /* The device of the context failed. Release every target and surface of the context, then
+     * replace the context. */
+    WUI_TK_GPU_LOSS_DEVICE,
+} wui_tk_gpu_loss;
+
 /* Callbacks that a window host attaches to a swapchain target. The renderer calls prepare on
  * the drawing thread right before it queues each present of the target, and calls report
  * exactly once for each present that prepare marked WUI_TK_GPU_PRESENT_TRACK, on the drawing
  * thread or on the renderer's presentation feedback thread, at the latest before the target
  * is destroyed. The callbacks must not call renderer APIs. Keep the struct and userdata alive
  * until wui_tk_gpu_target_destroy() or wui_tk_framebuffer_history_release() destroys the
- * target. */
+ * target.
+ *
+ * lost is optional. wui_tk_renderer_draw_grid() calls it on the drawing thread for every frame
+ * that it could not present because the surface or the device is lost. The target stays valid
+ * until the host releases it after the draw returns. */
 typedef struct wui_tk_gpu_present_hook {
     void (*prepare)(void *userdata, const wui_tk_gpu_present_info *info,
                     wui_tk_gpu_present_request *areq);
     void (*report)(void *userdata, const wui_tk_gpu_present_report *report);
     void *userdata;
+    void (*lost)(void *userdata, wui_tk_gpu_loss loss);
 } wui_tk_gpu_present_hook;
 
 /* Swapchain presentation target descriptor wrapping a VkSurfaceKHR or CAMetalLayer.

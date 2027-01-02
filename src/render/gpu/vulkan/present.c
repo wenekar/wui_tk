@@ -5,6 +5,45 @@
 
 #include <stdio.h>
 
+/* A surface can report VK_SUBOPTIMAL_KHR for every swapchain it takes. One rebuild in this time
+ * still follows a real change, such as a move to another monitor. */
+#define SUBOPTIMAL_REBUILD_NS UINT64_C(1000000000)
+
+bool wui_tk_vk_check(wui_tk_gpu_context *ctx, wui_tk_gpu_target *target, VkResult vr) {
+    switch (vr) {
+    case VK_SUCCESS:
+        return true;
+    case VK_ERROR_DEVICE_LOST:
+        atomic_store_explicit(&ctx->device_lost, true, memory_order_release);
+        break;
+    case VK_ERROR_SURFACE_LOST_KHR:
+    case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR:
+    case VK_ERROR_INITIALIZATION_FAILED:
+        /* Drivers also report a window that takes no swapchain with the last two codes. Another
+         * attempt needs a new VkSurfaceKHR in each case. */
+        if (target) {
+            target->surface_lost = true;
+        }
+        break;
+    default:
+        break;
+    }
+    return false;
+}
+
+bool wui_tk_vk_queue_submit(wui_tk_gpu_context *ctx, const VkSubmitInfo2 *info) {
+    return wui_tk_vk_check(
+        ctx, NULL, ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, info, VK_NULL_HANDLE));
+}
+
+static void note_suboptimal(wui_tk_gpu_target *target) {
+    uint64_t now = wui_tk_time_now_ns();
+    if (!target->suboptimal_ns || now - target->suboptimal_ns >= SUBOPTIMAL_REBUILD_NS) {
+        target->suboptimal_ns = now;
+        target->needs_rebuild = true;
+    }
+}
+
 static void bump_target_serial(wui_tk_gpu_target *target, uint64_t serial) {
     if (serial > target->sc.last_serial) {
         target->sc.last_serial = serial;
@@ -179,8 +218,8 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
         }
         if (vr == VK_SUBOPTIMAL_KHR) {
             /* A suboptimal acquire still acquires the image and gives acq_sem a pending signal;
-             * render and present this image, and make the next call rebuild the swapchain. */
-            target->needs_rebuild = true;
+             * render and present this image, and let a later call rebuild the swapchain. */
+            note_suboptimal(target);
         }
         if (!wui_tk_vk_swapchain_ensure_view(target, image_index)) {
             wui_tk_vk_abandon_image(target, image_index, acq_idx, 0u);
@@ -193,7 +232,8 @@ bool wui_tk_vk_acquire_image(wui_tk_gpu_target *target, uint64_t wait_ns,
         *out_acq_idx = acq_idx;
         return true;
     }
-    if (vr == VK_ERROR_OUT_OF_DATE_KHR) {
+    (void)wui_tk_vk_check(ctx, target, vr);
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_ERROR_SURFACE_LOST_KHR) {
         target->needs_rebuild = true;
     }
     return false;
@@ -262,7 +302,7 @@ bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_in
                 return true;
             }
             if (vr == VK_ERROR_DEVICE_LOST) {
-                ctx->device_lost = true;
+                (void)wui_tk_vk_check(ctx, target, vr);
                 target->needs_rebuild = true;
                 return false;
             }
@@ -295,7 +335,6 @@ bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_in
     if (slot->state == WUI_TK_VK_PSLOT_SERIAL) {
         if (!wui_tk_gpu_wait_serial(ctx, slot->gate_serial, WUI_TK_VK_FENCE_TIMEOUT_NS)) {
             fprintf(stderr, "wui_tk vulkan: timed out waiting on present slot serial\n");
-            ctx->device_lost = true;
             target->needs_rebuild = true;
             return false;
         }
@@ -311,7 +350,9 @@ bool wui_tk_vk_acquire_present_slot(wui_tk_gpu_target *target, uint32_t image_in
         ctx->device, 1u, &slot->fence, VK_TRUE, WUI_TK_VK_FENCE_TIMEOUT_NS);
     if (vr != VK_SUCCESS) {
         fprintf(stderr, "wui_tk vulkan: present fence slot wait failed (%d)\n", (int)vr);
-        ctx->device_lost = true;
+        /* A timeout only means that the presentation engine is slow. Treating it as a lost
+         * device would skip every later wait on resources that the GPU still uses. */
+        (void)wui_tk_vk_check(ctx, target, vr);
         target->needs_rebuild = true;
         return false;
     }
@@ -360,11 +401,7 @@ static bool submit_empty_consume(wui_tk_gpu_context *ctx, VkSemaphore wait_sem,
         .signalSemaphoreInfoCount = 1u,
         .pSignalSemaphoreInfos = &sig,
     };
-    VkResult vr = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
-    if (vr != VK_SUCCESS) {
-        if (vr == VK_ERROR_DEVICE_LOST) {
-            ctx->device_lost = true;
-        }
+    if (!wui_tk_vk_queue_submit(ctx, &sinfo)) {
         return false;
     }
     ctx->submitted_serial = serial;
@@ -508,6 +545,9 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
         if (can_target) {
             caps |= WUI_TK_GPU_PRESENT_CAP_TARGET;
         }
+    }
+    if (sc->scaled) {
+        caps |= WUI_TK_GPU_PRESENT_CAP_SCALED;
     }
     uint32_t refresh_ns = 0u;
     uint32_t rate = 0u;
@@ -669,7 +709,7 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
             sc->current_mode = want_mode;
         }
         update_prev_target_ns(target, want_targeted, attach_timing, target_encoded, req.target_ns);
-        target->needs_rebuild = true;
+        note_suboptimal(target);
         status = WUI_TK_VK_PRESENT_SHOWN;
     } else if (pres == VK_ERROR_OUT_OF_HOST_MEMORY || pres == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         /* An enqueue failure leaves the frame with its image acquired and a pending signal on
@@ -691,11 +731,7 @@ enum wui_tk_vk_present_status wui_tk_vk_present(wui_tk_gpu_target *target, uint3
             slot->state = WUI_TK_VK_PSLOT_PRESENTED;
             slot->gate_serial = submit_serial;
         }
-        if (pres == VK_ERROR_SURFACE_LOST_KHR) {
-            target->surface_lost = true;
-        } else if (pres == VK_ERROR_DEVICE_LOST) {
-            atomic_store_explicit(&ctx->device_lost, true, memory_order_release);
-        }
+        (void)wui_tk_vk_check(ctx, target, pres);
         target->needs_rebuild = true;
     }
 

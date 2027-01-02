@@ -26,6 +26,7 @@ The `font` module isolates state per `wui_tk_font_session`, runs FreeType, HarfB
 - **Explicit-length slices:** `wui_tk_str` and `wui_tk_bytes` store their byte length in `.len`. Every function treats `len == 0` as empty and never reads `.data` when `len == 0`.
 - **Bulk-reset arenas:** `wui_tk_arena` allocates memory in chunks. `wui_tk_arena_reset()` invalidates all allocations while retaining blocks for reuse.
 - **Generational handles and nil sentinels:** `wui_tk_image_handle` pairs a slot index with a generation counter backed by an internal generational slot pool. Slot `0` maps to a permanent `1x1` white RGBA8 fallback texture, preventing null dereferences or dangling container pointers after vector growth.
+- **GPU loss:** The YASL window host recreates the Vulkan surface of a window after a surface loss. After a device loss, it releases every surface of the failed context, calls `release_device` from `wui_tk_yasl_open_spec`, and acquires a new context with `acquire_device`; a window without `release_device` stops drawing. A surface created for the GPU cannot switch to CPU drawing. `wui_tk_app_run()` and the SDL3 host do not recover from either loss.
 - **Timeline-semaphore GPU retirement:** `wui_tk_gpu_retire_image()` queues replaced GPU images against the active submission serial and releases Vulkan or Metal allocations only after `completed_serial >= retire_after_serial`.
 
 ## Rendering, scene tracking, and capture

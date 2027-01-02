@@ -1140,9 +1140,10 @@ static bool grid_target_prepare(
         gs->target = NULL;
         gs->damage.chain = 0u;
         wui_tk_gpu_target_desc d = *td;
-        d.width = (uint32_t)size.x;
-        d.height = (uint32_t)size.y;
-        d.allow_tearing = ctx->maint1 ? td->allow_tearing : (td->allow_tearing || transaction);
+        /* Without a size the target makes its swapchain below, and a surface that rejects it
+         * leaves a target that holds the reason. */
+        d.width = 0u;
+        d.height = 0u;
         d.owns_vk_surface = false;
         gs->target = wui_tk_gpu_target_create(ctx, &d);
         if (!gs->target) {
@@ -1150,6 +1151,10 @@ static bool grid_target_prepare(
         }
     }
     gs->target->allow_tearing = td->allow_tearing;
+    if (gs->target->transparent != td->transparent) {
+        gs->target->transparent = td->transparent;
+        gs->target->needs_rebuild = true;
+    }
     wui_tk_vk_timing_frame_start(gs->target);
     if (!wui_tk_vk_target_ensure_swapchain(
             gs->target, (uint32_t)size.x, (uint32_t)size.y, td->allow_tearing, transaction)) {
@@ -1531,11 +1536,11 @@ static enum frame_submit_result frame_submit(
         .signalSemaphoreInfoCount = 2u,
         .pSignalSemaphoreInfos = sigs,
     };
-    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    bool submitted = wui_tk_vk_queue_submit(ctx, &sinfo);
     if (waits != waits_inline) {
         free(waits);
     }
-    if (submit_res != VK_SUCCESS) {
+    if (!submitted) {
         wui_tk_vk_abandon_image(t, image_index, acq_idx, 0u);
         return SUBMIT_FAILED;
     }
@@ -2297,9 +2302,27 @@ static wui_tk_gpu_grid_status draw_built(
     return WUI_TK_GPU_GRID_PRESENTED;
 }
 
-wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
-    wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
-    struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame) {
+/* Tells the host of fb when a frame failed because its surface or the device is lost. Neither
+ * recovers on its own, so without the report the host would ask for the frame forever. */
+static wui_tk_gpu_grid_status frame_finish(
+    const wui_tk_gpu_context *ctx, const wui_tk_grid_surface *surface,
+    const wui_tk_framebuffer *fb, wui_tk_gpu_grid_status status) {
+    const wui_tk_gpu_target_desc *td = fb ? fb->drawable : NULL;
+    if (status == WUI_TK_GPU_GRID_PRESENTED || !ctx || !td || !td->present || !td->present->lost) {
+        return status;
+    }
+    const struct wui_tk_vk_grid_surface *gs = surface ? surface->gpu : NULL;
+    if (ctx->device_lost) {
+        td->present->lost(td->present->userdata, WUI_TK_GPU_LOSS_DEVICE);
+    } else if (gs && gs->target && gs->target->surface_lost) {
+        td->present->lost(td->present->userdata, WUI_TK_GPU_LOSS_SURFACE);
+    }
+    return status;
+}
+
+static wui_tk_gpu_grid_status draw_frame(
+    wui_tk_gpu_context *ctx, wui_tk_framebuffer *fb,
+    wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame) {
     struct wui_tk_vk_grid_state *g = grid_state_ensure(ctx);
     if (!g || !surface || !fb || !frame || (!fb->drawable && !fb->acquire) ||
         fb->size.x <= 0 || fb->size.y <= 0) {
@@ -2350,6 +2373,14 @@ wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
         wui_tk_damage_add_all(&gs->damage.unshown);
     }
     return st;
+}
+
+wui_tk_gpu_grid_status wui_tk_gpu_draw_grid_frame(
+    wui_tk_gpu_context *ctx, struct wui_tk_framebuffer *fb,
+    struct wui_tk_grid_surface *surface, const wui_tk_gpu_grid_frame *frame) {
+    wui_tk_gpu_grid_status status = ctx && ctx->device_lost
+        ? WUI_TK_GPU_GRID_DROPPED : draw_frame(ctx, fb, surface, frame);
+    return frame_finish(ctx, surface, fb, status);
 }
 
 /* Records and submits a built grid frame into target, copies target into readback, and waits
@@ -2481,9 +2512,9 @@ static wui_tk_status offscreen_draw_built(
         .signalSemaphoreInfoCount = 1u,
         .pSignalSemaphoreInfos = &sig,
     };
-    VkResult submit_res = ctx->vk.QueueSubmit2(ctx->graphics_queue, 1u, &sinfo, VK_NULL_HANDLE);
+    bool submitted = wui_tk_vk_queue_submit(ctx, &sinfo);
     wui_tk_vk_wait_list_release(&extra_waits);
-    if (submit_res != VK_SUCCESS) {
+    if (!submitted) {
         wui_tk_vk_abort_image_uploads(ctx);
         uploads_forget(g);
         return WUI_TK_ERR_IO;
@@ -2659,9 +2690,9 @@ static wui_tk_gpu_grid_status present_pixels(
                                       : grid_drop(gs, "Presentation rejected");
 }
 
-wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
-    wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
-    const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage) {
+static wui_tk_gpu_grid_status present_cpu_frame(
+    wui_tk_gpu_context *ctx, wui_tk_grid_surface *surface,
+    const wui_tk_framebuffer *fb, const wui_tk_damage *damage) {
     struct wui_tk_vk_grid_state *g = grid_state_ensure(ctx);
     if (!g || !surface || !fb || (!fb->drawable && !fb->acquire) || !fb->pixels ||
         fb->size.x <= 0 || fb->size.y <= 0) {
@@ -2683,6 +2714,14 @@ wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
     return present_pixels(
         ctx, g, gs, slot_idx, &completed, fb, damage,
         resizing ? GRID_RESIZE_WAIT_NS : GRID_ACQUIRE_WAIT_NS);
+}
+
+wui_tk_gpu_grid_status wui_tk_gpu_present_pixels(
+    wui_tk_gpu_context *ctx, struct wui_tk_grid_surface *surface,
+    const struct wui_tk_framebuffer *fb, const struct wui_tk_damage *damage) {
+    wui_tk_gpu_grid_status status = ctx && ctx->device_lost
+        ? WUI_TK_GPU_GRID_DROPPED : present_cpu_frame(ctx, surface, fb, damage);
+    return frame_finish(ctx, surface, fb, status);
 }
 
 #endif /* WUI_TK_ENABLE_CELL_GRID */
