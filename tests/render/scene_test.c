@@ -2553,6 +2553,42 @@ static void test_scene_paint_ub_and_renderer_guards(void) {
     }
 }
 
+/* A snapped rectangle that lies outside the repaint clip must not leave an antialiased edge in
+ * it, because a full repaint draws the same rectangle without one. */
+static void test_snapped_rect_outside_clip_paints_nothing(void) {
+    enum { W = 16, H = 8 };
+    wui_tk_scene s = {0};
+    for (int axis = 0; axis < 2; axis++) {
+        wui_tk_rect2f rect = axis == 0 ? wui_tk_rect2f_make(8.3f, 1.0f, 4.0f, 4.0f)
+                                       : wui_tk_rect2f_make(1.0f, 4.3f, 4.0f, 3.0f);
+        assert(wui_tk_scene_reset(&s, wui_tk_rect2f_make(0.0f, 0.0f, W, H)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect(&s, rect, wui_tk_rgb(255, 255, 255), 0.0f,
+                                     (wui_tk_color){0}, 0.0f, 0u) == WUI_TK_OK);
+        wui_tk_rect2i below = axis == 0 ? wui_tk_rect2i_make(0, 0, 8, H) : wui_tk_rect2i_make(0, 0, W, 4);
+        wui_tk_rect2i above = axis == 0 ? wui_tk_rect2i_make(12, 0, 4, H) : wui_tk_rect2i_make(0, 7, W, 1);
+        uint32_t full[W * H];
+        uint32_t part[W * H];
+        const wui_tk_color black = wui_tk_rgb(0, 0, 0);
+        const wui_tk_rect2i parts[] = { below, above };
+        assert(wui_tk_render_scene_cpu(&s, NULL, full, W, H, W, (wui_tk_rect2i){0}, black, 1.0f, 0u) ==
+               WUI_TK_OK);
+        assert(full[(axis == 0 ? 2 : 5) * W + (axis == 0 ? 9 : 2)] == 0xFFFFFFFFu);
+        fill_px(part, W * H, 0u);
+        for (int i = 0; i < 2; i++) {
+            assert(wui_tk_render_scene_cpu(&s, NULL, part, W, H, W, parts[i], black, 1.0f, 0u) == WUI_TK_OK);
+        }
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                wui_tk_vec2i p = wui_tk_vec2i_make(x, y);
+                if (wui_tk_rect2i_contains(below, p) || wui_tk_rect2i_contains(above, p)) {
+                    assert(part[y * W + x] == full[y * W + x]);
+                }
+            }
+        }
+    }
+    wui_tk_scene_destroy(&s);
+}
+
 int main(void) {
     wui_tk_srgb_build_luts();
     assert(wui_tk_font_new_session(&g_test_fonts) == WUI_TK_OK);
@@ -2582,6 +2618,7 @@ int main(void) {
     test_plan_shift_fast_paths();
     test_grapheme_cache_epoch_zero();
     test_scene_paint_ub_and_renderer_guards();
+    test_snapped_rect_outside_clip_paints_nothing();
     wui_tk_test_fc_unpin(g_test_fonts, fc_pinned);
     wui_tk_font_done_session(g_test_fonts);
     g_test_fonts = NULL;

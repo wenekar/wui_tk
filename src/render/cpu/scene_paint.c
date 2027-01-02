@@ -1776,6 +1776,7 @@ static void paint_cpu_instance(
             double dx1 = floor((double)p1.x * (double)dpr + 0.5);
             double dy1 = floor((double)p1.y * (double)dpr + 0.5);
             if (isfinite(dx0) && isfinite(dy0) && isfinite(dx1) && isfinite(dy1)) {
+                bool snapped_visible = dx1 > dx0 && dy1 > dy0;
                 if (dx0 < tx0) dx0 = tx0;
                 if (dy0 < ty0) dy0 = ty0;
                 if (dx1 > tx1) dx1 = tx1;
@@ -1800,6 +1801,9 @@ static void paint_cpu_instance(
                             k->blend_rect(row, r.width, opaque_argb, fill.a);
                         }
                     }
+                    return;
+                }
+                if (snapped_visible) {
                     return;
                 }
             }
