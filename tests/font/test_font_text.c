@@ -1856,7 +1856,8 @@ static void test_core_text_rows(void) {
                 wui_tk_raster_bitmap_destroy(&bm);
             }
         }
-        /* Each bar of the equals sign fills one row. A thicker bar leaves a faint second one. */
+        /* Each bar of the equals sign fills one row, or two once the stems are two pixels thick. A
+         * bar between these leaves a faint second row. */
         wui_tk_raster_bitmap bm;
         (void)core_text_bitmap(sys, face, '=', size_px, 1.0f, WUI_TK_FONT_HINT_AUTO, &bm);
         uint32_t solid = 0u;
@@ -1865,7 +1866,7 @@ static void test_core_text_rows(void) {
             assert(peak == 255u || peak < 128u);
             solid += peak == 255u;
         }
-        assert(solid == 2u);
+        assert(solid == (size_px < 18.0f ? 2u : 4u));
         wui_tk_raster_bitmap_destroy(&bm);
 
         /* The letters keep the height that macOS draws, which can differ from the outline by most
@@ -1886,6 +1887,49 @@ static void test_core_text_rows(void) {
     wui_tk_font_system_destroy(sys);
     free(bytes);
     printf("test_font_text: Core Text rows OK\n");
+}
+
+/* At 1x, the outermost columns of letters with straight sides are solid at every subpixel phase, so
+ * their stems and bars leave no gray fringe. */
+static void test_core_text_columns(void) {
+    static const char *const paths[] = { "/System/Library/Fonts/Menlo.ttc" };
+    const char *path = wui_tk_test_first_existing(paths, 1u);
+    wui_tk_font_system *sys = new_offline_system();
+    if (!path || strcmp(sys->backend->name, "coretext") != 0) {
+        wui_tk_font_system_destroy(sys);
+        return;
+    }
+    size_t len = 0u;
+    uint8_t *bytes = wui_tk_test_read_file(path, &len);
+    assert(bytes != NULL);
+    assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_REGULAR, wui_tk_bytes_from(bytes, len), NULL, NULL) == WUI_TK_OK);
+    void *face = source_at(sys, 1u)->shared_face->be_face;
+    sys->aa_mode = WUI_TK_FONT_AA_GRAYSCALE;
+    sys->hint_style = WUI_TK_FONT_HINT_AUTO;
+    for (float size_px = 12.0f; size_px <= 15.0f; size_px += 1.0f) {
+        float scale = size_px / (float)WUI_TK_FONT_REF_SIZE_PX;
+        for (const char *p = "[]=-HEFLnu"; *p; p++) {
+            uint32_t glyph = sys->backend->nominal_glyph(face, (uint32_t)*p), width = 0u;
+            for (uint8_t phase = 0u; phase < 4u; phase++) {
+                wui_tk_raster_bitmap bm = {0};
+                assert(sys->backend->rasterize_glyph(sys, face, glyph, scale, scale, 1.0f, phase, 0u, &bm));
+                uint8_t first = 0u, last = 0u;
+                for (uint32_t y = 0u; y < bm.height; y++) {
+                    const uint8_t *row = bm.alpha + (size_t)y * bm.width;
+                    if (row[0] > first) first = row[0];
+                    if (row[bm.width - 1u] > last) last = row[bm.width - 1u];
+                }
+                assert(first == 255u && last == 255u);
+                /* A letter does not change its width with its position. */
+                if (phase == 0u) width = bm.width;
+                assert(bm.width == width);
+                wui_tk_raster_bitmap_destroy(&bm);
+            }
+        }
+    }
+    wui_tk_font_system_destroy(sys);
+    free(bytes);
+    printf("test_font_text: Core Text columns OK\n");
 }
 
 /* A session without attached faces draws each role with a system face of that role's style. */
@@ -1961,6 +2005,7 @@ int main(void) {
     test_role_system_faces();
     test_core_text_stems();
     test_core_text_rows();
+    test_core_text_columns();
 #ifndef WUI_TK_USE_CORETEXT
     test_freetype_stems();
 #endif

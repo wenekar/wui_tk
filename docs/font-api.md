@@ -59,8 +59,9 @@ macOS rounds the heights of letters at some sizes but does not align their cross
 
 | Setting | Behavior |
 | --- | --- |
-| Vertical fitting | The baseline, the lowercase and capital heights, crossbars, and accents move to whole device pixels. Strokes within a quarter pixel of a whole thickness get that thickness. Letters keep the height that macOS draws, rounded to a whole pixel, and every letter of a font uses the same heights. |
-| Horizontal fitting | Glyphs shift by up to half a device pixel so that their vertical stems cover whole pixels as closely as their spacing allows. Glyphs with less than half a pixel of space at either side, and glyphs whose stem edges call for opposing shifts, keep their subpixel position. |
+| Vertical fitting | The baseline, the lowercase and capital heights, crossbars, and accents move to whole device pixels. Letters keep the height that macOS draws, rounded to a whole pixel, and every letter of a font uses the same heights. |
+| Horizontal fitting | Vertical stems and the ends of horizontal strokes move to whole device pixels, and the width of a letter changes by about a pixel at most. A letter keeps a small space to its neighbors. If no position allows that, it keeps its width and only shifts by up to half a pixel. |
+| Stroke thickness | Strokes follow the stem thickness of the font. Stems of up to 1.5 pixels become exactly 1 pixel thick. Thicker stems round to a whole pixel only if that changes them by at most a quarter of a pixel. |
 | Layout | Advances, kerning, line heights, and caret positions keep their full precision. |
 | Exceptions | Color glyphs, icons, `mono` antialiasing, and high-density displays keep the original outlines. So do joining scripts and box drawing characters, which have to meet their neighbors. Terminal cells keep them when `smoothing` is on or a bold style is synthetic, and scene text when a slant is synthetic. Use `hinting = WUI_TK_FONT_HINT_NONE` for unfitted outlines. |
 

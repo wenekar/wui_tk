@@ -1,397 +1,391 @@
-/* Pixel fitting of Core Text outlines. macOS rounds the heights of letters at some sizes but does
- * not align their other strokes, so at a device pixel ratio of 1 the strokes of small text cover
- * parts of two pixel rows or columns and look gray. */
+/* Pixel fitting of Core Text outlines. macOS draws strokes where the outline has them, so at a
+ * device pixel ratio of 1 the strokes of small text cover parts of two pixel rows or columns and
+ * look gray. The fit finds the edges of the strokes, moves them to whole pixels, and moves the
+ * points between them in proportion. */
 
 #include "font/internal/ct_fit.h"
 
 #include <math.h>
-#include <stdbool.h>
 #include <stdint.h>
-#include <string.h>
+#include <stdlib.h>
 
 enum { EDGE_MAX = 64 };
 
-/* A horizontal edge of the outline: a flat segment or the extremum of a curve. */
+/* A part of the outline that runs along a pixel row or column. */
 typedef struct ct_edge {
-    double y, left, right;
-    double length; /* Of all segments at this height. */
-    double fitted; /* The new height, once fixed is set. */
-    int side;      /* 1 for the top of a stroke, -1 for its bottom. */
-    int mate;      /* The opposite edge of the same stroke, or -1. */
-    bool flat;     /* Contains a straight segment. */
-    bool fixed, visited;
+    double at, from, to; /* Its position, and its extent along the row or column. */
+    double length;       /* Of all segments at this position. */
+    double fitted;       /* The new position, if fixed is set. */
+    int side;            /* 1 if the ink lies below or to the left, otherwise -1. */
+    int mate;            /* The opposite edge of the same stroke, or -1. */
+    bool flat;           /* Contains a straight segment, not only the extremum of a curve. */
+    bool stem;           /* Belongs to a long stroke. */
+    bool fixed;
 } ct_edge;
+
+typedef struct ct_edges {
+    ct_edge items[EDGE_MAX];
+    int count;
+} ct_edges;
 
 typedef struct ct_outline {
     CGPoint start, previous;
-    double area;         /* Twice the signed area of the control polygon. */
-    double cosine, sine; /* Sum of the vertical edges, by position within a pixel. */
-    double advance, em;
-    double left_cut, right_cut; /* Length of the vertical edges at the ends of the advance. */
-    ct_edge edges[EDGE_MAX];
-    int count;
-    bool overflow;
+    double area; /* Twice the signed area of the control polygon. */
+    ct_edges rows, columns;
 } ct_outline;
 
-/* Adds the horizontal edge at y if the outline drifts from it by less than 6% between from and
- * to. An outline that runs clockwise around ink goes right along the top of a stroke. */
-static void add_edge(ct_outline *o, CGPoint from, CGPoint to, double y, bool flat) {
+/* Adds a segment that runs along the first coordinate and drifts by less than 6%. */
+static void add_edge(ct_edges *edges, CGPoint from, CGPoint to, double at, int side, bool flat) {
     double length = fabs(to.x - from.x);
     if (length < 0.2 || fabs(to.y - from.y) > length * 0.06) return;
-    int side = to.x > from.x ? 1 : -1;
-    ct_edge *e = NULL;
-    for (int i = 0; i < o->count && !e; i++) {
-        if (o->edges[i].side == side && fabs(o->edges[i].y - y) < 0.05) e = &o->edges[i];
-    }
-    if (!e) {
-        if (o->count == EDGE_MAX) {
-            o->overflow = true;
-            return;
-        }
-        e = &o->edges[o->count++];
-        *e = (ct_edge){ .y = y, .left = from.x, .right = from.x, .side = side, .mate = -1 };
+    int i = 0;
+    while (i < edges->count && (edges->items[i].side != side || fabs(edges->items[i].at - at) >= 0.05)) i++;
+    if (i == EDGE_MAX) return;
+    ct_edge *e = &edges->items[i];
+    if (i == edges->count) {
+        edges->count++;
+        *e = (ct_edge){ .at = at, .from = from.x, .to = from.x, .side = side, .mate = -1 };
     }
     e->length += length;
-    e->left = fmin(e->left, fmin(from.x, to.x));
-    e->right = fmax(e->right, fmax(from.x, to.x));
+    e->from = fmin(e->from, fmin(from.x, to.x));
+    e->to = fmax(e->to, fmax(from.x, to.x));
     e->flat |= flat;
 }
 
-static void add_area(ct_outline *o, CGPoint from, CGPoint to) {
+/* An outline that runs clockwise around ink goes right along the top of a stroke and down along
+ * its right side. on is the point of the segment that lies on the outline. */
+static void add_segment(ct_outline *o, CGPoint from, CGPoint to, CGPoint on, bool flat) {
     o->area += from.x * to.y - to.x * from.y;
+    add_edge(&o->rows, from, to, on.y, to.x > from.x ? 1 : -1, flat);
+    add_edge(&o->columns, CGPointMake(from.y, from.x), CGPointMake(to.y, to.x), on.x, to.y < from.y ? 1 : -1, flat);
 }
 
 static void collect(void *context, const CGPathElement *element) {
     ct_outline *o = context;
     const CGPoint *p = element->points;
-    CGPoint from = o->previous, to;
+    CGPoint from = o->previous;
     switch (element->type) {
         case kCGPathElementMoveToPoint:
             o->start = o->previous = p[0];
-            return;
-        case kCGPathElementAddQuadCurveToPoint:
-            add_area(o, from, p[0]);
-            add_area(o, p[0], p[1]);
-            add_edge(o, from, p[0], from.y, false);
-            add_edge(o, p[0], p[1], p[1].y, false);
-            o->previous = p[1];
-            return;
-        case kCGPathElementAddCurveToPoint:
-            add_area(o, from, p[0]);
-            add_area(o, p[0], p[1]);
-            add_area(o, p[1], p[2]);
-            add_edge(o, from, p[0], from.y, false);
-            add_edge(o, p[1], p[2], p[2].y, false);
-            o->previous = p[2];
-            return;
+            break;
         case kCGPathElementAddLineToPoint:
-            to = p[0];
+            add_segment(o, from, p[0], p[0], true);
+            o->previous = p[0];
+            break;
+        case kCGPathElementAddQuadCurveToPoint:
+            add_segment(o, from, p[0], from, false);
+            add_segment(o, p[0], p[1], p[1], false);
+            o->previous = p[1];
+            break;
+        case kCGPathElementAddCurveToPoint:
+            add_segment(o, from, p[0], from, false);
+            o->area += p[0].x * p[1].y - p[1].x * p[0].y;
+            add_segment(o, p[1], p[2], p[2], false);
+            o->previous = p[2];
             break;
         case kCGPathElementCloseSubpath:
-            to = o->start;
+            add_segment(o, from, o->start, from, true);
+            o->previous = o->start;
             break;
-        default:
-            return;
-    }
-    o->previous = to;
-    add_area(o, from, to);
-    add_edge(o, from, to, (from.y + to.y) * 0.5, true);
-
-    /* A stem edge at x = 0.98 is close to one at x = 0.02. Average their positions modulo one
-     * device pixel, weighting long edges more heavily. */
-    double length = fabs(to.y - from.y);
-    if (fabs(from.x - to.x) > 0.001) return;
-    double reach = o->em * 0.25, slack = o->em * 0.005;
-    if (from.x <= slack && from.x > -reach) o->left_cut += length;
-    if (from.x >= o->advance - slack && from.x < o->advance + reach) o->right_cut += length;
-    if (length < 1.0) return;
-    double angle = from.x * (2.0 * M_PI);
-    o->cosine += length * cos(angle);
-    o->sine += length * sin(angle);
-}
-
-enum {
-    DRAWN_MAX = 5,
-    DRAWN_EM = 32, /* The largest size in device pixels per em whose heights are measured. */
-    DRAWN_CELL = DRAWN_EM * 5 / 4 + 2,
-    DRAWN_ROWS = DRAWN_EM * 2,
-    DRAWN_BASE = DRAWN_EM * 5 / 4, /* Rows above the baseline. */
-};
-
-/* Returns how far the ink of one letter reaches from the baseline, upward for side 1 and downward
- * for side -1. The outermost row is usually covered in part. For a stem, the next row shows how
- * strong full coverage is. A horizontal bar covers as much as it is thick. */
-static double drawn_height(const uint8_t *cell, int side, bool stem) {
-    int step = side > 0 ? 1 : -1, first = side > 0 ? 0 : DRAWN_ROWS - 1;
-    for (int y = first; y >= 0 && y < DRAWN_ROWS; y += step) {
-        const uint8_t *row = cell + y * DRAWN_MAX * DRAWN_CELL;
-        int at = 0;
-        for (int x = 1; x < DRAWN_CELL; x++) {
-            if (row[x] > row[at]) at = x;
-        }
-        if (row[at] < 10) continue;
-        if (y + step < 0 || y + step >= DRAWN_ROWS) return 0.0;
-        const uint8_t *next = row + step * DRAWN_MAX * DRAWN_CELL;
-        double ink = row[at], full = ink;
-        if (stem) {
-            for (int x = 0; x < DRAWN_CELL; x++) full = fmax(full, next[x]);
-        } else {
-            full = fmin(255.0, ink + next[at]);
-        }
-        int rows = side > 0 ? DRAWN_BASE - y - 1 : y - DRAWN_BASE;
-        return rows + ink / full;
-    }
-    return 0.0;
-}
-
-void wui_tk_ct_measure_heights(CTFontRef font, CGFloat scale, wui_tk_ct_heights *out) {
-    enum { X, O, UPPER_H, UPPER_O, D, P, G, SEVEN, ZERO, Z, UPPER_E, LETTERS };
-    static const UniChar letters[LETTERS] = { 'x', 'o', 'H', 'O', 'd', 'p', 'g', '7', '0', 'z', 'E' };
-    static const struct { int flat, round, side, drawn; } sources[WUI_TK_CT_HEIGHT_MAX] = {
-        { X, O, -1, -1 }, { X, O, 1, 0 }, { UPPER_H, UPPER_O, 1, 1 },
-        { D, D, 1, 2 }, { P, G, -1, 3 }, { SEVEN, ZERO, 1, 4 },
-    };
-    static const int drawn_letters[DRAWN_MAX] = { Z, UPPER_E, D, P, SEVEN };
-    CGGlyph glyphs[LETTERS] = {0};
-    CGRect boxes[LETTERS];
-    CTFontGetGlyphsForCharacters(font, letters, glyphs, LETTERS);
-    CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, glyphs, boxes, LETTERS);
-
-    uint8_t pixels[DRAWN_ROWS * DRAWN_MAX * DRAWN_CELL];
-    CGContextRef ctx = NULL;
-    if (CTFontGetSize(font) * scale <= DRAWN_EM) {
-        memset(pixels, 0, sizeof(pixels));
-        ctx = CGBitmapContextCreate(pixels, DRAWN_MAX * DRAWN_CELL, DRAWN_ROWS, 8, DRAWN_MAX * DRAWN_CELL,
-                                    NULL, (CGBitmapInfo)kCGImageAlphaOnly);
-    }
-    if (ctx) {
-        CGContextSetShouldSmoothFonts(ctx, false);
-        CGContextScaleCTM(ctx, scale, scale);
-        for (int i = 0; i < DRAWN_MAX; i++) {
-            CGPoint at = { (i * DRAWN_CELL + 1) / scale, (DRAWN_ROWS - DRAWN_BASE) / scale };
-            if (glyphs[drawn_letters[i]]) CTFontDrawGlyphs(font, &glyphs[drawn_letters[i]], &at, 1, ctx);
-        }
-        CGContextRelease(ctx);
-    }
-
-    out->count = 0;
-    for (int i = 0; i < WUI_TK_CT_HEIGHT_MAX; i++) {
-        int flat = sources[i].flat, over = sources[i].round, side = sources[i].side, drawn = sources[i].drawn;
-        if (!glyphs[flat] || !glyphs[over]) continue;
-        wui_tk_ct_height h = {
-            .flat = scale * (side > 0 ? CGRectGetMaxY(boxes[flat]) : CGRectGetMinY(boxes[flat])),
-            .round = scale * (side > 0 ? CGRectGetMaxY(boxes[over]) : CGRectGetMinY(boxes[over])),
-            .side = side,
-        };
-        h.row = round(h.flat);
-        if (ctx && drawn >= 0 && glyphs[drawn_letters[drawn]]) {
-            bool stem = drawn_letters[drawn] == D || drawn_letters[drawn] == P;
-            double row = side * round(drawn_height(pixels + drawn * DRAWN_CELL, side, stem));
-            /* A larger difference means that the letter does not have the expected shape. */
-            if (fabs(row - h.flat) < 1.0) h.row = row;
-        }
-        out->items[out->count++] = h;
     }
 }
 
-/* Returns the new height of y. Points between two fixed edges keep their relative position, and
+static int compare_edges(const void *a, const void *b) {
+    double x = ((const ct_edge *)a)->at, y = ((const ct_edge *)b)->at;
+    return (x > y) - (x < y);
+}
+
+static void sort_edges(ct_edges *edges, double area) {
+    qsort(edges->items, (size_t)edges->count, sizeof(edges->items[0]), compare_edges);
+    /* PostScript outlines run counterclockwise around ink. */
+    for (int i = 0; i < edges->count && area > 0.0; i++) edges->items[i].side *= -1;
+}
+
+/* Joins the two edges of each stroke thinner than limit, the thinnest first. Skips edges shorter
+ * than length. */
+static void pair_edges(ct_edges *edges, double limit, double length, bool stem) {
+    for (;;) {
+        ct_edge *low = NULL, *high = NULL;
+        double best = limit;
+        for (int i = 0; i < edges->count; i++) {
+            ct_edge *a = &edges->items[i];
+            if (a->side > 0 || a->mate >= 0 || a->length < length) continue;
+            for (int j = i + 1; j < edges->count; j++) {
+                ct_edge *b = &edges->items[j];
+                double thickness = b->at - a->at;
+                if (b->side < 0 || b->mate >= 0 || b->length < length || thickness < 0.2 || thickness >= best ||
+                    fmin(a->to, b->to) <= fmax(a->from, b->from)) continue;
+                low = a;
+                high = b;
+                best = thickness;
+            }
+        }
+        if (!low) return;
+        low->mate = (int)(high - edges->items);
+        high->mate = (int)(low - edges->items);
+        low->stem = high->stem = stem;
+    }
+}
+
+/* Returns the outline of glyph in device pixels and finds its edges. */
+static CGPathRef load_outline(CTFontRef font, CGGlyph glyph, double scale, ct_outline *o) {
+    CGAffineTransform to_pixels = CGAffineTransformMakeScale(scale, scale);
+    CGPathRef path = CTFontCreatePathForGlyph(font, glyph, &to_pixels);
+    double em = CTFontGetSize(font) * scale;
+    *o = (ct_outline){0};
+    if (!path) return NULL;
+    CGPathApply(path, o, collect);
+    sort_edges(&o->rows, o->area);
+    sort_edges(&o->columns, o->area);
+    pair_edges(&o->rows, em * 0.25, 0.0, false);
+    /* Stems, including the sides of an o, belong together even if a shorter edge lies between. */
+    pair_edges(&o->columns, em * 0.25, em * 0.15, true);
+    pair_edges(&o->columns, em * 0.25, 0.0, false);
+    return path;
+}
+
+/* Returns the new position of at. Points between two fixed edges keep their relative position, and
  * points outside move with the nearest edge. */
-static double fit_height(const ct_outline *o, double y) {
-    const ct_edge *below = NULL, *above = NULL;
-    for (int i = 0; i < o->count; i++) {
-        const ct_edge *e = &o->edges[i];
-        if (!e->fixed) continue;
-        if (e->y <= y && (!below || e->y > below->y)) below = e;
-        if (e->y >= y && (!above || e->y < above->y)) above = e;
+static double fit_position(const ct_edges *edges, double at) {
+    const ct_edge *low = NULL, *high = NULL;
+    for (int i = 0; i < edges->count; i++) {
+        const ct_edge *e = &edges->items[i];
+        if (e->fixed && e->at <= at) low = e;
+        if (e->fixed && e->at >= at && !high) high = e;
     }
-    if (!below && !above) return y;
-    if (!below) return y + above->fitted - above->y;
-    if (!above || above->y <= below->y) return y + below->fitted - below->y;
-    double share = (y - below->y) / (above->y - below->y);
-    return below->fitted + share * (above->fitted - below->fitted);
+    if (!low && !high) return at;
+    if (!low) return at + high->fitted - high->at;
+    if (!high || high->at <= low->at) return at + low->fitted - low->at;
+    return low->fitted + (at - low->at) / (high->at - low->at) * (high->fitted - low->fitted);
 }
 
-/* A stroke close to a whole number of pixels gets exactly that thickness. Others keep theirs, so
- * that light and bold faces still differ. */
-static double fit_thickness(double thickness) {
-    double whole = round(thickness);
-    return whole >= 1.0 && fabs(thickness - whole) <= 0.25 ? whole : thickness;
+/* Returns whether a single edge is straight and long enough to be the end of a stroke. */
+static bool is_end(const ct_edge *e) {
+    return e->flat && e->length >= 0.6;
 }
 
-/* Returns whether a stroke can move from [bottom, top] to [low, high] without passing a fixed
- * edge or closing a gap of up to a pixel. */
-static bool has_room(const ct_outline *o, double bottom, double top, double low, double high) {
-    const double slack = 1e-6;
-    for (int i = 0; i < o->count; i++) {
-        const ct_edge *e = &o->edges[i];
-        if (!e->fixed) continue;
-        if (e->y <= bottom && low - e->fitted < fmin(bottom - e->y, 1.0) - slack) return false;
-        if (e->y >= top && e->fitted - high < fmin(e->y - top, 1.0) - slack) return false;
+static void fix_edge(ct_edge *e, double fitted) {
+    e->fitted = fitted;
+    e->fixed = true;
+}
+
+/* Returns the thickness that replaces that of a stroke. Strokes similar to the stems of the font
+ * follow them, so that no letter looks bolder than the others. Most text at 1x has stems of up to
+ * one and a half pixels, which look sharp only at exactly one. Thicker stems change less, so that
+ * regular and bold faces still differ. */
+static double fit_thickness(const wui_tk_ct_metrics *m, double thickness) {
+    double stem = m->stem > 0.0 ? m->stem : thickness, whole = fmax(1.0, round(stem));
+    bool similar = thickness > stem * 0.65 && thickness < stem * 1.2;
+    return similar && fabs(stem - whole) <= (whole < 2.0 ? 0.6 : 0.25) ? whole : thickness;
+}
+
+/* Returns whether fixed edges leave room for an edge that moves to target. Edges of the same side
+ * may meet, but a shape or a gap between two edges keeps up to a pixel and about two thirds of its
+ * size, which an accent needs to stay recognizable. */
+static bool has_room(const ct_edges *edges, const ct_edge *e, double target) {
+    for (int i = 0; i < edges->count; i++) {
+        const ct_edge *f = &edges->items[i];
+        if (!f->fixed || f == e) continue;
+        double before = e->at - f->at, after = target - f->fitted;
+        double least = f->side == e->side ? 0.0 : fmax(fmin(fabs(before), 1.0), fabs(before) * 0.65) - 1e-6;
+        if (before >= 0.0 ? after < least : -after < least) return false;
     }
     return true;
 }
 
-/* Joins the bottom and top edges of each stroke thinner than limit, the thinnest first. */
-static void pair_edges(ct_outline *o, double limit) {
-    for (;;) {
-        ct_edge *bottom = NULL, *top = NULL;
-        double best = limit;
-        for (int i = 0; i < o->count; i++) {
-            ct_edge *a = &o->edges[i];
-            if (a->side > 0 || a->mate >= 0) continue;
-            for (int j = 0; j < o->count; j++) {
-                ct_edge *b = &o->edges[j];
-                double thickness = b->y - a->y;
-                if (b->side < 0 || b->mate >= 0 || thickness < 0.2 || thickness >= best ||
-                    fmin(a->right, b->right) <= fmax(a->left, b->left)) continue;
-                bottom = a;
-                top = b;
-                best = thickness;
-            }
-        }
-        if (!bottom) return;
-        bottom->mate = (int)(top - o->edges);
-        top->mate = (int)(bottom - o->edges);
+/* Completes the strokes that have one fixed edge, and then moves every other stroke and straight
+ * edge to a whole pixel. Leaves a long stroke alone if it would move by more than limit. */
+static void fit_strokes(ct_edges *edges, const wui_tk_ct_metrics *m, double limit) {
+    for (int i = 0; i < edges->count; i++) {
+        ct_edge *e = &edges->items[i], *mate = e->mate >= 0 ? &edges->items[e->mate] : e;
+        if (e->fixed && !mate->fixed) fix_edge(mate, e->fitted - e->side * fit_thickness(m, fabs(e->at - mate->at)));
+    }
+    for (int i = 0; i < edges->count; i++) {
+        ct_edge *e = &edges->items[i], *mate = e->mate >= 0 ? &edges->items[e->mate] : e;
+        if (e->fixed || (mate == e && !is_end(e))) continue;
+        double thickness = mate == e ? 0.0 : fit_thickness(m, mate->at - e->at);
+        double exact = (fit_position(edges, e->at) + fit_position(edges, mate->at) - thickness) * 0.5;
+        double low = round(exact), high = low + thickness;
+        if ((e->stem && fabs(low - exact) > limit) || !has_room(edges, e, low) || !has_room(edges, mate, high)) continue;
+        fix_edge(e, low);
+        fix_edge(mate, high);
     }
 }
 
-/* Fixes the edges at shared heights, so that all letters of a line agree on them. */
-static void fit_heights(ct_outline *o, const wui_tk_ct_heights *heights, double tolerance) {
-    for (int i = 0; i < o->count; i++) {
-        ct_edge *e = &o->edges[i];
+/* Moves the edges at the shared heights first, so that all letters of a line agree on them. */
+static void fit_rows(ct_edges *edges, const wui_tk_ct_metrics *m, double tolerance) {
+    for (int i = 0; i < edges->count; i++) {
+        ct_edge *e = &edges->items[i];
         double nearest = INFINITY;
-        for (int k = 0; k < heights->count; k++) {
-            const wui_tk_ct_height *h = &heights->items[k];
-            double distance = fabs(e->y - h->flat);
-            if (h->side != e->side || distance >= nearest || e->y < fmin(h->flat, h->round) - tolerance ||
-                e->y > fmax(h->flat, h->round) + tolerance) continue;
+        for (size_t k = 0; k < sizeof(m->heights) / sizeof(m->heights[0]); k++) {
+            double flat = m->heights[k].flat, over = m->heights[k].round, distance = fabs(e->at - flat);
+            if (m->heights[k].side != e->side || distance >= nearest || e->at < fmin(flat, over) - tolerance ||
+                e->at > fmax(flat, over) + tolerance) continue;
             nearest = distance;
-            e->fitted = h->row;
-            e->fixed = true;
+            fix_edge(e, m->heights[k].row);
         }
     }
-    for (int i = 0; i < o->count; i++) {
-        const ct_edge *e = &o->edges[i];
-        ct_edge *mate = e->mate >= 0 ? &o->edges[e->mate] : NULL;
-        if (!e->fixed || !mate || mate->fixed) continue;
-        mate->fitted = e->fitted - e->side * fit_thickness(fabs(e->y - mate->y));
-        mate->fixed = true;
-    }
+    fit_strokes(edges, m, 0.5);
 }
 
-/* Puts the other strokes, such as crossbars and accents, on pixel rows from the bottom up. */
-static void fit_strokes(ct_outline *o) {
-    for (;;) {
-        ct_edge *e = NULL;
-        for (int i = 0; i < o->count; i++) {
-            ct_edge *c = &o->edges[i];
-            if (!c->fixed && !c->visited && (!e || c->y < e->y)) e = c;
-        }
-        if (!e) return;
-        ct_edge *mate = e->mate >= 0 ? &o->edges[e->mate] : NULL;
-        e->visited = true;
-        if (mate) mate->visited = true;
-        /* A single edge has to be a straight one, such as the top of a t. */
-        if (!mate && (!e->flat || e->length < 1.0)) continue;
+/* Moves the outermost stems first, or the ends of the strokes in a glyph without stems. The ink
+ * reaches from ink[0] to ink[1] and has to stay between limits[0] and limits[1]. Returns the
+ * horizontal offset of the outline. */
+static double fit_columns(ct_edges *edges, const wui_tk_ct_metrics *m, double phase, const double ink[2],
+                          const double limits[2]) {
+    ct_edge *first = NULL, *last = NULL;
+    int stems = 0;
+    double solid = 0.0; /* Thickness of all stems. */
+    for (int i = 0; i < edges->count; i++) {
+        const ct_edge *e = &edges->items[i];
+        if (!e->stem || e->side > 0) continue;
+        stems++;
+        solid += fit_thickness(m, edges->items[e->mate].at - e->at);
+    }
+    for (int i = 0; i < edges->count; i++) {
+        ct_edge *e = &edges->items[i];
+        if (stems ? !e->stem : !is_end(e)) continue;
+        if (e->side < 0 && !first) first = e;
+        if (e->side > 0) last = e;
+    }
+    if (!first || !last || last->at <= first->at) return phase;
 
-        double top = mate ? mate->y : e->y;
-        double thickness = mate ? fit_thickness(top - e->y) : 0.0;
-        double low = (fit_height(o, e->y) + fit_height(o, top) - thickness) * 0.5;
-        /* Put the bottom or the top of the stroke on a pixel row, whichever is closer. */
-        double by_bottom = round(low), by_top = round(low + thickness) - thickness;
-        double target = fabs(by_bottom - low) <= fabs(by_top - low) ? by_bottom : by_top;
-        if (!has_room(o, e->y, top, target, target + thickness)) {
-            target += target > low ? -1.0 : 1.0;
-            if (!has_room(o, e->y, top, target, target + thickness)) continue;
+    double size = last->at - first->at, width = fmax(1.0, round(size));
+    double least = fmax(solid + stems - 1, size - 1.0);
+    if (stems == 1) width = solid;
+    /* The two spaces of an m get the same whole width. */
+    if (stems == 3) width = solid + 2.0 * round((size - solid) * 0.5);
+    for (int tries = 0; tries < 2 && width >= least; tries++, width -= 1.0) {
+        fix_edge(first, 0.0);
+        fix_edge(last, width);
+        fit_strokes(edges, m, 0.3);
+        double low = limits[0] - fit_position(edges, ink[0]), high = limits[1] - fit_position(edges, ink[1]);
+        /* With this much room there is a column for every phase, so the glyph looks the same
+         * everywhere in a line. */
+        if (high - low >= 0.75) {
+            double start = round((first->at + last->at - width) * 0.5 + phase);
+            return fmax(ceil(low + phase), fmin(start, floor(high + phase)));
         }
-        e->fitted = target;
-        e->fixed = true;
-        if (mate) {
-            mate->fitted = target + thickness;
-            mate->fixed = true;
-        }
+        for (int i = 0; i < edges->count; i++) edges->items[i].fixed = false;
+    }
+    /* Without room for that, only move the first edge to a column. */
+    return round(first->at + phase) - first->at;
+}
+
+/* Returns the number of pixel rows that macOS fills from the baseline to the top of glyph. It
+ * rounds the heights of letters at some sizes, often up, and text should keep its size. */
+static double drawn_rows(CTFontRef font, CGGlyph glyph, double scale) {
+    enum { SIZE = 64, ABOVE = 48 };
+    uint8_t pixels[SIZE * SIZE] = {0};
+    CGContextRef ctx = CGBitmapContextCreate(pixels, SIZE, SIZE, 8, SIZE, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+    if (!ctx) return 0.0;
+    CGContextSetShouldSmoothFonts(ctx, false);
+    CGContextScaleCTM(ctx, scale, scale);
+    CGPoint origin = { 8.0 / scale, (SIZE - ABOVE) / scale };
+    CTFontDrawGlyphs(font, &glyph, &origin, 1, ctx);
+    CGContextRelease(ctx);
+    int i = 0;
+    while (i < SIZE * SIZE && pixels[i] < 128) i++;
+    return ABOVE - i / SIZE;
+}
+
+void wui_tk_ct_measure(CTFontRef font, CGFloat scale, wui_tk_ct_metrics *out) {
+    /* Flat and round letters that end at the same height. */
+    static const struct { UniChar letters[2]; int side; } sources[] = {
+        { { 'z', 'o' }, -1 }, { { 'p', 'g' }, -1 }, { { 'z', 'o' }, 1 },
+        { { 'E', 'O' }, 1 }, { { 'd', 'd' }, 1 }, { { '7', '0' }, 1 },
+    };
+    *out = (wui_tk_ct_metrics){ .measured = true };
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        CGGlyph glyphs[2];
+        CGRect boxes[2];
+        if (!CTFontGetGlyphsForCharacters(font, sources[i].letters, glyphs, 2)) continue;
+        CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, glyphs, boxes, 2);
+        bool top = sources[i].side > 0;
+        double flat = scale * (top ? CGRectGetMaxY(boxes[0]) : CGRectGetMinY(boxes[0]));
+        double row = top ? drawn_rows(font, glyphs[0], scale) : round(flat);
+        out->heights[i].side = sources[i].side;
+        out->heights[i].flat = flat;
+        out->heights[i].round = scale * (top ? CGRectGetMaxY(boxes[1]) : CGRectGetMinY(boxes[1]));
+        /* A larger difference means that the letter was too large or too thin to measure. */
+        out->heights[i].row = fabs(row - flat) < 1.0 ? row : round(flat);
+    }
+
+    UniChar letter = 'H';
+    CGGlyph glyph;
+    ct_outline o;
+    if (!CTFontGetGlyphsForCharacters(font, &letter, &glyph, 1)) return;
+    CGPathRelease(load_outline(font, glyph, scale, &o));
+    for (int i = o.columns.count - 1; i >= 0; i--) {
+        const ct_edge *e = &o.columns.items[i];
+        if (e->stem && e->side < 0) out->stem = o.columns.items[e->mate].at - e->at;
     }
 }
 
 typedef struct ct_rebuild {
     const ct_outline *outline;
     CGMutablePathRef path;
-    double shift;
+    double offset;
 } ct_rebuild;
-
-static CGPoint fit_point(const ct_rebuild *r, CGPoint p) {
-    return CGPointMake(p.x + r->shift, fit_height(r->outline, p.y));
-}
 
 static void append_fitted(void *context, const CGPathElement *element) {
     const ct_rebuild *r = context;
-    CGPoint a, b, c;
+    static const int counts[] = { 1, 1, 2, 3, 0 }; /* Points of each element type. */
+    CGPoint p[3];
+    for (int i = 0; i < counts[element->type]; i++) {
+        p[i].x = fit_position(&r->outline->columns, element->points[i].x) + r->offset;
+        p[i].y = fit_position(&r->outline->rows, element->points[i].y);
+    }
     switch (element->type) {
-        case kCGPathElementMoveToPoint:
-            a = fit_point(r, element->points[0]);
-            CGPathMoveToPoint(r->path, NULL, a.x, a.y);
-            break;
-        case kCGPathElementAddLineToPoint:
-            a = fit_point(r, element->points[0]);
-            CGPathAddLineToPoint(r->path, NULL, a.x, a.y);
-            break;
+        case kCGPathElementMoveToPoint: CGPathMoveToPoint(r->path, NULL, p[0].x, p[0].y); break;
+        case kCGPathElementAddLineToPoint: CGPathAddLineToPoint(r->path, NULL, p[0].x, p[0].y); break;
         case kCGPathElementAddQuadCurveToPoint:
-            a = fit_point(r, element->points[0]);
-            b = fit_point(r, element->points[1]);
-            CGPathAddQuadCurveToPoint(r->path, NULL, a.x, a.y, b.x, b.y);
+            CGPathAddQuadCurveToPoint(r->path, NULL, p[0].x, p[0].y, p[1].x, p[1].y);
             break;
         case kCGPathElementAddCurveToPoint:
-            a = fit_point(r, element->points[0]);
-            b = fit_point(r, element->points[1]);
-            c = fit_point(r, element->points[2]);
-            CGPathAddCurveToPoint(r->path, NULL, a.x, a.y, b.x, b.y, c.x, c.y);
+            CGPathAddCurveToPoint(r->path, NULL, p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y);
             break;
-        case kCGPathElementCloseSubpath:
-            CGPathCloseSubpath(r->path);
-            break;
+        case kCGPathElementCloseSubpath: CGPathCloseSubpath(r->path); break;
     }
 }
 
-CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, const wui_tk_ct_heights *heights, CGGlyph glyph,
+/* Returns how much of the space beside a glyph has to remain. About a third of a pixel on each side
+ * keeps most neighbors at least one column apart. The parts of a ligature reach past the advance. */
+static double least_space(double space) {
+    return space < 0.0 ? space - 0.5 : fmin(space * 0.4, 0.32);
+}
+
+CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, const wui_tk_ct_metrics *metrics, CGGlyph glyph,
                                        CGFloat scale, CGFloat phase, CGFloat width) {
-    CGAffineTransform to_pixels = CGAffineTransformMakeScale(scale, scale);
-    CGPathRef path = CTFontCreatePathForGlyph(font, glyph, &to_pixels);
+    ct_outline o;
+    CGPathRef path = load_outline(font, glyph, scale, &o);
     if (!path) return NULL;
     CGRect box = CGPathGetPathBoundingBox(path);
-    CGSize advance = CGSizeZero;
-    CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyph, &advance, 1);
-    ct_outline o = { .advance = advance.width * scale, .em = CTFontGetSize(font) * scale };
-    if (!CGRectIsEmpty(box)) CGPathApply(path, &o, collect);
+    double em = CTFontGetSize(font) * scale;
+    double advance = CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyph, NULL, 1) * scale;
 
-    /* Half a pixel of space on each side keeps the shifted ink inside. */
-    double end = width > 0.0 ? width : o.advance;
-    bool inside = CGRectGetMinX(box) >= 0.5 && CGRectGetMaxX(box) <= end - 0.5;
     /* A joining form or a box drawing character ends in a straight cut where the next glyph
-     * continues its stroke, or fills the line to meet the glyph above or below. Cuts are at
-     * least 0.06 em tall in the macOS fonts, and the ends of serifs at most 0.045 em. */
-    bool joins = fmax(o.left_cut, o.right_cut) >= o.em * 0.05 ||
-                 CGRectGetMaxY(box) >= CTFontGetAscent(font) * scale ||
-                 CGRectGetMinY(box) <= -CTFontGetDescent(font) * scale;
-    bool fit_rows = !joins && o.advance > 0.0 && !o.overflow;
-    if (CGRectIsEmpty(box) || !(inside || fit_rows)) {
+     * continues its stroke. Cuts are at least 0.06 em tall in the macOS fonts, and the ends of
+     * serifs at most 0.045 em. */
+    bool joins = CGRectIsEmpty(box) || advance <= 0.0 || o.rows.count == EDGE_MAX || o.columns.count == EDGE_MAX;
+    for (int i = 0; i < o.columns.count; i++) {
+        const ct_edge *e = &o.columns.items[i];
+        /* How far the edge lies outside the advance. Ligatures reach further. */
+        double over = fmax(-e->at, e->at - advance);
+        joins |= e->flat && e->length >= em * 0.05 && over >= em * -0.005 && over < em * 0.25;
+    }
+    if (joins) {
         CGPathRelease(path);
         return NULL;
     }
-
-    double shift = phase;
-    /* Curves and opposing edges may leave less than one pixel of signal. */
-    if (inside && hypot(o.cosine, o.sine) >= 1.0) {
-        double offset = atan2(o.sine, o.cosine) / (2.0 * M_PI);
-        shift = round(phase + offset) - offset;
+    /* A glyph that fills the line has to meet the ones above and below. */
+    if (CGRectGetMaxY(box) < CTFontGetAscent(font) * scale && CGRectGetMinY(box) > -CTFontGetDescent(font) * scale) {
+        fit_rows(&o.rows, metrics, em * 0.012);
     }
-    if (fit_rows) {
-        /* PostScript outlines run counterclockwise around ink. */
-        for (int i = 0; i < o.count && o.area > 0.0; i++) o.edges[i].side = -o.edges[i].side;
-        pair_edges(&o, o.em * 0.25);
-        fit_heights(&o, heights, o.em * 0.012);
-        fit_strokes(&o);
-    }
-    ct_rebuild r = { .outline = &o, .path = CGPathCreateMutable(), .shift = shift };
+    double end = width > 0.0 ? width : advance, ink[2] = { CGRectGetMinX(box), CGRectGetMaxX(box) };
+    double limits[2] = { least_space(ink[0]), end - least_space(end - ink[1]) };
+    ct_rebuild r = { .outline = &o, .path = CGPathCreateMutable() };
+    r.offset = fit_columns(&o.columns, metrics, phase, ink, limits);
     if (r.path) CGPathApply(path, &r, append_fitted);
     CGPathRelease(path);
     return r.path;

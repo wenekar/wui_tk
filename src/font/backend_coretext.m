@@ -28,7 +28,7 @@ typedef struct wui_tk_ct_face {
     CTFontRef ct_font;
     CTFontRef scaled_fonts[WUI_TK_CT_SCALED_CACHE];
     CGFloat scaled_sizes[WUI_TK_CT_SCALED_CACHE];
-    wui_tk_ct_heights scaled_heights[WUI_TK_CT_SCALED_CACHE]; /* Empty until a glyph needs them. */
+    wui_tk_ct_metrics scaled_metrics[WUI_TK_CT_SCALED_CACHE]; /* Empty until a glyph needs them. */
     uint8_t scaled_next;
     bool is_color;
     hb_blob_t *hb_blob;
@@ -444,21 +444,21 @@ static CTFontRef ct_be_scaled_font(wui_tk_ct_face *bf, CGFloat want_size) {
     }
     bf->scaled_fonts[slot] = scaled;
     bf->scaled_sizes[slot] = want_size;
-    bf->scaled_heights[slot].count = 0;
+    bf->scaled_metrics[slot].measured = false;
     return scaled;
 }
 
-/* Returns the shared heights of a font that ct_be_scaled_font returned for bf. */
-static const wui_tk_ct_heights *ct_be_scaled_heights(wui_tk_ct_face *bf, CTFontRef scaled) {
+/* Returns the shared metrics of a font that ct_be_scaled_font returned for bf. */
+static const wui_tk_ct_metrics *ct_be_scaled_metrics(wui_tk_ct_face *bf, CTFontRef scaled) {
     int slot = 0;
     while (slot < WUI_TK_CT_SCALED_CACHE - 1 && bf->scaled_fonts[slot] != scaled) {
         slot++;
     }
-    wui_tk_ct_heights *heights = &bf->scaled_heights[slot];
-    if (heights->count == 0) {
-        wui_tk_ct_measure_heights(scaled, 1.0, heights);
+    wui_tk_ct_metrics *metrics = &bf->scaled_metrics[slot];
+    if (!metrics->measured) {
+        wui_tk_ct_measure(scaled, 1.0, metrics);
     }
-    return heights;
+    return metrics;
 }
 
 static void ct_trim_bitmap(wui_tk_raster_bitmap *bm, bool color) {
@@ -569,7 +569,7 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
     bool fit = dpr <= 1.0f && sys && !bf->is_color && !has_xf &&
         (sys->hint_style == WUI_TK_FONT_HINT_AUTO || sys->hint_style == WUI_TK_FONT_HINT_FULL) &&
         sys->aa_mode != WUI_TK_FONT_AA_MONO && !(style_flags & WUI_TK_FONT_RASTER_NO_SUBPX);
-    CGPathRef path = fit ? wui_tk_ct_create_fitted_path(scaled_font, ct_be_scaled_heights(bf, scaled_font),
+    CGPathRef path = fit ? wui_tk_ct_create_fitted_path(scaled_font, ct_be_scaled_metrics(bf, scaled_font),
                                                         gid, 1.0, subpx, 0.0) : NULL;
     if (path) {
         bbox = CGPathGetPathBoundingBox(path);

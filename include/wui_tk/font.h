@@ -36,8 +36,8 @@ typedef struct wui_tk_font_session wui_tk_font_session;
  * uses light vertical hinting and higher contrast for Noto Sans and Noto Sans
  * Mono. It can shift upright glyphs up to half a device pixel horizontally.
  * At a device pixel ratio of 1 or less, Core Text AUTO and FULL move horizontal
- * strokes to whole device pixels and align vertical stems by up to half a device
- * pixel. None of these changes affects advances. */
+ * and vertical strokes to whole device pixels and round their thickness. None of
+ * these changes affects advances. */
 typedef enum wui_tk_font_hint_style {
     WUI_TK_FONT_HINT_AUTO = 0,
     WUI_TK_FONT_HINT_NONE = 1,
