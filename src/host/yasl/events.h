@@ -7,6 +7,12 @@
 #include <yasl/yasl.h>
 #include <stdint.h>
 
+static inline bool wui_tk_yasl_try_copy_text(void *userdata, const char *text)
+{
+    (void)userdata;
+    return yasl_clipboard_set(YASL_CLIPBOARD, text) == 0;
+}
+
 static inline void wui_tk_yasl_request_paste(
     wui_tk_surface *ui, yasl_surface *native, enum yasl_selection selection)
 {

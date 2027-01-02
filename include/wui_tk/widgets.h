@@ -209,8 +209,9 @@ WUI_TK_EXPORT wui_tk_status wui_tk_input_set_placeholder(wui_tk_input *in, const
 WUI_TK_EXPORT void wui_tk_input_set_action_id(wui_tk_input *in, int32_t id);
 /* Selects all input text. Accepts NULL. */
 WUI_TK_EXPORT void wui_tk_input_select_all(wui_tk_input *in);
-/* Runs the edit command on the input. Returns false for a NULL input, an unrecognized
- * command, or a command that cannot run in the current state. */
+/* Returns true if the input consumes the command. Cut consumes the command
+ * even if copying fails, preserving text, selection, and history on failure.
+ * Returns false for a NULL input or an unhandled command. */
 WUI_TK_EXPORT bool wui_tk_input_command(wui_tk_input *in, wui_tk_edit_command command);
 /* Returns whether the edit command can run in the current input state. Returns false for a
  * NULL input, undo or redo without history, copy or cut without a selection or copy

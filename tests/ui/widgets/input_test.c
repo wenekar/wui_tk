@@ -817,6 +817,54 @@ static void clipboard_commands_follow_the_host_test(void) {
     wui_tk_widget_destroy(wui_tk_input_widget(&in));
 }
 
+struct clipboard_probe {
+    int attempts;
+    int fallback_calls;
+    bool accept;
+};
+
+static bool try_copy(void *userdata, const char *text) {
+    struct clipboard_probe *probe = userdata;
+    assert(!strcmp(text, "\xc3\xa9"));
+    ++probe->attempts;
+    return probe->accept;
+}
+
+static void fallback_copy(void *userdata, wui_tk_str text) {
+    (void)text;
+    ++((struct clipboard_probe *)userdata)->fallback_calls;
+}
+
+static void retry_cut_test(void) {
+    const wui_tk_surface_host host = { .try_copy_text = try_copy, .copy_text = fallback_copy };
+    struct clipboard_probe probe = {0};
+    struct fixture f;
+    setup_host_scaled(&f, &host, &probe, "caf", (wui_tk_css_scale_ctx){0});
+    assert(wui_tk_input_insert_text(&f.in, "\xc3\xa9"));
+    assert(wui_tk_input_insert_text(&f.in, "!"));
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(key(&f, WUI_TK_UI_KEY_LEFT, WUI_TK_UI_MOD_SHIFT));
+    int changes = f.changes;
+    wui_tk_ui_event cut = wui_tk_ui_event_shortcut(0, WUI_TK_EDIT_CUT, 0);
+    assert(wui_tk_surface_dispatch(&f.surface, &cut));
+    assert(probe.attempts == 1 && !probe.fallback_calls);
+    assert(f.changes == changes && !strcmp(text(&f), "caf\xc3\xa9"));
+    assert(wui_tk_input_caret(&f.in) == 3);
+    size_t lo, hi;
+    assert(wui_tk_input_selection(&f.in, &lo, &hi) && lo == 3 && hi == 5);
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(wui_tk_input_can_command(&f.in, WUI_TK_EDIT_REDO));
+
+    probe.accept = true;
+    assert(wui_tk_surface_dispatch(&f.surface, &cut));
+    assert(probe.attempts == 2 && !probe.fallback_calls);
+    assert(f.changes == changes + 1 && !strcmp(text(&f), "caf"));
+    assert(!wui_tk_input_can_command(&f.in, WUI_TK_EDIT_REDO));
+    assert(wui_tk_input_command(&f.in, WUI_TK_EDIT_UNDO));
+    assert(!strcmp(text(&f), "caf\xc3\xa9"));
+    teardown(&f);
+}
+
 static void copy_shortcut_test(void) {
     char *copied = NULL;
     const wui_tk_surface_host host = { .copy_text = keep_copied };
@@ -1575,6 +1623,7 @@ int main(void) {
     accessibility_selection_actions_test();
     fallback_part_colors_test();
     copy_shortcut_test();
+    retry_cut_test();
     clipboard_commands_follow_the_host_test();
     long_clipboard_and_kill_test();
     mac_editing_test();

@@ -144,6 +144,28 @@ static void edit_shortcut_runs_the_text_command_test(void)
     destroy_window(w, &in);
 }
 
+static void disconnected_cut_preserves_selection_test(void)
+{
+    wui_tk_input in;
+    wui_tk_yasl_window *w = make_window(&in, "draft");
+    wui_tk_surface *surface = wui_tk_yasl_ui_key_surface(w);
+    wui_tk_surface_focus(surface, &in.widget);
+    wui_tk_input_select_all(&in);
+    assert(wui_tk_input_can_command(&in, WUI_TK_EDIT_CUT));
+    assert(wui_tk_yasl_window_copy(w, WUI_TK_YASL_CLIPBOARD, "draft") == WUI_TK_ERR_IO);
+    wui_tk_input_event cut = {
+        .kind = WUI_TK_INPUT_KIND_SHORTCUT,
+        .shortcut = { .action = WUI_TK_COMMAND_CUT },
+    };
+    wui_tk_yasl_ui_test_route(w, &cut);
+    assert(!strcmp(wui_tk_input_text(&in), "draft"));
+    size_t start, end;
+    assert(wui_tk_input_selection(&in, &start, &end) && start == 0 && end == 5);
+    assert(!wui_tk_input_can_command(&in, WUI_TK_EDIT_UNDO));
+    assert(!wui_tk_surface_copy_text(surface, "draft"));
+    destroy_window(w, &in);
+}
+
 struct popup_close_probe {
     wui_tk_yasl_window *window;
     wui_tk_yasl_pointer pointer;
@@ -266,6 +288,7 @@ int main(void)
 {
     text_menu_test();
     edit_shortcut_runs_the_text_command_test();
+    disconnected_cut_preserves_selection_test();
     disabled_command_test();
     popup_shadow_press_test();
     menu_is_open_and_escape_test();

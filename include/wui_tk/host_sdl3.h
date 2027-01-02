@@ -81,9 +81,9 @@ WUI_TK_EXPORT void wui_tk_host_sdl3_destroy(wui_tk_host_sdl3_state *state);
 /* Initializes state for window (NULL selects headless operation at a device pixel ratio of
  * 1.0) and returns a wui_tk_surface_host wired to SDL3 clipboard, IME text-input area, and
  * platform double-click interval callbacks with userdata set to state. Keep state alive
- * while the surface uses the returned host; callers that override host callbacks such as
- * request_frame or open_url can read their own context from state->userdata. Returns a
- * zeroed host when state is NULL. */
+ * while the surface uses the returned host. Custom callbacks can read their own context
+ * from state->userdata. Override try_copy_text to replace the SDL3 clipboard writer.
+ * Returns a zeroed host when state is NULL. */
 WUI_TK_EXPORT wui_tk_surface_host wui_tk_host_sdl3_surface_host(
     wui_tk_host_sdl3_surface_state *state,
     struct SDL_Window *window);

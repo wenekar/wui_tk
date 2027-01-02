@@ -1,6 +1,3 @@
-#include <stdlib.h>
-#include <string.h>
-
 #include "host/yasl/events.h"
 #include "host/yasl/internal.h"
 #include "wui_tk/input.h"
@@ -129,40 +126,6 @@ static void window_ui_request_frame(void *userdata)
     wui_tk_yasl_window_redraw(w);
 }
 
-static void copy_clipboard_str(
-    wui_tk_yasl_window *w,
-    wui_tk_yasl_selection sel,
-    wui_tk_str text)
-{
-    if (!text.data || text.len == 0) {
-        wui_tk_yasl_window_copy(w, sel, "");
-        return;
-    }
-    char stack[512];
-    if (text.len < sizeof(stack)) {
-        memcpy(stack, text.data, text.len);
-        stack[text.len] = '\0';
-        wui_tk_yasl_window_copy(w, sel, stack);
-        return;
-    }
-    if (text.len == SIZE_MAX) {
-        return;
-    }
-    char *heap = malloc(text.len + 1);
-    if (!heap) {
-        return;
-    }
-    memcpy(heap, text.data, text.len);
-    heap[text.len] = '\0';
-    wui_tk_yasl_window_copy(w, sel, heap);
-    free(heap);
-}
-
-static void window_ui_copy_text(void *userdata, wui_tk_str text)
-{
-    copy_clipboard_str(userdata, WUI_TK_YASL_CLIPBOARD, text);
-}
-
 static void window_ui_paste_text(void *userdata)
 {
     wui_tk_yasl_window *w = userdata;
@@ -171,7 +134,8 @@ static void window_ui_paste_text(void *userdata)
 
 static void window_ui_copy_primary(void *userdata, wui_tk_str text)
 {
-    copy_clipboard_str(userdata, WUI_TK_YASL_PRIMARY, text);
+    /* The surface borrows the NUL-terminated string passed to wui_tk_surface_copy_primary(). */
+    (void)wui_tk_yasl_window_copy(userdata, WUI_TK_YASL_PRIMARY, text.data);
 }
 
 static void window_ui_paste_primary(void *userdata)
@@ -221,7 +185,7 @@ static uint32_t window_ui_double_click_interval_ms(void *userdata)
 
 const wui_tk_surface_host wui_tk_yasl_surface_host = {
     .request_frame = window_ui_request_frame,
-    .copy_text = window_ui_copy_text,
+    .try_copy_text = wui_tk_yasl_try_copy_text,
     .paste_text = window_ui_paste_text,
     .copy_primary = window_ui_copy_primary,
     .paste_primary = window_ui_paste_primary,

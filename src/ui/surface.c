@@ -48,7 +48,7 @@ wui_tk_surface *wui_tk_surface_create(const wui_tk_surface_host *host) {
 }
 
 bool wui_tk_surface_can_copy(const wui_tk_surface *surface) {
-    return surface && surface->impl.host.copy_text != NULL;
+    return surface && (surface->impl.host.try_copy_text || surface->impl.host.copy_text);
 }
 
 bool wui_tk_surface_can_paste(const wui_tk_surface *surface) {
@@ -56,10 +56,14 @@ bool wui_tk_surface_can_paste(const wui_tk_surface *surface) {
 }
 
 bool wui_tk_surface_copy_text(wui_tk_surface *surface, const char *text) {
-    if (!surface || !text || !surface->impl.host.copy_text) {
+    if (!text || !wui_tk_surface_can_copy(surface)) {
         return false;
     }
-    surface->impl.host.copy_text(surface->impl.host.userdata, wui_tk_cstr(text));
+    const wui_tk_surface_host *host = &surface->impl.host;
+    if (host->try_copy_text) {
+        return host->try_copy_text(host->userdata, text);
+    }
+    host->copy_text(host->userdata, wui_tk_cstr(text));
     return true;
 }
 

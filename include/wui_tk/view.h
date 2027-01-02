@@ -1710,9 +1710,12 @@ typedef struct wui_tk_text_input {
 /* Host callbacks supplied to wui_tk_surface_create() or wui_tk_surface_init().
  * Complete each paste request with a WUI_TK_EVENT_PASTE on the requesting
  * surface, in request order. Send empty text for a failed transfer.
- * Zero-initialized {0} uses no-op defaults. */
+ * Zero-initialize the host before setting callbacks. Copy callbacks borrow
+ * their strings until they return. Do not modify or destroy the requesting
+ * widget from a copy callback. */
 typedef struct wui_tk_surface_host {
     void (*request_frame)(void *userdata);
+    /* Use this callback for infallible copies. Cut treats its return as success. */
     void (*copy_text)(void *userdata, wui_tk_str text);
     void (*paste_text)(void *userdata);
     void *userdata;
@@ -1724,6 +1727,10 @@ typedef struct wui_tk_surface_host {
     /* Returns the hover delay in milliseconds before a tooltip appears. A NULL callback or
      * a return value of 0 selects WUI_TK_TOOLTIP_DELAY_MS. */
     uint32_t (*tooltip_delay_ms)(void *userdata);
+    /* Takes precedence over copy_text. Return true if the clipboard accepted
+     * the NUL-terminated UTF-8 string. A false result preserves the selection
+     * on Cut and does not invoke copy_text. */
+    bool (*try_copy_text)(void *userdata, const char *text);
 } wui_tk_surface_host;
 
 typedef void (*wui_tk_post_fn)(struct wui_tk_surface *surface, void *userdata);
@@ -2016,14 +2023,15 @@ WUI_TK_EXPORT bool wui_tk_surface_tick(struct wui_tk_surface *surface, uint64_t 
  * surface or when surface is idle. */
 WUI_TK_EXPORT uint64_t wui_tk_surface_next_deadline(const struct wui_tk_surface *surface);
 
-/* Returns true when the host of surface provides a copy-text callback. Returns false for a
- * NULL surface. */
+/* Returns true if the host provides try_copy_text or copy_text. A NULL surface
+ * returns false. The clipboard can still reject the next copy. */
 WUI_TK_EXPORT bool wui_tk_surface_can_copy(const struct wui_tk_surface *surface);
 /* Returns true when the host of surface provides a paste-text callback. Returns false for a
  * NULL surface. */
 WUI_TK_EXPORT bool wui_tk_surface_can_paste(const struct wui_tk_surface *surface);
-/* Copies text through the copy-text host callback of surface. Returns false when surface,
- * text, or the copy-text callback is NULL. */
+/* Passes the NUL-terminated UTF-8 string to try_copy_text, or to copy_text if
+ * try_copy_text is absent. Returns false if the host rejects the copy, neither
+ * callback exists, or surface or text is NULL. */
 WUI_TK_EXPORT bool wui_tk_surface_copy_text(struct wui_tk_surface *surface, const char *text);
 /* Requests clipboard text for the currently focused widget. The reply follows
  * that widget across focus changes and is discarded if the widget detaches.

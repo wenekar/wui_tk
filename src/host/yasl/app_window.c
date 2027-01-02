@@ -10,7 +10,6 @@
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 static enum yasl_cursor translate_cursor(wui_tk_cursor cursor) {
     switch (cursor) {
@@ -311,26 +310,6 @@ static void yasl_app_on_event(void *userdata, const yasl_event *event) {
     }
 }
 
-static void yasl_app_copy(void *userdata, wui_tk_str text) {
-    (void)userdata;
-    if (!text.data) {
-        text.len = 0u;
-    }
-    if (text.len == SIZE_MAX) {
-        return;
-    }
-    char *copy = malloc(text.len + 1u);
-    if (!copy) {
-        return;
-    }
-    if (text.len) {
-        memcpy(copy, text.data, text.len);
-    }
-    copy[text.len] = '\0';
-    (void)yasl_clipboard_set(YASL_CLIPBOARD, copy);
-    free(copy);
-}
-
 static void yasl_app_paste(void *userdata) {
     yasl_app_window *state = userdata;
     wui_tk_app_window *window = yasl_surface_get_userdata(state->surface);
@@ -414,7 +393,7 @@ static wui_tk_status yasl_app_open(
 #endif
     }
     window->ui_host = (wui_tk_surface_host){
-        .copy_text = yasl_app_copy,
+        .try_copy_text = wui_tk_yasl_try_copy_text,
         .paste_text = yasl_app_paste,
         .userdata = state,
         .double_click_interval_ms = yasl_app_double_click_interval,

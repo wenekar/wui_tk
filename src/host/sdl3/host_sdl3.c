@@ -144,6 +144,11 @@ static wui_tk_vec2i hs3_window_pixel_size(struct SDL_Window *window) {
     return wui_tk_vec2i_make(0, 0);
 }
 
+static bool hs3_surface_try_copy(void *userdata, const char *text) {
+    (void)userdata;
+    return SDL_SetClipboardText(text);
+}
+
 static void hs3_surface_copy(void *userdata, wui_tk_str text) {
     (void)userdata;
     wui_tk_host_sdl3_set_clipboard_text(text);
@@ -279,6 +284,7 @@ wui_tk_surface_host wui_tk_host_sdl3_surface_host(
     }
     return (wui_tk_surface_host){
         .copy_text = hs3_surface_copy,
+        .try_copy_text = hs3_surface_try_copy,
         .paste_text = hs3_surface_paste,
         .set_text_input = hs3_surface_text_input,
         .double_click_interval_ms = hs3_surface_double_click_interval,

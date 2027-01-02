@@ -128,6 +128,10 @@ static void test_null_and_unmapped_events(void) {
     wui_tk_surface surface = {0};
     wui_tk_surface_init(&surface, &host, NULL);
 
+    assert(!SDL_WasInit(SDL_INIT_VIDEO));
+    assert(wui_tk_surface_can_copy(&surface));
+    assert(!wui_tk_surface_copy_text(&surface, "draft"));
+
     SDL_Event ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = SDL_EVENT_QUIT;
