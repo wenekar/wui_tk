@@ -2522,6 +2522,7 @@ int mc_prepare_reconnect(struct mc *mc)
     if (mc->client_fd >= 0 && !mc->client_fd_consumed)
         close(mc->client_fd);
     mc_free_connection_objs_locked(mc);
+    mc->next_server_id = MC_SERVER_ID_BASE;
     mc_obj_set_locked(mc, 1, MC_OBJ_DISPLAY, 1, 0, 0, -1);
 
     mc->registry_id = 0;

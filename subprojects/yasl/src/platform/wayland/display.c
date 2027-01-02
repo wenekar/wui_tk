@@ -87,6 +87,15 @@ static void registry_global(void *data, struct wl_registry *registry,
     }
 }
 
+static void release_clipboards(struct wayland_display *c)
+{
+    conn_drag_end(c);
+    for (struct seat *s = c->seats; s; s = s->next) {
+        clipboard_destroy(s->clipboard);
+        s->clipboard = NULL;
+    }
+}
+
 /* wayland.xml (wl_registry.global_remove): destroy withdrawn optional singleton globals
  * so future requests avoid inert proxies and capabilities reflect live extensions. */
 static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name)
@@ -106,8 +115,7 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
         c->primary_selection_mgr = NULL; c->global_names.primary = 0; return;
     }
     if (c->data_manager && c->global_names.data == name) {
-        conn_drag_end(c);
-        for (struct seat *s = c->seats; s; s = s->next) { clipboard_destroy(s->clipboard); s->clipboard = NULL; }
+        release_clipboards(c);
         wl_data_device_manager_destroy(c->data_manager);
         c->data_manager = NULL; c->global_names.data = 0; return;
     }
@@ -175,7 +183,9 @@ static void display_lose(struct wayland_display *c)
     if (c->loop && c->watch > 0) yasl_loop_del_fd(c->loop, c->watch);
     c->watch = 0;
     c->depth++;
-    conn_drag_end(c);
+    /* Complete pending paste requests while their targets still have native
+     * surfaces. A reconnect replaces those surfaces and keeps the targets. */
+    release_clipboards(c);
     for (struct wayland_surface *w = c->surfaces, *next; w; w = next) {
         next = w->conn_next;
         surface_feedback_lose(w);

@@ -417,6 +417,61 @@ static void test_paste_validation_and_ordering(void)
     mc_stop(mc);
 }
 
+/* A reconnect replaces native surfaces while the application's paste targets survive. */
+static void test_paste_during_reconnect(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc && mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *first = create_test_surface(mc);
+    yasl_surface *second = create_test_surface(mc);
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_PRIMARY_DEVICE, 0, NULL));
+    const char *mimes[] = {"text/plain;charset=utf-8"};
+    uint32_t clipboard = set_clipboard_offer(mc, first, mimes, 1);
+    uint32_t primary = set_primary_offer(mc, second, mimes, 1);
+    assert(yasl_clipboard_request(first, YASL_CLIPBOARD) == 0);
+    assert(yasl_clipboard_request(second, YASL_PRIMARY) == 0);
+    assert(mc_wait_offer_receive(mc, clipboard, 0, NULL));
+    assert(mc_wait_offer_receive(mc, primary, 0, NULL));
+
+    /* Keep the source pipes open past the disconnect. EOF would complete a paste. */
+    int fd = mc_take_offer_receive_fd(mc, clipboard);
+    int pfd = mc_take_offer_receive_fd(mc, primary);
+    assert(fd >= 0 && pfd >= 0);
+    assert(write(fd, "partial", 7) == 7);
+    mc_drain_events(NULL, 0, 0);
+    mc_disconnect(mc);
+    yasl_event ev;
+    unsigned failed = 0;
+    for (;;) {
+        assert(mc_wait_event(&ev, YASL_EVENT_NONE, 0));
+        if (ev.type == YASL_EVENT_DISPLAY_LOST) break;
+        if (ev.type != YASL_EVENT_CLIPBOARD) continue;
+        assert(ev.action == YASL_TRANSFER_FAILED && ev.length == 0);
+        assert(ev.surface == (failed == 0 ? first : second));
+        ++failed;
+    }
+    assert(failed == 2 && ev.action == YASL_LOST_RECONNECTING);
+    assert(yasl_clipboard_request(first, YASL_CLIPBOARD) == -ENOTCONN);
+
+    assert(mc_prepare_reconnect(mc) >= 0);
+    /* A retry after consuming WAYLAND_SOCKET must never use a live display. */
+    assert(setenv("WAYLAND_DISPLAY", "yasl-test-no-such-display", 1) == 0);
+    do {
+        assert(mc_wait_event(&ev, YASL_EVENT_NONE, 0));
+        assert(ev.type != YASL_EVENT_CLIPBOARD);
+    } while (ev.type != YASL_EVENT_DISPLAY_RESTORED);
+    assert(close(fd) == 0 && close(pfd) == 0);
+    assert(mc_wait_seat(mc, 0, MC_SEAT_HAS_DATA_DEVICE, 0, NULL));
+    clipboard = set_clipboard_offer(mc, first, mimes, 1);
+    assert(mc_offer_feed(mc, clipboard, "new", 3));
+    assert(yasl_clipboard_request(first, YASL_CLIPBOARD) == 0);
+    assert(mc_wait_event(&ev, YASL_EVENT_CLIPBOARD, 0));
+    assert(ev.surface == first && ev.action == YASL_TRANSFER_OK);
+    assert(ev.length == 3 && memcmp(ev.text, "new", 3) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 /* Destroying the target surface from inside a failed clipboard callback must not
  * trigger use-after-free or double-free while the transfer cleans up. */
 struct destroy_on_paste {
@@ -559,6 +614,7 @@ int main(void)
     test_copy_text_targets();
     test_no_primary_selection();
     test_paste_validation_and_ordering();
+    test_paste_during_reconnect();
     test_destroy_in_failed_paste_callback();
     test_large_paste();
     test_immediate_self_paste_over_stale_offer();

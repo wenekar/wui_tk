@@ -491,6 +491,15 @@ void clipboard_forget_surface(struct clipboard *c, struct wl_surface *surface)
 void clipboard_destroy(struct clipboard *c)
 {
     if (!c) return;
+    /* Transfers start at the head. Report failed pastes in request order. */
+    struct transfer *pending = c->transfers;
+    c->transfers = NULL;
+    while (pending) {
+        struct transfer *next = pending->next;
+        pending->next = c->transfers;
+        c->transfers = pending;
+        pending = next;
+    }
     while (c->transfers) transfer_end(c->transfers, false);
     offer_free(c->drag_offer);
     for (enum sel_kind i = SEL_CLIPBOARD; i <= SEL_PRIMARY; i++) slot_reset(c, i, true);
