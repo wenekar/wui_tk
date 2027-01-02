@@ -994,7 +994,9 @@ if(WUI_TK_BUILD_TESTS)
         if(WUI_TK_DBUS_RUN_SESSION)
             add_test(
                 NAME wui_tk_file_dialog_portal
-                COMMAND ${WUI_TK_DBUS_RUN_SESSION} -- $<TARGET_FILE:wui_tk_test_file_dialog> --portal-mock
+                COMMAND ${WUI_TK_DBUS_RUN_SESSION}
+                    "--config-file=${CMAKE_CURRENT_SOURCE_DIR}/tests/core/portal-bus.conf"
+                    -- $<TARGET_FILE:wui_tk_test_file_dialog> --portal-mock
             )
         endif()
     endif()

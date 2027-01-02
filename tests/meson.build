@@ -28,16 +28,12 @@ endif
 
 # `meson test --setup weston` runs the tests under a private headless Weston, so tests that
 # require a display run instead of returning 77, without reaching the session that runs meson.
-# The setup omits the portal suite: wui_tk_file_dialog_portal fails with a display, because
-# the installed portal backends that D-Bus activates after the mock portal stops then start and
-# serve the request that the test expects to be unsupported. WUI_TK_TEST_REFRESH_NS gives the
-# tests the 20 ms refresh interval of the 50 Hz Weston output.
+# WUI_TK_TEST_REFRESH_NS gives the tests the 20 ms refresh interval of the 50 Hz output.
 if not meson.is_subproject()
     with_weston_script = meson.project_source_root() / 'tools' / 'dev' / 'with_weston.py'
     add_test_setup(
         'weston',
         exe_wrapper: [python, '-I', with_weston_script],
-        exclude_suites: ['portal'],
         env: ['WUI_TK_TEST_REFRESH_NS=20000000'],
     )
 endif
@@ -91,7 +87,8 @@ if system == 'linux'
         test(
             'wui_tk_file_dialog_portal',
             dbus_run_session,
-            args: ['--', test_file_dialog, '--portal-mock'],
+            args: ['--config-file=' + (meson.current_source_dir() / 'core/portal-bus.conf'),
+                   '--', test_file_dialog, '--portal-mock'],
             suite: 'portal',
         )
     endif
