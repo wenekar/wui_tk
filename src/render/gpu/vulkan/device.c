@@ -1163,6 +1163,9 @@ bool wui_tk_vk_create_image_2d(wui_tk_gpu_context *ctx, uint32_t width, uint32_t
                                VkFormat format, VkImageUsageFlags usage,
                                wui_tk_vk_image_slot *out_slot) {
     memset(out_slot, 0, sizeof(*out_slot));
+    if (width > ctx->max_image_dim || height > ctx->max_image_dim) {
+        return false;
+    }
     VkImageCreateInfo iinfo = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -1784,10 +1787,12 @@ wui_tk_gpu_context *wui_tk_gpu_create(const wui_tk_gpu_desc *desc) {
     }
 
     ctx->copy_offset_align = 16u;
+    ctx->max_image_dim = UINT32_MAX;
     if (ctx->physical_device) {
         ctx->vk.GetPhysicalDeviceMemoryProperties(ctx->physical_device, &ctx->mem_props);
         VkPhysicalDeviceProperties props;
         ctx->vk.GetPhysicalDeviceProperties(ctx->physical_device, &props);
+        ctx->max_image_dim = props.limits.maxImageDimension2D;
         if (props.limits.optimalBufferCopyOffsetAlignment > ctx->copy_offset_align) {
             ctx->copy_offset_align = props.limits.optimalBufferCopyOffsetAlignment;
         }

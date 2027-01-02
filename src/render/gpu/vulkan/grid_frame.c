@@ -311,6 +311,9 @@ static bool texture_make_image(
     wui_tk_gpu_context *ctx, struct wui_tk_vk_grid_state *g,
     struct wui_tk_vk_grid_texture *t, wui_tk_vec2i size) {
     VkDevice device = ctx->device;
+    if ((uint32_t)size.x > ctx->max_image_dim || (uint32_t)size.y > ctx->max_image_dim) {
+        return false;
+    }
     VkImageCreateInfo image_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,

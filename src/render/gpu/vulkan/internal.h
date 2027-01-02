@@ -519,6 +519,7 @@ struct wui_tk_gpu_context {
     char description[256];
 
     VkPhysicalDeviceMemoryProperties mem_props;
+    uint32_t max_image_dim;
     VkDeviceSize copy_offset_align;
     uint64_t next_handle_gen;
 
