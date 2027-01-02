@@ -261,7 +261,9 @@ WUI_TK_EXPORT void wui_tk_utf8_line_range(
  * A boundary follows the entire grapheme containing a tab, hyphen, or WSegSpace. */
 WUI_TK_EXPORT size_t wui_tk_utf8_break_before(wui_tk_str s, size_t start, size_t limit);
 
-/* Returns the end byte offset of the grapheme cluster at pos and optionally writes its cell width. */
+/* Returns the end byte offset of the grapheme containing pos. When out_cells is
+ * non-NULL, writes the width of the entire cluster even for an interior byte.
+ * At or beyond the end, returns s.len and writes zero. */
 WUI_TK_EXPORT size_t wui_tk_utf8_cluster_next(wui_tk_str s, size_t pos, int *out_cells);
 
 /* Returns how many bytes from the start of s fit within cap_cells without splitting a cluster. */

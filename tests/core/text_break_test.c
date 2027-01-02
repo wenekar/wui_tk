@@ -63,11 +63,16 @@ static void check_graphemes(const char *s, const size_t *bounds, size_t n_bounds
     for (size_t i = 0; i < n_bounds; i++) {
         assert(list.items[i].start == prev_end);
         assert(list.items[i].end == bounds[i]);
-        assert(gnext(s, len, prev_end) == bounds[i]);
-        assert(gprev(s, len, bounds[i]) == prev_end);
-        for (size_t mid = prev_end + 1; mid < bounds[i]; mid++) {
+        int width = wui_tk_utf8_run_cells(wui_tk_str_from(s + prev_end, bounds[i] - prev_end));
+        for (size_t mid = prev_end; mid < bounds[i]; mid++) {
             assert(gnext(s, len, mid) == bounds[i]);
-            assert(gprev(s, len, mid) == prev_end);
+            assert(gprev(s, len, mid + 1u) == prev_end);
+            size_t start, end;
+            wui_tk_utf8_grapheme_range(wui_tk_str_from(s, len), mid, &start, &end);
+            assert(start == prev_end && end == bounds[i]);
+            int cells;
+            assert(wui_tk_utf8_cluster_next(wui_tk_str_from(s, len), mid, &cells) == bounds[i]);
+            assert(cells == width);
         }
         prev_end = bounds[i];
     }
@@ -129,6 +134,7 @@ static void test_grapheme_ascii_and_crlf(void) {
 }
 
 static void test_grapheme_combining_and_hangul(void) {
+    check_graphemes("\xE0\xB5\x8E" "AB", (const size_t[]){ 4, 5 }, 2);
     check_graphemes("e\xCC\x81\xCC\xA7x", (const size_t[]){ 5, 6 }, 2);
     check_graphemes("\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xA8"
                     "\xEA\xB0\x80\xE1\x86\xA8",

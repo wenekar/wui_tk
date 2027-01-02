@@ -1113,12 +1113,8 @@ static bool uax29_grapheme_guaranteed_break(wui_tk_uax29_prop left, wui_tk_uax29
     return wui_tk_uax29_grapheme_should_break(&possible, right);
 }
 
-static size_t uax29_grapheme_anchor(wui_tk_str s, size_t pos, bool want_before) {
+static size_t uax29_grapheme_anchor(wui_tk_str s, size_t pos) {
     size_t cur = wui_tk_utf8_clamp_boundary(s, pos);
-    if (want_before && cur == pos) {
-        uint32_t dummy = 0u;
-        cur = uax29_utf8_prev(s, cur, &dummy);
-    }
     if (cur == 0u) {
         return 0u;
     }
@@ -1273,38 +1269,48 @@ void wui_tk_utf8_each_grapheme(wui_tk_str s, wui_tk_utf8_grapheme_fn fn, void *u
     uax29_grapheme_scan(s, 0u, fn, userdata);
 }
 
-typedef struct uax29_grapheme_seek {
-    size_t target;
-    size_t result;
-    bool backward;
-} uax29_grapheme_seek;
+typedef struct uax29_range {
+    size_t pos;
+    size_t start;
+    size_t end;
+} uax29_range;
 
-static bool uax29_grapheme_seek_cb(size_t start, size_t end, void *userdata) {
-    uax29_grapheme_seek *seek = (uax29_grapheme_seek *)userdata;
-    if (seek->backward) {
-        if (start < seek->target) {
-            seek->result = start;
+static bool uax29_find_range(size_t start, size_t end, void *userdata) {
+    uax29_range *range = (uax29_range *)userdata;
+    if (range->pos < start || range->pos >= end) {
+        return true;
+    }
+    range->start = start;
+    range->end = end;
+    return false;
+}
+
+static uax29_range uax29_grapheme_at(wui_tk_str s, size_t pos, int *out_cells) {
+    unsigned char b = (unsigned char)s.data[pos];
+    /* A non-ASCII Prepend can contribute width to a cluster ending in ASCII. */
+    if (b >= 0x20u && b <= 0x7Eu &&
+        (pos == 0u || (unsigned char)s.data[pos - 1u] < 0x80u) &&
+        (pos + 1u == s.len || (unsigned char)s.data[pos + 1u] < 0x80u)) {
+        if (out_cells) {
+            *out_cells = 1;
         }
-        return end < seek->target;
+        return (uax29_range){ .pos = pos, .start = pos, .end = pos + 1u };
     }
-    if (end > seek->target) {
-        seek->result = end;
-        return false;
+    uax29_range range = { .pos = pos };
+    size_t anchor = pos ? uax29_grapheme_anchor(s, pos) : 0u;
+    uax29_grapheme_scan(s, anchor, uax29_find_range, &range);
+    if (out_cells) {
+        wui_tk_str cluster = wui_tk_str_from(s.data + range.start, range.end - range.start);
+        *out_cells = (int)wui_tk_utf8_run_cells(cluster);
     }
-    return true;
+    return range;
 }
 
 size_t wui_tk_utf8_next_grapheme(wui_tk_str s, size_t pos) {
     if (wui_tk_str_is_empty(s)) {
         return 0u;
     }
-    if (pos >= s.len) {
-        return s.len;
-    }
-    size_t anchor = uax29_grapheme_anchor(s, pos, false);
-    uax29_grapheme_seek seek = { .target = pos, .result = s.len, .backward = false };
-    uax29_grapheme_scan(s, anchor, uax29_grapheme_seek_cb, &seek);
-    return seek.result;
+    return pos < s.len ? uax29_grapheme_at(s, pos, NULL).end : s.len;
 }
 
 size_t wui_tk_utf8_prev_grapheme(wui_tk_str s, size_t pos) {
@@ -1314,10 +1320,7 @@ size_t wui_tk_utf8_prev_grapheme(wui_tk_str s, size_t pos) {
     if (pos > s.len) {
         pos = s.len;
     }
-    size_t anchor = uax29_grapheme_anchor(s, pos, true);
-    uax29_grapheme_seek seek = { .target = pos, .result = 0u, .backward = true };
-    uax29_grapheme_scan(s, anchor, uax29_grapheme_seek_cb, &seek);
-    return seek.result;
+    return uax29_grapheme_at(s, pos - 1u, NULL).start;
 }
 
 static bool uax29_wb_is_ignorable(uint8_t wb) {
@@ -1582,31 +1585,14 @@ void wui_tk_utf8_grapheme_range(wui_tk_str s, size_t pos, size_t *out_start, siz
         *out_end = 0u;
         return;
     }
-    if (pos > s.len) {
-        pos = s.len;
-    }
-    if (pos == s.len) {
-        pos = wui_tk_utf8_prev_grapheme(s, s.len);
-    }
-    *out_end = wui_tk_utf8_next_grapheme(s, pos);
-    *out_start = wui_tk_utf8_prev_grapheme(s, *out_end);
+    uax29_range range = uax29_grapheme_at(s, pos < s.len ? pos : s.len - 1u, NULL);
+    *out_end = range.end;
+    *out_start = range.start;
 }
-
-typedef struct uax29_word_range_ctx {
-    size_t pos;
-    size_t start;
-    size_t end;
-} uax29_word_range_ctx;
 
 static bool uax29_word_range_cb(size_t start, size_t end, bool is_word, void *userdata) {
     (void)is_word;
-    uax29_word_range_ctx *ctx = (uax29_word_range_ctx *)userdata;
-    if (ctx->pos < start || ctx->pos >= end) {
-        return true;
-    }
-    ctx->start = start;
-    ctx->end = end;
-    return false;
+    return uax29_find_range(start, end, userdata);
 }
 
 void wui_tk_utf8_word_range(wui_tk_str s, size_t pos, size_t *out_start, size_t *out_end) {
@@ -1624,7 +1610,7 @@ void wui_tk_utf8_word_range(wui_tk_str s, size_t pos, size_t *out_start, size_t 
     if (pos == s.len) {
         pos = wui_tk_utf8_prev_grapheme(s, s.len);
     }
-    uax29_word_range_ctx ctx = { .pos = pos, .start = 0u, .end = 0u };
+    uax29_range ctx = { .pos = pos };
     wui_tk_utf8_each_word(s, uax29_word_range_cb, &ctx);
     *out_start = ctx.start;
     *out_end = ctx.end;
@@ -1769,31 +1755,20 @@ int32_t wui_tk_utf8_run_cells(wui_tk_str s) {
 }
 
 size_t wui_tk_utf8_cluster_next(wui_tk_str s, size_t pos, int *out_cells) {
-    if (wui_tk_str_is_empty(s) || pos >= s.len) {
+    bool empty = wui_tk_str_is_empty(s);
+    if (empty || pos >= s.len) {
         if (out_cells) {
             *out_cells = 0;
         }
-        return wui_tk_str_is_empty(s) ? 0u : s.len;
+        return empty ? 0u : s.len;
     }
-    unsigned char b0 = (unsigned char)s.data[pos];
-    if (b0 >= 0x20u && b0 <= 0x7Eu &&
-        (pos + 1u == s.len || (unsigned char)s.data[pos + 1u] < 0x80u)) {
-        if (out_cells) {
-            *out_cells = 1;
-        }
-        return pos + 1u;
-    }
-    size_t end = wui_tk_utf8_next_grapheme(s, pos);
-    if (out_cells) {
-        *out_cells = (int)wui_tk_utf8_run_cells(wui_tk_str_from(s.data + pos, end - pos));
-    }
-    return end;
+    return uax29_grapheme_at(s, pos, out_cells).end;
 }
 
 /* A known cluster boundary resets all grapheme state. Starting there avoids
  * rereading a growing prefix, even in a long run of regional indicators. */
 static size_t uax29_cluster_from_boundary(wui_tk_str s, size_t off, int *cells) {
-    return off + wui_tk_utf8_cluster_next(wui_tk_str_from(s.data + off, s.len - off), 0u, cells);
+    return off + uax29_grapheme_at(wui_tk_str_from(s.data + off, s.len - off), 0u, cells).end;
 }
 
 size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells);
