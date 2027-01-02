@@ -520,12 +520,6 @@ bool wui_tk_ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int ind
     return true;
 }
 
-static void fc_trim_heap(void) {
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
-    malloc_trim(0);
-#endif
-}
-
 static bool fc_ensure_locked(struct wui_tk_ft_session *ft) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if (ft->fc_cfg) {
@@ -587,7 +581,9 @@ static void fc_release_locked(struct wui_tk_ft_session *ft) {
         atomic_store_explicit(&ft->fc_ready, false, memory_order_release);
         wui_tk_fc_release_ref();
     }
-    fc_trim_heap();
+#  if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+    malloc_trim(0);
+#  endif
 #else
     (void)ft;
 #endif
