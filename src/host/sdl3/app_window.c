@@ -42,6 +42,29 @@ static wui_tk_app_geometry sdl3_app_geometry(wui_tk_app_window *window) {
     };
 }
 
+#ifdef WUI_TK_ENABLE_VULKAN
+static bool sdl3_app_bind_vulkan(wui_tk_app_window *window, wui_tk_gpu_native_handles *handles) {
+    sdl3_app_window *state = window->state;
+    if (state->vk_surface) {
+        SDL_Vulkan_DestroySurface(state->vk_instance, state->vk_surface, NULL);
+        state->vk_surface = 0;
+        state->vk_instance = 0;
+        window->drawable.vk_surface = NULL;
+    }
+    if (!handles) {
+        return true;
+    }
+    VkSurfaceKHR surface = 0;
+    if (!wui_tk_host_sdl3_create_vk_surface(state->window, handles->vk_instance, NULL, &surface)) {
+        return false;
+    }
+    state->vk_instance = (VkInstance)handles->vk_instance;
+    state->vk_surface = surface;
+    window->drawable.vk_surface = (void *)surface;
+    return true;
+}
+#endif
+
 static wui_tk_status sdl3_app_open(
     wui_tk_app_window *window, const char *title, const char *app_id, wui_tk_vec2i size) {
     sdl3_app_window *state = calloc(1u, sizeof(*state));
@@ -72,13 +95,9 @@ static wui_tk_status sdl3_app_open(
         return WUI_TK_ERR_UNSUPPORTED;
     }
 #ifdef WUI_TK_ENABLE_VULKAN
-    if (handles.backend == WUI_TK_GPU_BACKEND_VULKAN) {
-        state->vk_instance = (VkInstance)handles.vk_instance;
-        if (!wui_tk_host_sdl3_create_vk_surface(
-                state->window, handles.vk_instance, NULL, &state->vk_surface)) {
-            return WUI_TK_ERR_UNSUPPORTED;
-        }
-        window->drawable.vk_surface = (void *)state->vk_surface;
+    if (handles.backend == WUI_TK_GPU_BACKEND_VULKAN &&
+        !sdl3_app_bind_vulkan(window, &handles)) {
+        return WUI_TK_ERR_UNSUPPORTED;
     }
 #endif
 #ifdef WUI_TK_ENABLE_METAL
@@ -117,9 +136,7 @@ static void sdl3_app_close(wui_tk_app_window *window) {
     state->metal_observer = NULL;
 #endif
 #ifdef WUI_TK_ENABLE_VULKAN
-    if (state->vk_surface) {
-        SDL_Vulkan_DestroySurface(state->vk_instance, state->vk_surface, NULL);
-    }
+    (void)sdl3_app_bind_vulkan(window, NULL);
 #endif
 #ifdef WUI_TK_ENABLE_METAL
     if (state->metal_view) {
@@ -367,6 +384,9 @@ static wui_tk_grid_result sdl3_app_present_gpu(
 const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops = {
     .open = sdl3_app_open,
     .close = sdl3_app_close,
+#ifdef WUI_TK_ENABLE_VULKAN
+    .bind_vulkan = sdl3_app_bind_vulkan,
+#endif
     .pump = sdl3_app_pump,
     .wake = sdl3_app_wake,
     .geometry = sdl3_app_geometry,

@@ -11,6 +11,10 @@
  * wui_tk_app_run() call is active. */
 void wui_tk_app_set_test_window_ops(const wui_tk_app_window_ops *ops);
 
+/* Borrows the active window on the run-loop thread until the runner
+ * closes it. Returns NULL outside an active run. */
+const wui_tk_app_window *wui_tk_app_test_window(void);
+
 /* Returns whether the last frame on this thread reported GPU presentation
  * feedback support. A renderer can draw without a timing extension. */
 bool wui_tk_app_test_has_gpu_feedback(void);

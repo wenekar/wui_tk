@@ -345,6 +345,23 @@ static void yasl_app_text_input(void *userdata, const wui_tk_text_input *input) 
     (void)yasl_surface_set_text_input(state->surface, &native);
 }
 
+#ifdef WUI_TK_ENABLE_VULKAN
+static bool yasl_app_bind_vulkan(wui_tk_app_window *window, wui_tk_gpu_native_handles *handles) {
+    yasl_app_window *state = window->state;
+    if (state->gpu_attachment) {
+        wui_tk_yasl_gpu_detach(state->gpu_attachment, state->surface);
+        state->gpu_attachment = NULL;
+        window->drawable.vk_surface = NULL;
+    }
+    if (!handles) {
+        return true;
+    }
+    state->gpu_attachment = wui_tk_yasl_gpu_attach(state->surface, handles);
+    window->drawable.vk_surface = wui_tk_yasl_vulkan_attachment_surface(state->gpu_attachment);
+    return window->drawable.vk_surface != NULL;
+}
+#endif
+
 static wui_tk_status yasl_app_open(
     wui_tk_app_window *window, const char *title, const char *app_id, wui_tk_vec2i size) {
     yasl_app_window *state = calloc(1u, sizeof(*state));
@@ -378,20 +395,19 @@ static wui_tk_status yasl_app_open(
     if (!state->surface) {
         return errno == ENOMEM ? WUI_TK_ERR_OUT_OF_MEMORY : WUI_TK_ERR_UNSUPPORTED;
     }
+#ifdef WUI_TK_ENABLE_VULKAN
+    if (gpu && !yasl_app_bind_vulkan(window, &handles)) {
+        return WUI_TK_ERR_UNSUPPORTED;
+    }
+#elif defined(WUI_TK_ENABLE_METAL)
     if (gpu) {
         state->gpu_attachment = wui_tk_yasl_gpu_attach(state->surface, &handles);
         if (!state->gpu_attachment) {
             return WUI_TK_ERR_UNSUPPORTED;
         }
-        if (handles.backend == WUI_TK_GPU_BACKEND_METAL) {
-            window->drawable.metal_layer = state->gpu_attachment;
-        }
-#ifdef WUI_TK_ENABLE_VULKAN
-        else {
-            window->drawable.vk_surface = wui_tk_yasl_vulkan_attachment_surface(state->gpu_attachment);
-        }
-#endif
+        window->drawable.metal_layer = state->gpu_attachment;
     }
+#endif
     window->ui_host = (wui_tk_surface_host){
         .try_copy_text = wui_tk_yasl_try_copy_text,
         .paste_text = yasl_app_paste,
@@ -432,10 +448,13 @@ static void yasl_app_close(wui_tk_app_window *window) {
     cancel_frame_timer(state);
     wui_tk_yasl_present_flush(&state->present);
     if (state->surface) {
+#ifdef WUI_TK_ENABLE_VULKAN
+        (void)yasl_app_bind_vulkan(window, NULL);
+#elif defined(WUI_TK_ENABLE_METAL)
         if (state->gpu_attachment) {
             wui_tk_yasl_gpu_detach(state->gpu_attachment, state->surface);
-            state->gpu_attachment = NULL;
         }
+#endif
         (void)yasl_surface_destroy(state->surface);
         state->surface = NULL;
     }
@@ -615,6 +634,9 @@ static wui_tk_grid_result yasl_app_present_gpu(
 const wui_tk_app_window_ops wui_tk_yasl_app_window_ops = {
     .open = yasl_app_open,
     .close = yasl_app_close,
+#ifdef WUI_TK_ENABLE_VULKAN
+    .bind_vulkan = yasl_app_bind_vulkan,
+#endif
     .pump = yasl_app_pump,
     .wake = yasl_app_wake,
     .geometry = yasl_app_geometry,

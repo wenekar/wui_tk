@@ -149,6 +149,14 @@ typedef struct wui_tk_app_window_ops {
                                       const wui_tk_grid_frame *frame,
                                       const wui_tk_app_geometry *geometry);
 #endif
+#ifdef WUI_TK_ENABLE_VULKAN
+    /* Optional Vulkan recovery on the run-loop thread. After releasing the
+     * swapchain, the runner passes NULL to detach the surface before it
+     * releases the instance. Detach must succeed. On a later frame, use the
+     * borrowed handles to create a new surface on the same window. Update
+     * drawable.vk_surface only. Leave it NULL and return false to retry. */
+    bool (*bind_vulkan)(wui_tk_app_window *window, wui_tk_gpu_native_handles *handles);
+#endif
 } wui_tk_app_window_ops;
 
 /* Window host adapter operations table backed by yasl. Compiled only into the wui_tk-app

@@ -10,6 +10,10 @@
 #include "wui_tk/session_spi.h"
 #include "wui_tk/types.h"
 
+#if defined(WUI_TK_ENABLE_VULKAN) && defined(WUI_TK_ENABLE_CELL_GRID) && !defined(__APPLE__)
+#define WUI_TK_APP_VULKAN
+#endif
+
 #if defined(WUI_TK_ENABLE_METAL) && defined(WUI_TK_ENABLE_CELL_GRID)
 #define WUI_TK_APP_ASYNC_METAL
 #endif
@@ -73,6 +77,11 @@ struct wui_tk_app {
 #ifdef WUI_TK_ENABLE_CELL_GRID
     wui_tk_framebuffer_history grid_history;
     bool use_grid_gpu;
+#ifdef WUI_TK_APP_VULKAN
+    wui_tk_gpu_loss loss;
+    uint32_t restart_delay_ms;
+    uint64_t restart_at_ms;
+#endif
 #endif
 #ifdef WUI_TK_APP_ASYNC_METAL
     wui_tk_gpu_target *metal_target;
@@ -220,6 +229,16 @@ static void runner_present_report_cpu(void *userdata, const wui_tk_gpu_present_r
     runner_present_note(app, report, &report->info);
 }
 
+#ifdef WUI_TK_APP_VULKAN
+/* The renderer still owns the target until the draw returns. */
+static void runner_gpu_lost(void *userdata, wui_tk_gpu_loss loss) {
+    wui_tk_app *app = userdata;
+    if (app->loss < loss) {
+        app->loss = loss;
+    }
+}
+#endif
+
 static void attach_present_hooks(wui_tk_app *app) {
     /* YASL names the platform "X11", and SDL3 names its video driver "x11". */
     const char *platform = app->window.platform;
@@ -234,6 +253,9 @@ static void attach_present_hooks(wui_tk_app *app) {
     app->present_caps = 0u;
     app->present_hook = (wui_tk_gpu_present_hook){
         .prepare = runner_present_prepare, .report = runner_present_report, .userdata = app,
+#ifdef WUI_TK_APP_VULKAN
+        .lost = app->ops->bind_vulkan ? runner_gpu_lost : NULL,
+#endif
     };
     app->cpu_hook = (wui_tk_gpu_present_hook){
         .prepare = runner_present_prepare_cpu, .report = runner_present_report_cpu, .userdata = app,
@@ -330,6 +352,10 @@ static const window_candidate window_candidates[] = {
     {WUI_TK_APP_SURFACE_SDL3, &wui_tk_sdl3_app_window_ops},
 #endif
 };
+
+const wui_tk_app_window *wui_tk_app_test_window(void) {
+    return g_current_app ? &g_current_app->window : NULL;
+}
 
 bool wui_tk_app_test_has_gpu_feedback(void) {
 #ifdef WUI_TK_APP_PRESENT_HOOKS
@@ -826,12 +852,59 @@ static void sync_retained_scale(wui_tk_app *app, wui_tk_surface *ui, float dpr) 
     app->font_epoch = epoch;
 }
 
+#ifdef WUI_TK_APP_VULKAN
+/* Also limit attempts during animations, which can request a frame sooner
+ * than the retry deadline. A successful submission resets the delay. */
+static void defer_vulkan(wui_tk_app *app) {
+    if (!app->restart_delay_ms) {
+        app->restart_delay_ms = FRAME_RETRY_MS;
+    } else if (app->restart_delay_ms < 2000u) {
+        app->restart_delay_ms *= 2u;
+    }
+    app->restart_at_ms = time_ms() + app->restart_delay_ms;
+}
+
+static bool restart_vulkan(wui_tk_app *app) {
+    if (time_ms() < app->restart_at_ms) {
+        return false;
+    }
+    wui_tk_gpu_native_handles handles;
+    if (!wui_tk_renderer_native_gpu_device(app->window.renderer, &handles) ||
+        !app->ops->bind_vulkan(&app->window, &handles)) {
+        defer_vulkan(app);
+        return false;
+    }
+    app->restart_at_ms = 0;
+    attach_present_hooks(app);
+    return true;
+}
+
+static void detach_vulkan(wui_tk_app *app) {
+    /* The swapchain owns references to the surface, whose instance in
+     * turn belongs to the device context. Release them in that order. */
+    wui_tk_framebuffer_history_release(&app->grid_history);
+    (void)app->ops->bind_vulkan(&app->window, NULL);
+    if (app->loss == WUI_TK_GPU_LOSS_DEVICE) {
+        wui_tk_renderer_drop_gpu(app->window.renderer);
+    }
+    app->loss = WUI_TK_GPU_LOSS_NONE;
+    app->presented_once = false;
+    defer_vulkan(app);
+}
+#endif
+
 static wui_tk_status present(
     wui_tk_app *app, const wui_tk_scene *scene, const wui_tk_app_geometry *geometry,
     wui_tk_color clear, uint32_t now_ms) {
     wui_tk_renderer *renderer = app->window.renderer;
 #ifdef WUI_TK_ENABLE_CELL_GRID
     if (app->use_grid_gpu) {
+#ifdef WUI_TK_APP_VULKAN
+        if (app->restart_at_ms && !restart_vulkan(app)) {
+            app->window.retry_frame = true;
+            return WUI_TK_ERR_IO;
+        }
+#endif
         wui_tk_grid_frame frame = {
             .ui = scene,
             .ui_font = { .scale_120 = app->scale_120 },
@@ -882,8 +955,16 @@ static wui_tk_status present(
         }
 #endif
         if (res.presented) {
+#ifdef WUI_TK_APP_VULKAN
+            app->restart_delay_ms = 0;
+#endif
             return WUI_TK_OK;
         }
+#ifdef WUI_TK_APP_VULKAN
+        if (app->loss != WUI_TK_GPU_LOSS_NONE) {
+            detach_vulkan(app);
+        }
+#endif
         app->window.retry_frame = true;
         return WUI_TK_ERR_IO;
     }
@@ -999,6 +1080,11 @@ static wui_tk_status build_and_present(
         /* A drawable can be temporarily unavailable during a resize. */
         if (session) wui_tk_session_frame_retry(&app->timing);
         uint64_t retry = time_ms() + FRAME_RETRY_MS;
+#ifdef WUI_TK_APP_VULKAN
+        if (app->restart_at_ms) {
+            retry = app->restart_at_ms;
+        }
+#endif
         if (!app->deadline || retry < app->deadline) {
             app->deadline = retry;
         }

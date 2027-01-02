@@ -5,6 +5,9 @@
 #include "wui_tk/app.h"
 #include "app/testing.h"
 #include "../common/session_trace.h"
+#if defined(WUI_TK_ENABLE_VULKAN) && defined(WUI_TK_ENABLE_CELL_GRID)
+#include "render/gpu/vulkan/internal.h"
+#endif
 
 #include <assert.h>
 #include <stdatomic.h>
@@ -509,6 +512,80 @@ static wui_tk_status run_recorded(void) {
     return status;
 }
 
+#if defined(WUI_TK_ENABLE_VULKAN) && defined(WUI_TK_ENABLE_CELL_GRID)
+/* Reject an acquire after the first frame. A surface loss leaves the
+ * dispatch table in place. A device loss must replace it. */
+static PFN_vkAcquireNextImageKHR acquire_next;
+static VkResult loss;
+static bool injected, feedback;
+static unsigned ticks, resumed;
+static const void *window_state;
+
+static VKAPI_ATTR VkResult VKAPI_CALL fail_acquire(
+    VkDevice device, VkSwapchainKHR chain, uint64_t timeout, VkSemaphore sem,
+    VkFence fence, uint32_t *index) {
+    if (!injected) {
+        injected = true;
+        return loss;
+    }
+    return acquire_next(device, chain, timeout, sem, fence, index);
+}
+
+static uint64_t recovery_tick(wui_tk_widget *root, uint64_t now_ms) {
+    (void)root;
+    const wui_tk_app_window *window = wui_tk_app_test_window();
+    wui_tk_gpu_context *gpu = wui_tk_renderer_gpu(window->renderer);
+    if (++ticks == 1u) {
+        return now_ms + 1u;
+    }
+    if (ticks == 2u) {
+        assert(gpu && window->drawable.vk_surface);
+        window_state = window->state;
+        acquire_next = gpu->vk.AcquireNextImageKHR;
+        gpu->vk.AcquireNextImageKHR = fail_acquire;
+        /* The runner must schedule the retry without another UI request. */
+        return 0u;
+    }
+    assert(window->state == window_state);
+    if (ticks == 3u) {
+        /* The next tick must never expose a retired attachment. */
+        assert(injected && !window->drawable.vk_surface);
+        assert((gpu != NULL) == (loss == VK_ERROR_SURFACE_LOST_KHR));
+    }
+    if (window->drawable.vk_surface && ++resumed == 2u) {
+        assert(gpu);
+        feedback = wui_tk_app_test_has_gpu_feedback();
+        assert((gpu->vk.AcquireNextImageKHR == fail_acquire) == (loss == VK_ERROR_SURFACE_LOST_KHR));
+        wui_tk_app_request_quit(NULL);
+        return 0u;
+    }
+    return now_ms + 10u;
+}
+
+static void test_vulkan_recovery(VkResult error) {
+    static const wui_tk_widget_ops ops = { .name = "RecoveryRoot", .tick = recovery_tick };
+    wui_tk_widget root;
+    wui_tk_widget_init(&root, &ops, NULL);
+    wui_tk_session *session = wui_tk_session_create();
+    assert(session && wui_tk_session_start(session, 512) == WUI_TK_OK);
+    loss = error;
+    injected = false;
+    ticks = resumed = 0u;
+    assert(wui_tk_app_run(&(wui_tk_app_desc){
+        .title = "Vulkan recovery",
+        .root = &root,
+        .observer = wui_tk_session_observer(session),
+    }) == WUI_TK_OK);
+    char *trace = read_session_trace(session);
+    const char *submit = feedback ? "\"name\":\"Submit\"" : "\"name\":\"Submitted without feedback\"";
+    const char *before = strstr(trace, submit);
+    const char *retry = before ? strstr(before, "\"name\":\"Retry scheduled\"") : NULL;
+    assert(retry && strstr(retry, submit));
+    free(trace);
+    wui_tk_session_destroy(session);
+}
+#endif
+
 static void test_present_env_invalid(void) {
     const char *prev = getenv("WUI_TK_PRESENT");
     char saved[64] = {0};
@@ -564,6 +641,13 @@ int main(void) {
         fprintf(stderr, "Presentation runner: %s\n", wui_tk_status_string(status));
         return 1;
     }
+#if defined(WUI_TK_ENABLE_VULKAN) && defined(WUI_TK_ENABLE_CELL_GRID)
+    const char *renderer = getenv("WUI_TK_RENDERER");
+    if (renderer && !strcmp(renderer, "vulkan")) {
+        test_vulkan_recovery(VK_ERROR_SURFACE_LOST_KHR);
+        test_vulkan_recovery(VK_ERROR_DEVICE_LOST);
+    }
+#endif
     status = run_recorded();
     if (status != WUI_TK_OK) {
         fprintf(stderr, "Recorded runner: %s\n", wui_tk_status_string(status));
