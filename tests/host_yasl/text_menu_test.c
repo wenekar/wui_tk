@@ -284,6 +284,34 @@ static void menu_is_open_and_escape_test(void)
     destroy_window(w, &in);
 }
 
+static bool open_another_menu(wui_tk_widget *source, const wui_tk_action *action, void *ud)
+{
+    (void)source;
+    if (action->kind == WUI_TK_ACTION_CLOSE) {
+        const wui_tk_menu_item items[] = { { .label = "Follow-up", .action = 7 } };
+        assert(wui_tk_yasl_menu_open(ud, items, 1, (wui_tk_vec2i){ 16, 24 }, NULL, NULL, NULL));
+    }
+    return true;
+}
+
+static void close_action_opens_menu_test(void)
+{
+    wui_tk_input in;
+    wui_tk_yasl_window *w = make_window(&in, "text");
+    const wui_tk_menu_item items[] = { { .label = "Start", .action = 1 } };
+    assert(wui_tk_yasl_menu_open(w, items, 1, (wui_tk_vec2i){ 0 }, open_another_menu, NULL, w));
+    assert(!wui_tk_yasl_menu_open(w, items, 1, (wui_tk_vec2i){ 32, 36 }, NULL, NULL, NULL));
+    wui_tk_menu *menu = wui_tk_yasl_ui_menu(w);
+    assert(wui_tk_menu_is_open(menu));
+    assert(wui_tk_list_item_at(&menu->levels[0].list, 0)->action == 7);
+
+    assert(wui_tk_yasl_menu_open(w, items, 1, (wui_tk_vec2i){ 0 }, open_another_menu, NULL, w));
+    menu = open_menu(w, &in, (wui_tk_vec2i){ 8, 8 });
+    assert(wui_tk_list_item_at(&menu->levels[0].list, 0)->action == 7);
+    assert(!wui_tk_surface_context_target(wui_tk_yasl_ui_surface(w)));
+    destroy_window(w, &in);
+}
+
 int main(void)
 {
     text_menu_test();
@@ -292,5 +320,6 @@ int main(void)
     disabled_command_test();
     popup_shadow_press_test();
     menu_is_open_and_escape_test();
+    close_action_opens_menu_test();
     return 0;
 }

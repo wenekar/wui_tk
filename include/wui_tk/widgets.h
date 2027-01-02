@@ -364,8 +364,10 @@ typedef struct wui_tk_menu_desc {
     wui_tk_menu_escape_fn on_escape;
 } wui_tk_menu_desc;
 
-/* Opens the layer's menu from desc. Returns false for a NULL layer, invalid descriptor,
- * or failure to create menu items. */
+/* Opens the layer's menu with copies of the items in desc. Returns false for a
+ * NULL layer, invalid descriptor, or allocation failure. If the previous menu's
+ * close handler destroys the layer or opens another menu, returns false and
+ * preserves the handler's choice. */
 WUI_TK_EXPORT bool wui_tk_menu_show(wui_tk_menu_layer *layer, const wui_tk_menu_desc *desc);
 /* Sets the menu action callback and its borrowed userdata. A replacement menu opened by
  * the activation callback stays open. Pass NULL fn to clear the handler. Accepts a NULL menu. */
@@ -378,7 +380,8 @@ WUI_TK_EXPORT void wui_tk_menu_set_submenu_provider(wui_tk_menu *m, wui_tk_menu_
  * NULL fn to clear the handler. Accepts a NULL menu. */
 WUI_TK_EXPORT void wui_tk_menu_set_escape_handler(wui_tk_menu *m, wui_tk_menu_escape_fn fn, void *userdata);
 /* Opens the menu at the first level with copies of n items. Returns false for a NULL menu,
- * NULL items, a nonpositive count, or allocation failure. */
+ * NULL items, a nonpositive count, allocation failure, or a close handler that
+ * destroys the menu or opens a replacement. The replacement stays open. */
 WUI_TK_EXPORT bool wui_tk_menu_open(wui_tk_menu *m, const wui_tk_menu_item *items, int32_t n);
 /* Closes the menu and emits a close action. Does nothing for a NULL or closed menu. */
 WUI_TK_EXPORT void wui_tk_menu_close(wui_tk_menu *m);

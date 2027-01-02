@@ -725,9 +725,10 @@ WUI_TK_EXPORT void wui_tk_yasl_ui_hide_pointer(wui_tk_yasl_window *w);
  * mounted UI of w is set. Does nothing when w has no mounted UI, w has no main
  * surface, or the pointer of w is outside the window of w. */
 WUI_TK_EXPORT void wui_tk_yasl_ui_update_cursor(wui_tk_yasl_window *w);
-/* Closes the current menu of w and shows a menu of n items from items at at in
- * w with the action callback fn, the submenu callback submenu, and userdata.
- * Returns false when w has no mounted UI or showing the menu fails. */
+/* Opens a menu in window w at the supplied point. Copies n items and borrows
+ * userdata for fn and submenu until the menu closes. Returns false if the
+ * window has no mounted UI, the current menu's close handler opens another
+ * menu, or the new menu cannot open. */
 WUI_TK_EXPORT bool wui_tk_yasl_menu_open(
     wui_tk_yasl_window *w,
     const wui_tk_menu_item *items,

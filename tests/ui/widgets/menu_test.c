@@ -174,6 +174,55 @@ static void activate_can_replace_menu_test(void) {
     teardown(&f);
 }
 
+struct close_probe {
+    wui_tk_menu_layer *layer;
+    bool destroy;
+    int calls;
+};
+
+static bool change_layer_on_close(wui_tk_widget *source, const wui_tk_action *action, void *userdata) {
+    (void)source;
+    struct close_probe *probe = userdata;
+    if (action->kind == WUI_TK_ACTION_CLOSE) {
+        probe->calls++;
+        if (probe->destroy) {
+            wui_tk_widget_destroy(wui_tk_menu_layer_widget(probe->layer));
+            probe->layer = NULL;
+        } else {
+            assert(wui_tk_menu_show(probe->layer, &(wui_tk_menu_desc){
+                .items = SUB_ITEMS, .count = 2, .pos = { 4, 8 },
+            }));
+        }
+    }
+    return true;
+}
+
+static void change_layer_while_replacing_test(bool use_desc, bool destroy) {
+    struct close_probe probe = { .layer = wui_tk_menu_layer_new(NULL), .destroy = destroy };
+    assert(probe.layer);
+    assert(wui_tk_menu_show(probe.layer, &(wui_tk_menu_desc){
+        .items = ITEMS, .count = N_ITEMS, .on_action = change_layer_on_close, .userdata = &probe,
+    }));
+    wui_tk_menu *menu = wui_tk_menu_layer_menu(probe.layer);
+    if (use_desc) {
+        assert(!wui_tk_menu_show(probe.layer, &(wui_tk_menu_desc){
+            .items = ITEMS, .count = N_ITEMS, .pos = { 20, 24 },
+        }));
+    } else {
+        assert(!wui_tk_menu_open(menu, ITEMS, N_ITEMS));
+    }
+    assert(probe.calls == 1);
+    if (destroy) {
+        assert(!probe.layer);
+    } else {
+        assert(wui_tk_menu_is_open(menu));
+        assert(wui_tk_list_count(&menu->levels[0].list) == 2);
+        assert(wui_tk_list_item_at(&menu->levels[0].list, 0)->action == 100);
+        assert(wui_tk_vec2i_eq(probe.layer->state.origin, wui_tk_vec2i_make(4, 8)));
+        wui_tk_widget_destroy(wui_tk_menu_layer_widget(probe.layer));
+    }
+}
+
 static void closed_menu_does_nothing_test(void) {
     struct fixture f;
     setup(&f, NULL);
@@ -700,6 +749,10 @@ static void menu_destroyed_by_focus_while_closing_test(void) {
 
 int main(void) {
     close_handler_can_close_again_test();
+    change_layer_while_replacing_test(true, true);
+    change_layer_while_replacing_test(false, true);
+    change_layer_while_replacing_test(true, false);
+    change_layer_while_replacing_test(false, false);
     activate_can_replace_menu_test();
     closed_menu_does_nothing_test();
     open_and_keyboard_test();

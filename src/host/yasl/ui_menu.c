@@ -453,16 +453,20 @@ bool wui_tk_yasl_menu_open(
 {
     /* A window with no native surface shows the menu inline. The menu layer
      * is a widget of the window root, so the menu still opens and draws. */
-    if (!wui_tk_yasl_ui_of(w)) {
+    if (!wui_tk_yasl_ui_of(w) || !items || n <= 0) {
         return false;
     }
     wui_tk_yasl_menu_close(w);
+    struct wui_tk_yasl_ui *ui = wui_tk_yasl_ui_of(w);
+    if (!ui || wui_tk_menu_is_open(ui->menu)) {
+        return false;
+    }
     wui_tk_yasl_host *host = wui_tk_yasl_window_host(w);
     int delay = (host && host->config) ? host->config->menu_hover_delay_ms : 0;
-    wui_tk_yasl_ui_ptr(w)->menu_at = at;
-    wui_tk_yasl_ui_ptr(w)->menu_inline_from = WUI_TK_MENU_MAX_LEVELS;
+    ui->menu_at = at;
+    ui->menu_inline_from = WUI_TK_MENU_MAX_LEVELS;
     if (!wui_tk_menu_show(
-            wui_tk_yasl_ui_ptr(w)->menu_layer,
+            ui->menu_layer,
             &(wui_tk_menu_desc){
                 .pos = at,
                 .items = items,

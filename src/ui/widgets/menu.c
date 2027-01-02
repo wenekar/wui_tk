@@ -562,14 +562,26 @@ void wui_tk_menu_set_hover_delay(wui_tk_menu *m, uint32_t ms) {
     }
 }
 
-bool wui_tk_menu_open(
+static bool replace_menu(
     wui_tk_menu *m,
+    wui_tk_menu_layer *layer,
     const wui_tk_menu_item *items,
     int32_t n) {
     if (!m || !items || n <= 0) {
         return false;
     }
-    wui_tk_menu_close(m);
+    if (m->state.open) {
+        /* A close handler can destroy the layer or open a different menu. */
+        wui_tk_widget_watch root_watch, layer_watch;
+        wui_tk_widget_watch_push(&root_watch, &m->levels[0].widget);
+        wui_tk_widget_watch_push(&layer_watch, wui_tk_menu_layer_widget(layer));
+        wui_tk_menu_close(m);
+        wui_tk_widget_watch_pop(&layer_watch);
+        wui_tk_widget_watch_pop(&root_watch);
+        if (!root_watch.widget || (layer && !layer_watch.widget) || m->state.open) {
+            return false;
+        }
+    }
     wui_tk_menu_level *root = &m->levels[0];
     if (wui_tk_list_set_items(&root->list, items, n) != WUI_TK_OK) {
         return false;
@@ -585,6 +597,13 @@ bool wui_tk_menu_open(
     m->state.aim_level = 0;
     changed(m);
     return true;
+}
+
+bool wui_tk_menu_open(
+    wui_tk_menu *m,
+    const wui_tk_menu_item *items,
+    int32_t n) {
+    return replace_menu(m, NULL, items, n);
 }
 
 static void layer_prepare(wui_tk_widget *widget);
@@ -810,17 +829,13 @@ void wui_tk_menu_layer_set_first_level(wui_tk_menu_layer *layer, int32_t first) 
 
 bool wui_tk_menu_show(wui_tk_menu_layer *layer, const wui_tk_menu_desc *desc) {
     wui_tk_menu *menu = wui_tk_menu_layer_menu(layer);
-    if (!menu || !desc) {
+    if (!desc || !replace_menu(menu, layer, desc->items, desc->count)) {
         return false;
     }
-    wui_tk_menu_close(menu);
     wui_tk_menu_set_action_handler(menu, desc->on_action, desc->userdata);
     wui_tk_menu_set_submenu_provider(menu, desc->on_submenu, desc->userdata);
     wui_tk_menu_set_escape_handler(menu, desc->on_escape, desc->userdata);
     wui_tk_menu_set_hover_delay(menu, desc->hover_delay_ms);
-    if (!wui_tk_menu_open(menu, desc->items, desc->count)) {
-        return false;
-    }
     wui_tk_menu_layer_set_origin(layer, desc->pos);
     return true;
 }

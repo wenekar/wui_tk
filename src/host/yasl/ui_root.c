@@ -105,10 +105,8 @@ static bool root_action(
         }
         n++;
     }
-    wui_tk_yasl_menu_close(w);
-    wui_tk_surface_set_context_target(&wui_tk_yasl_ui_ptr(w)->screen, source);
-    if (!wui_tk_yasl_menu_open(w, items, n, action->pos, text_menu_action, NULL, w)) {
-        wui_tk_surface_set_context_target(&wui_tk_yasl_ui_ptr(w)->screen, NULL);
+    if (wui_tk_yasl_menu_open(w, items, n, action->pos, text_menu_action, NULL, w)) {
+        wui_tk_surface_set_context_target(&wui_tk_yasl_ui_ptr(w)->screen, source);
     }
     return true;
 }
