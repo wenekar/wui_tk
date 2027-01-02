@@ -1404,6 +1404,10 @@ WUI_TK_EXPORT size_t wui_tk_widget_child_count(const struct wui_tk_widget *widge
 WUI_TK_EXPORT struct wui_tk_widget *wui_tk_widget_child_at(const struct wui_tk_widget *widget, size_t index);
 /* Returns the surface to which widget is attached, or NULL for a NULL or detached widget. */
 WUI_TK_EXPORT struct wui_tk_surface *wui_tk_widget_surface(const struct wui_tk_widget *widget);
+/* Returns the surface palette for custom drawing, or NULL for a detached or
+ * NULL widget. The result is borrowed until the theme changes or the widget
+ * detaches. Individual CSS rules can override colors for styled widgets. */
+WUI_TK_EXPORT const wui_tk_palette *wui_tk_widget_palette(const struct wui_tk_widget *widget);
 
 /* Sets the hidden flag of widget and invalidates measurement of its parent, or of widget
  * when widget has no parent. Does nothing when widget is NULL or destroyed or the flag is

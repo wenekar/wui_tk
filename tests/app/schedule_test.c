@@ -1004,6 +1004,8 @@ static void *post_from_worker(void *userdata) {
 static void check_root_color(wui_tk_widget *root, wui_tk_color expected) {
     wui_tk_surface_prepare(wui_tk_widget_surface(root));
     assert(wui_tk_color_to_argb32(root->style.text_color) == wui_tk_color_to_argb32(expected));
+    const wui_tk_palette *palette = wui_tk_widget_palette(root);
+    assert(palette && wui_tk_color_to_argb32(palette->text_primary) == wui_tk_color_to_argb32(expected));
 }
 
 static void start_desktop(wui_tk_app *app, void *userdata) {
@@ -1045,6 +1047,7 @@ static void test_desktop_theme(void) {
     assert(setenv("XDG_CONFIG_HOME", home, 1) == 0);
     assert(wui_tk_app_follow_desktop_theme(NULL) == WUI_TK_ERR_INVALID_ARG);
     wui_tk_widget *root = wui_tk_column_new(NULL);
+    assert(!wui_tk_widget_palette(NULL) && !wui_tk_widget_palette(root));
     assert(root && wui_tk_widget_set_class(root, "task-root") == WUI_TK_OK);
     assert(wui_tk_app_run(&(wui_tk_app_desc){
         .root = root, .fonts = g_shared_fonts, .renderer = WUI_TK_APP_RENDERER_CPU,

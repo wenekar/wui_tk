@@ -361,6 +361,11 @@ wui_tk_surface *wui_tk_widget_surface(const wui_tk_widget *widget) {
     return widget ? widget->impl.surface : NULL;
 }
 
+const wui_tk_palette *wui_tk_widget_palette(const wui_tk_widget *widget) {
+    const wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    return surface ? &surface->impl.palette : NULL;
+}
+
 static void invalidate_subtree_style(wui_tk_widget *widget, bool reset_generation) {
     widget->impl.style_valid = false;
     if (reset_generation) {
