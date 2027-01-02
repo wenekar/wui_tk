@@ -808,6 +808,10 @@ if system != 'windows'
     ]
 endif
 
+if system == 'linux'
+    ui_unit_tests += [['wui_tk_ui_desktop', 'ui/desktop_test.c']]
+endif
+
 foreach t : ui_unit_tests
     exe = executable(
         t[0],

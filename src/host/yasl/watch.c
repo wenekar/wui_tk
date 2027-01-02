@@ -7,6 +7,7 @@
 #endif
 
 #include "host/yasl/watch_internal.h"
+#include "ui/desktop.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -77,6 +78,10 @@ static void free_watch(struct wui_tk_fs_watch *watch) {
 void wui_tk_fs_watch_report(struct wui_tk_fs_watch *watch, const char *path, unsigned events) {
     if (!watch || !path || !events) {
         return;
+    }
+    if (watch->basename) {
+        const char *name = strrchr(path, '/');
+        if (strcmp(name ? name + 1 : path, watch->basename) != 0) return;
     }
     uint64_t h = hash_cstr(path);
     if (watch->hash_slots && watch->hash_cap > 0u) {
@@ -245,3 +250,31 @@ struct wui_tk_fs_watch *wui_tk_fs_watch_add(
 void wui_tk_fs_watch_remove(struct wui_tk_fs_watch *watch) { (void)watch; }
 
 #endif
+
+struct wui_tk_fs_watch *wui_tk_yasl_watch_desktop_theme(
+    struct yasl_loop *loop, wui_tk_fs_watch_fn callback, void *context) {
+#if defined(WUI_TK_ENABLE_YASL) && defined(__linux__)
+    if (!loop || !callback) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char path[WUI_TK_APP_IDENTITY_PATH_MAX];
+    if (!wui_tk_path_xdg_config_path(path, sizeof(path), WUI_TK_DESKTOP_PATH)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (!wui_tk_path_mkdir_parents(path)) return NULL;
+    /* An atomic rename replaces the watched inode. Watch the directory and
+     * exclude the publisher's temporary file before coalescing changes. */
+    *strrchr(path, '/') = '\0';
+    struct wui_tk_fs_watch *watch = wui_tk_fs_watch_add(loop, path, callback, context);
+    if (watch) watch->basename = WUI_TK_DESKTOP_FILE;
+    return watch;
+#else
+    (void)loop;
+    (void)callback;
+    (void)context;
+    errno = ENOSYS;
+    return NULL;
+#endif
+}

@@ -74,6 +74,7 @@ ui_sources = files(
     'box.c',
     'chrome.c',
     'css.c',
+    'desktop.c',
     'custom.c',
     'debug.c',
     'describe.c',

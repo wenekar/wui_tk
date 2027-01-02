@@ -18,6 +18,7 @@ struct wui_tk_fs_watch {
     wui_tk_fs_watch_fn callback;
     void *context;
     void *platform;
+    const char *basename;
     bool removed;
     bool delivering;
     struct wui_tk_fs_watch_change *changes;

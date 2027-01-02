@@ -87,6 +87,9 @@ void wui_tk_style_context_apply_inherit(
     struct wui_tk_widget *root,
     const wui_tk_css_style *font_parent);
 
+/* Returns an unexpanded :root variable, borrowed until the sheet changes, or NULL. */
+const char *wui_tk_css_raw_variable(const wui_tk_css_sheet *sheet, const char *name);
+
 /* Style & part-cache internal helpers (src/ui/css.c, src/ui/style_context.c). */
 /* Returns true when sheet has any rule whose target part matches element and
    tests at least one bit in pseudo_mask. */

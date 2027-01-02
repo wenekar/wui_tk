@@ -9,6 +9,7 @@
 #endif
 
 #include "wui_tk/host_yasl.h"
+#include "wui_tk/desktop.h"
 #include "../common/temp_path.h"
 
 #include <yasl/yasl.h>
@@ -55,6 +56,43 @@ static void pump_quiet(yasl_loop *loop, int steps) {
         yasl_loop_step(loop, 5);
     }
 }
+
+#ifdef __linux__
+static void desktop_change(yasl_loop *loop, const char *directory) {
+    assert(setenv("XDG_CONFIG_HOME", directory, 1) == 0);
+    struct capture events = {0};
+    events.watch = wui_tk_yasl_watch_desktop_theme(loop, on_change, &events);
+    assert(events.watch && events.count == 0);
+    wui_tk_desktop_theme theme = {
+        .palette = wui_tk_palette_preset(WUI_TK_THEME_DARK),
+        .accent_fg = wui_tk_rgb(10, 12, 14),
+        .surface_active = wui_tk_rgb(40, 50, 60),
+        .selection_bg = wui_tk_rgb(88, 98, 108),
+    };
+    assert(wui_tk_desktop_theme_publish(&theme) == WUI_TK_OK);
+    assert(step_until(&events, loop, 1, 3000));
+    assert(events.count == 1 && (events.bits & WUI_TK_FS_WATCH_MOVED_TO));
+    assert(strstr(events.last, "/wui_tk/desktop.css"));
+    assert(wui_tk_desktop_theme_publish(&theme) == WUI_TK_OK);
+    pump_quiet(loop, 3);
+    assert(events.count == 1);
+    theme.palette.accent = wui_tk_rgb(11, 22, 33);
+    assert(wui_tk_desktop_theme_publish(&theme) == WUI_TK_OK);
+    assert(step_until(&events, loop, 2, 3000));
+    wui_tk_desktop_theme readback;
+    assert(wui_tk_desktop_theme_load(&readback) == WUI_TK_OK);
+    assert(!memcmp(&readback, &theme, sizeof(theme)));
+    events.remove_on_first = true;
+    events.count = 0;
+    assert(unlink(events.last) == 0);
+    assert(step_until(&events, loop, 1, 3000));
+    assert(events.count == 1 && (events.bits & WUI_TK_FS_WATCH_DELETED));
+    assert(wui_tk_desktop_theme_load(&readback) == WUI_TK_ERR_NOT_FOUND);
+    char dir[PATH_MAX + 32];
+    snprintf(dir, sizeof(dir), "%s/wui_tk", directory);
+    assert(rmdir(dir) == 0);
+}
+#endif
 
 int main(void) {
     char directory[PATH_MAX];
@@ -120,6 +158,9 @@ int main(void) {
     pump_quiet(loop, 6);
     assert(one_shot.count == 1);
 
+#ifdef __linux__
+    desktop_change(loop, directory);
+#endif
     close(fd);
     yasl_loop_destroy(loop);
     unlink(created);

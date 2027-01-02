@@ -1705,6 +1705,12 @@ static const css_var *sheet_find_var(
     return NULL;
 }
 
+const char *wui_tk_css_raw_variable(const wui_tk_css_sheet *sheet, const char *name) {
+    if (!sheet || !sheet->impl || !name) return NULL;
+    const css_var *variable = sheet_find_var(sheet->impl, name, strlen(name));
+    return variable ? variable->value : NULL;
+}
+
 static bool sheet_set_var(
     struct wui_tk_css_sheet_impl *sh,
     const char *name,

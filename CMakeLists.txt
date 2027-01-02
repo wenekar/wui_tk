@@ -607,6 +607,7 @@ add_library(wui_tk_ui STATIC
     src/ui/box.c
     src/ui/chrome.c
     src/ui/css.c
+    src/ui/desktop.c
     src/ui/custom.c
     src/ui/debug.c
     src/ui/describe.c
@@ -1401,6 +1402,10 @@ if(WUI_TK_BUILD_TESTS)
     wui_tk_add_ui_test(wui_tk_ui_widgets_scrollview tests/ui/widgets/scrollview_test.c)
     wui_tk_add_ui_test(wui_tk_ui_widgets_toggle tests/ui/widgets/toggle_test.c)
     wui_tk_add_ui_test(wui_tk_ui_tooltip tests/ui/tooltip_test.c)
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        wui_tk_add_ui_test(wui_tk_ui_desktop tests/ui/desktop_test.c)
+    endif()
 
     if(UNIX)
         wui_tk_add_ui_test(wui_tk_ui_part_handle tests/ui/part_handle_test.c)

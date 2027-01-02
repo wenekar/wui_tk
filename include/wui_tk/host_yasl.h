@@ -122,6 +122,15 @@ WUI_TK_EXPORT struct wui_tk_fs_watch *wui_tk_fs_watch_add(
     wui_tk_fs_watch_fn callback,
     void *context);
 
+/* Watches the Linux desktop color file across atomic replacements, including its
+ * first creation. Creates its XDG configuration directory if needed. Register on
+ * the loop thread before loading the initial palette. The callback runs on that
+ * thread and borrows path for the call. Keep context alive until removing the
+ * watch with wui_tk_fs_watch_remove(). Returns NULL with errno on failure or
+ * when the platform lacks support. */
+WUI_TK_EXPORT struct wui_tk_fs_watch *wui_tk_yasl_watch_desktop_theme(
+    struct yasl_loop *loop, wui_tk_fs_watch_fn callback, void *context);
+
 /* Stops the watch and frees it (safe to call from inside a watch callback). */
 WUI_TK_EXPORT void wui_tk_fs_watch_remove(struct wui_tk_fs_watch *watch);
 
