@@ -1732,9 +1732,11 @@ wui_tk_cell_metrics wui_tk_ft_measure_cell(const wui_tk_font_session *session, F
         advance = wui_tk_ft_px_round(face->glyph->advance.x);
     }
 
-    int line = wui_tk_ft_px_round(FT_MulFix(face->height, m.y_scale));
-    int ascent = wui_tk_ft_px_round(FT_MulFix(face->ascender, m.y_scale));
-    int descent = wui_tk_ft_px_round(FT_MulFix(face->descender, m.y_scale));
+    /* Bitmap faces have no design units. Their metrics come from the selected strike. */
+    bool scalable = FT_IS_SCALABLE(face);
+    int line = wui_tk_ft_px_round(scalable ? FT_MulFix(face->height, m.y_scale) : m.height);
+    int ascent = wui_tk_ft_px_round(scalable ? FT_MulFix(face->ascender, m.y_scale) : m.ascender);
+    int descent = wui_tk_ft_px_round(scalable ? FT_MulFix(face->descender, m.y_scale) : m.descender);
     if (descent > 0) {
         descent = -descent;
     }

@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 
 #include "wui_tk/arena.h"
+#include "wui_tk/cell_font.h"
 #include "font/internal.h"
 #include "font/internal/cell_font.h"
 #include "fc_pin.h"
@@ -1581,6 +1582,35 @@ static const char test_bdf[] =
     "CHARS 1\nSTARTCHAR X\nENCODING 88\nSWIDTH 1000 0\nDWIDTH 8 0\n"
     "BBX 8 8 0 -2\nBITMAP\nF0\nF0\nF0\nF0\nAA\n55\nAA\n55\nENDCHAR\nENDFONT\n";
 
+#ifndef _WIN32
+static void test_fixed_strike_cell(void) {
+    char path[PATH_MAX];
+    const char *tmp = getenv("TMPDIR");
+    int n = snprintf(path, sizeof path, "%s/wui-tk-cell-XXXXXX", tmp && *tmp ? tmp : ".");
+    assert(n > 0 && (size_t)n < sizeof path);
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(write(fd, test_bdf, sizeof test_bdf - 1) == (ssize_t)(sizeof test_bdf - 1));
+    assert(close(fd) == 0);
+
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(session, &(wui_tk_font_settings){
+               .cell_family = path, .cell_size_pt = 6,
+           }) == WUI_TK_OK);
+    wui_tk_grid_cell_metrics native, nearest;
+    assert(wui_tk_grid_get_cell_metrics(session, (wui_tk_grid_font){0}, &native) == WUI_TK_OK);
+    assert(wui_tk_grid_get_cell_metrics(session, (wui_tk_grid_font){ .scale_120 = 240 },
+                                        &nearest) == WUI_TK_OK);
+    wui_tk_font_done_session(session);
+    assert(unlink(path) == 0);
+
+    assert(native.pixel_size == 8 && nearest.pixel_size == 16);
+    assert(native.cell_w == 8 && native.cell_h == 8 && native.baseline == 6);
+    assert(nearest.cell_w == 8 && nearest.cell_h == 8 && nearest.baseline == 6);
+}
+#endif
+
 static void test_fixed_strike_size(void) {
     wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
     wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
@@ -1594,6 +1624,9 @@ static void test_fixed_strike_size(void) {
     void *face = be->open_memory_face(sys, (const uint8_t *)test_bdf, sizeof(test_bdf) - 1u, 0, NULL);
     /* FreeType can be built without the BDF driver. */
     if (face) {
+#ifndef _WIN32
+        test_fixed_strike_cell();
+#endif
         uint32_t glyph = be->nominal_glyph(face, 'X');
         assert(glyph);
         for (unsigned px = 4; px <= 16; px *= 2) {
