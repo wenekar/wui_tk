@@ -96,6 +96,9 @@ static void push(struct win32_surface *w, struct yasl_private_event e)
 
 static void key_event(struct win32_surface *w, UINT vk, LPARAM lp, bool up)
 {
+    w->command_key = false;
+    /* Injected text. WM_CHAR delivers it, and lp holds a character instead of a scan code. */
+    if (vk == VK_PACKET) return;
     UINT scan = (lp >> 16) & 255u;
     bool extended = (lp & (1u << 24)) != 0;
     bool altgr = GetKeyState(VK_RMENU) < 0 && GetKeyState(VK_CONTROL) < 0;
@@ -109,6 +112,8 @@ static void key_event(struct win32_surface *w, UINT vk, LPARAM lp, bool up)
         key.text_input = YASL_KEY_TEXT_COMPOSITION;
     else if (!altgr && (key.mods & (YASL_MOD_CTRL | YASL_MOD_ALT | YASL_MOD_SUPER)))
         key.text_input = YASL_KEY_TEXT_NONE;
+    /* Ctrl+Space also generates a space. Left Ctrl+Alt can stand in for AltGr and type text. */
+    w->command_key = !up && key.text_input == YASL_KEY_TEXT_NONE && !(key.mods & YASL_MOD_ALT);
     push(w, (struct yasl_private_event){.type = YASL_PRIVATE_EVENT_KEY, .key = key});
 }
 
@@ -277,7 +282,8 @@ LRESULT win32_input(struct win32_surface *w, UINT msg, WPARAM wp, LPARAM lp, boo
         *handled = false;
         break;
     case WM_CAPTURECHANGED:
-        if (w->base.input.buttons)
+        /* A second button press captures again for the same window. */
+        if (w->base.input.buttons && (HWND)lp != w->hwnd)
             push(w, (struct yasl_private_event){.type = YASL_PRIVATE_EVENT_INPUT_RESET});
         break;
     case WM_MOUSEMOVE:
@@ -299,7 +305,7 @@ LRESULT win32_input(struct win32_surface *w, UINT msg, WPARAM wp, LPARAM lp, boo
         character(w, (uint32_t)wp);
         break;
     case WM_CHAR:
-        character(w, (uint32_t)wp);
+        if (!w->command_key) character(w, (uint32_t)wp);
         break;
     case WM_IME_SETCONTEXT:
         return DefWindowProcW(w->hwnd, msg, wp, lp & ~ISC_SHOWUICOMPOSITIONWINDOW);

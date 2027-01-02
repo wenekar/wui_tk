@@ -18,6 +18,9 @@ struct win32_surface {
     bool valid;
     bool tracking;
     bool composing;
+    bool active;
+    /* The held key is a command, so the character that Windows derives from it is not text. */
+    bool command_key;
     WCHAR high_surrogate;
     POINT click;
     DWORD click_ms;

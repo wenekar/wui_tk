@@ -38,6 +38,17 @@ char *win32_utf8(const WCHAR *text, int count)
     return utf8;
 }
 
+/* Clipboard history, remote desktops, and password managers hold the clipboard for a few
+ * milliseconds after each change. */
+static bool open_clipboard(HWND owner)
+{
+    for (int attempt = 0; attempt < 10; attempt++) {
+        if (attempt) Sleep(5);
+        if (OpenClipboard(owner)) return true;
+    }
+    return false;
+}
+
 bool win32_copy(struct yasl_private_display *d, enum yasl_private_selection sel, const char *text)
 {
     if (!d->surfaces || sel != YASL_PRIVATE_CLIPBOARD) return false;
@@ -58,7 +69,7 @@ bool win32_copy(struct yasl_private_display *d, enum yasl_private_selection sel,
     }
     free(wide);
     bool ok = false;
-    if (dest && OpenClipboard(d->surfaces->native_handle)) {
+    if (dest && open_clipboard(d->surfaces->native_handle)) {
         ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem) != NULL;
         CloseClipboard();
     }
@@ -129,7 +140,7 @@ bool win32_paste(struct yasl_private_display *d, enum yasl_private_selection sel
     char *text = NULL;
     bool paths = false;
     size_t length = 0;
-    if (OpenClipboard(s->native_handle)) {
+    if (open_clipboard(s->native_handle)) {
         HGLOBAL mem = GetClipboardData(CF_UNICODETEXT);
         if (mem) {
             const WCHAR *wide = GlobalLock(mem);

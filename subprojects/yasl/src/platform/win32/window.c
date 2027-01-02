@@ -20,7 +20,8 @@ static struct yasl_private_geometry geometry(const struct yasl_surface *s)
     RECT r;
     if (!GetClientRect(w->hwnd, &r) || r.right <= 0 || r.bottom <= 0)
         return (struct yasl_private_geometry){s->size, s->scale_120};
-    UINT dpi = GetDpiForWindow(w->hwnd);
+    /* The caller sizes a popup in pixels of its parent, also on a monitor with another DPI. */
+    UINT dpi = GetDpiForWindow(s->popup && s->parent ? s->parent->native_handle : w->hwnd);
     return (struct yasl_private_geometry){
         .size = {r.right, r.bottom}, .scale_120 = dpi ? (dpi * 5 + 2) / 4 : 120};
 }
@@ -29,7 +30,7 @@ static void configure(struct win32_surface *w)
 {
     struct yasl_surface *s = &w->base;
     unsigned state = s->state & (YASL_PRIVATE_STATE_CSD | YASL_PRIVATE_STATE_FULLSCREEN);
-    if (GetActiveWindow() == w->hwnd) state |= YASL_PRIVATE_STATE_ACTIVATED;
+    if (w->active) state |= YASL_PRIVATE_STATE_ACTIVATED;
     if (IsIconic(w->hwnd)) state |= YASL_PRIVATE_STATE_MINIMIZED | YASL_PRIVATE_STATE_SUSPENDED;
     else if (IsZoomed(w->hwnd)) state |= YASL_PRIVATE_STATE_MAXIMIZED;
 
@@ -76,9 +77,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
     case WM_NCCALCSIZE:
         if (s->state & YASL_PRIVATE_STATE_CSD) {
             if (wp && IsZoomed(hwnd) && !(s->state & YASL_PRIVATE_STATE_FULLSCREEN)) {
+                /* The window itself can still be on the monitor that it is leaving. */
+                RECT *next = &((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
                 MONITORINFO monitor = {.cbSize = sizeof(monitor)};
-                if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
-                    ((NCCALCSIZE_PARAMS *)lp)->rgrc[0] = monitor.rcWork;
+                if (GetMonitorInfoW(MonitorFromRect(next, MONITOR_DEFAULTTONEAREST), &monitor))
+                    *next = monitor.rcWork;
             }
             return 0;
         }
@@ -115,11 +118,21 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
         configure(w);
         if (s->id) yasl_private_surface_notify_refresh(s);
         return 0;
+    case WM_SYSCOMMAND:
+        /* F10 and a tap of Alt open the window menu, whose loop takes the keys that follow.
+         * Alt+Space stays available. */
+        if ((wp & 0xfff0) == SC_KEYMENU && lp != ' ') return 0;
+        break;
     case WM_ACTIVATE:
+        /* GetActiveWindow() still returns this window while it is being deactivated. */
+        w->active = LOWORD(wp) != WA_INACTIVE;
+        configure(w);
+        break;
     case WM_SIZE:
         configure(w);
         break;
     case WM_DPICHANGED: {
+        if (s->popup) return 0;
         const RECT *r = (const RECT *)lp;
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
@@ -358,8 +371,11 @@ static struct yasl_surface *popup(struct yasl_surface *parent,
     s->popup = true;
     w->cursor = LoadCursorW(NULL, IDC_ARROW);
     DWORD ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    POINT at = {0};
+    ClientToScreen(parent->native_handle, &at);
     s->native_handle = CreateWindowExW(ex_style, class_name, L"", WS_POPUP,
-        0, 0, spec->size.x, spec->size.y, parent->native_handle, NULL, GetModuleHandleW(NULL), w);
+        at.x, at.y, spec->size.x, spec->size.y, parent->native_handle, NULL,
+        GetModuleHandleW(NULL), w);
     if (!s->native_handle || !reposition(s, spec)) {
         destroy_surface(s);
         return NULL;

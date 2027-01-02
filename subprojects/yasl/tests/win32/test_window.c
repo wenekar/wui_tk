@@ -85,6 +85,77 @@ static void test_popup(yasl_surface *parent)
     assert(yasl_surface_destroy(popup) == 0);
 }
 
+/* Returns the number of events of type that arrive before the next LEFT key press. */
+static int count_before_marker(yasl_surface *s, HWND hwnd, enum yasl_event_type type)
+{
+    assert(PostMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0x014b0001));
+    yasl_event e;
+    int count = 0;
+    uint64_t start = yasl_time_ns();
+    while (yasl_time_ns() - start < 3000000000ull) {
+        if (yasl_wait_event(&e, 100) <= 0 || e.surface != s) continue;
+        if (e.type == YASL_EVENT_KEY && e.key.key == YASL_KEY_LEFT && e.action == YASL_KEY_PRESS)
+            return count;
+        count += e.type == type;
+    }
+    assert(!"marker key did not arrive");
+    return -1;
+}
+
+static void test_commands_are_not_text(yasl_surface *s, HWND hwnd)
+{
+    /* F10 and a tap of Alt must not enter the menu loop, which would block this call. */
+    assert(SendMessageTimeoutW(hwnd, WM_SYSCOMMAND, SC_KEYMENU, 0, SMTO_BLOCK, 2000, NULL));
+    GUITHREADINFO gui = {.cbSize = sizeof(gui)};
+    assert(GetGUIThreadInfo(GetCurrentThreadId(), &gui));
+    assert(!(gui.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE)));
+
+    /* Ctrl+Space generates WM_CHAR with a space. */
+    BYTE keys[256], held[256];
+    assert(GetKeyboardState(keys));
+    memcpy(held, keys, sizeof(held));
+    held[VK_CONTROL] = held[VK_LCONTROL] = 0x80;
+    assert(SetKeyboardState(held));
+    SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0x00390001);
+    SendMessageW(hwnd, WM_CHAR, ' ', 0x00390001);
+    SendMessageW(hwnd, WM_KEYUP, VK_SPACE, (LPARAM)0xc0390001);
+    assert(SetKeyboardState(keys));
+    assert(count_before_marker(s, hwnd, YASL_EVENT_TEXT) == 0);
+
+    /* Injected text carries a character where other keys carry a scan code. */
+    SendMessageW(hwnd, WM_KEYDOWN, VK_PACKET, 0x001c0001);
+    SendMessageW(hwnd, WM_CHAR, 0xfc, 1);
+    SendMessageW(hwnd, WM_KEYUP, VK_PACKET, (LPARAM)0xc01c0001);
+    yasl_event e;
+    assert(next(s, YASL_EVENT_TEXT, &e) && e.length == 2);
+    assert(count_before_marker(s, hwnd, YASL_EVENT_KEY) == 0);
+}
+
+static void test_activation_and_capture(yasl_surface *s, HWND hwnd)
+{
+    SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+    assert(yasl_surface_get_info(s).state & YASL_STATE_ACTIVATED);
+    SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE, 0);
+    assert(!(yasl_surface_get_info(s).state & YASL_STATE_ACTIVATED));
+    SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+
+    /* The second press captures again for the same window, which must not end the drag. */
+    count_before_marker(s, hwnd, YASL_EVENT_INPUT_RESET);
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 60));
+    SendMessageW(hwnd, WM_RBUTTONDOWN, MK_LBUTTON | MK_RBUTTON, MAKELPARAM(40, 60));
+    SendMessageW(hwnd, WM_RBUTTONUP, MK_LBUTTON, MAKELPARAM(40, 60));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(40, 60));
+    assert(count_before_marker(s, hwnd, YASL_EVENT_INPUT_RESET) == 0);
+}
+
+static void test_clipboard(yasl_surface *s)
+{
+    yasl_event e;
+    assert(yasl_clipboard_set(YASL_CLIPBOARD, "first\nsecond") == 0);
+    assert(yasl_clipboard_request(s, YASL_CLIPBOARD) == 0);
+    assert(next(s, YASL_EVENT_CLIPBOARD, &e) && !strcmp(e.text, "first\nsecond"));
+}
+
 int main(void)
 {
     assert(yasl_init(&(struct yasl_options){.backend = YASL_BACKEND_WIN32}) == 0);
@@ -134,6 +205,9 @@ int main(void)
     assert(yasl_drop_next_path(&cursor, path, sizeof(path)) == strlen("C:/a b/#name"));
     assert(!strcmp(path, "C:/a b/#name"));
     test_popup(s);
+    test_commands_are_not_text(s, native.hwnd);
+    test_activation_and_capture(s, native.hwnd);
+    test_clipboard(s);
     assert(PostMessageW(native.hwnd, WM_CLOSE, 0, 0));
     assert(next(s, YASL_EVENT_CLOSE, &e) && IsWindow(native.hwnd));
     assert(yasl_surface_destroy(s) == 0 && !IsWindow(native.hwnd));
