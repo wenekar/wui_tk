@@ -332,6 +332,11 @@ typedef struct wui_tk_font_face_query {
                                .prefer_emoji = (emoji) })
 
 hb_unicode_funcs_t *wui_tk_ft_hb_ufuncs(void);
+/* Opens face index of the font file at path for the thread of ts. Release the face with
+ * FT_Done_Face() before its data with wui_tk_ft_blob_release(). */
+bool wui_tk_ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int index,
+                               FT_Face *out_face, struct wui_tk_ft_font_blob **out_blob);
+void wui_tk_ft_blob_release(struct wui_tk_ft_font_blob *blob);
 bool wui_tk_ft_fallback_coverage_exempt(uint32_t cp);
 bool wui_tk_ft_fallback_ready(const struct wui_tk_ft_session *ft);
 bool wui_tk_ft_fallback_init(wui_tk_font_session *session, struct wui_tk_ft_session *ft,

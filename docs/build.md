@@ -54,7 +54,7 @@ The Meson summary reports the requested value as `Renderer option`. Every config
 
 Enabling `WUI_TK_ENABLE_VULKAN` requires Vulkan headers 1.4.353 or later. Enabling `WUI_TK_ENABLE_HOST_YASL` requires an installed YASL package providing `yasl_surface_begin_move_resize()`; build and install the matching `subprojects/yasl` sources first. Enabling `WUI_TK_ENABLE_ACCESSIBILITY` requires an installed `accesskit-c-0.23` package or an existing target and uses lazy `dlopen()` on Linux unless `WUI_TK_ACCESSIBILITY_STATIC=ON`.
 
-On Windows, the `directwrite` font backend uses FreeType and HarfBuzz for role fonts. The Windows cell-font adapter is a stub.
+On Windows, the `directwrite` font backend uses DirectWrite to find font files, and FreeType and HarfBuzz to shape and rasterize both role fonts and cell fonts. Cell fonts synthesize bold and italic from the regular face, because the backend does not look up the other faces of a family.
 
 ## Verification commands
 

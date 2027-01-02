@@ -5,6 +5,10 @@
 #include <stdatomic.h>
 #include "font/internal/freetype.h"
 #include "font/backends/freetype/cards_font.inc"
+#ifdef _WIN32
+#  include "font/internal.h"
+#  include "font/internal/shared.h"
+#endif
 
 #include <wui_tk/str.h>
 
@@ -18,6 +22,11 @@
 #define CP_COVERABLE (UINT64_C(1) << 62)
 #define CP_CFG_MASK (CP_COVERABLE - 1u)
 #define CP_CFG_FACES 62
+
+/* Platforms that can list the fonts installed on the system. */
+#if defined(WUI_TK_HAVE_FC_DLOPEN) || defined(_WIN32)
+#  define HAVE_SYSTEM_FALLBACK 1
+#endif
 
 static const uint64_t *page_row(const struct wui_tk_ft_session *ft, uint32_t cp) {
     return ft->fallback_page_rows +
@@ -282,7 +291,7 @@ struct fb_builder {
     uint16_t nonempty_pages;
 };
 
-#ifdef WUI_TK_HAVE_FC_DLOPEN
+#ifdef HAVE_SYSTEM_FALLBACK
 static uint64_t bytes_hash(const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = WUI_TK_HASH64_BASIS;
@@ -515,16 +524,17 @@ static bool intern_path(struct fb_builder *b, const char *path, uint32_t *out_of
     return true;
 }
 
-static int cmp_page_leaf(const void *a, const void *b) {
-    const struct wui_tk_ft_fallback_page_leaf *pa = (const struct wui_tk_ft_fallback_page_leaf *)a;
-    const struct wui_tk_ft_fallback_page_leaf *pb = (const struct wui_tk_ft_fallback_page_leaf *)b;
-    return (pa->page > pb->page) - (pa->page < pb->page);
-}
-
 static void record_page_nonempty(struct fb_builder *b, uint16_t page) {
     if (!b->page_map[page]) {
         b->page_map[page] = ++b->nonempty_pages;
     }
+}
+
+#ifdef WUI_TK_HAVE_FC_DLOPEN
+static int cmp_page_leaf(const void *a, const void *b) {
+    const struct wui_tk_ft_fallback_page_leaf *pa = (const struct wui_tk_ft_fallback_page_leaf *)a;
+    const struct wui_tk_ft_fallback_page_leaf *pb = (const struct wui_tk_ft_fallback_page_leaf *)b;
+    return (pa->page > pb->page) - (pa->page < pb->page);
 }
 
 static bool collect_fc_charset(struct fb_builder *b, const wui_tk_fc_api *fc,
@@ -561,26 +571,19 @@ static bool collect_fc_charset(struct fb_builder *b, const wui_tk_fc_api *fc,
     *out_count = count;
     return intern_slice(b, b->tmp_pages, count, out_off);
 }
+#endif
 
-static bool collect_embedded_charset(struct fb_builder *b, wui_tk_ft_tls_slot *ts,
-                                     uint32_t *out_off, uint16_t *out_count) {
+static bool collect_face_charset(struct fb_builder *b, FT_Face face,
+                                 uint32_t *out_off, uint16_t *out_count) {
     *out_off = 0u;
     *out_count = 0u;
-    if (!ts || !ts->ft_lib) {
-        return false;
-    }
-    FT_Face probe = NULL;
-    if (FT_New_Memory_Face(ts->ft_lib, embedded_cards_font,
-                           (FT_Long)sizeof(embedded_cards_font), 0, &probe)) {
-        return false;
-    }
     uint16_t count = 0u;
     unsigned cur_page = WUI_TK_FT_FALLBACK_PAGES;
     struct wui_tk_ft_fallback_leaf cur_leaf = {0};
     bool ok = true;
     FT_UInt gid = 0u;
-    for (FT_ULong cp = FT_Get_First_Char(probe, &gid); gid;
-         cp = FT_Get_Next_Char(probe, cp, &gid)) {
+    for (FT_ULong cp = FT_Get_First_Char(face, &gid); gid;
+         cp = FT_Get_Next_Char(face, cp, &gid)) {
         unsigned page = (unsigned)(cp >> 8);
         if (page >= WUI_TK_FT_FALLBACK_PAGES) {
             continue;
@@ -603,7 +606,6 @@ static bool collect_embedded_charset(struct fb_builder *b, wui_tk_ft_tls_slot *t
         unsigned bit = (unsigned)(cp & 255u);
         cur_leaf.words[bit >> 6] |= UINT64_C(1) << (bit & 63u);
     }
-    FT_Done_Face(probe);
     if (ok && cur_page < WUI_TK_FT_FALLBACK_PAGES) {
         uint16_t leaf_id = 0u;
         if (intern_leaf(b, &cur_leaf, &leaf_id)) {
@@ -620,6 +622,19 @@ static bool collect_embedded_charset(struct fb_builder *b, wui_tk_ft_tls_slot *t
     }
     *out_count = count;
     return intern_slice(b, b->tmp_pages, count, out_off);
+}
+
+static bool collect_embedded_charset(struct fb_builder *b, wui_tk_ft_tls_slot *ts,
+                                     uint32_t *out_off, uint16_t *out_count) {
+    FT_Face probe = NULL;
+    if (!ts || !ts->ft_lib ||
+        FT_New_Memory_Face(ts->ft_lib, embedded_cards_font,
+                           (FT_Long)sizeof(embedded_cards_font), 0, &probe)) {
+        return false;
+    }
+    bool ok = collect_face_charset(b, probe, out_off, out_count);
+    FT_Done_Face(probe);
+    return ok;
 }
 
 static void builder_free_scratch(struct fb_builder *b) {
@@ -650,7 +665,51 @@ static void shrink_allocation(void **ptr, size_t used_bytes) {
         *ptr = shrunk;
     }
 }
-#endif /* WUI_TK_HAVE_FC_DLOPEN */
+
+/* Indexes the candidates by character page and hands them to ft together with the storage of b.
+ * Returns false when memory runs out, which leaves everything with the caller. */
+static bool publish_candidates(struct wui_tk_ft_session *ft, struct fb_builder *b,
+                               struct wui_tk_ft_fallback_candidate *cands,
+                               const uint32_t *slice_offs, const uint32_t *path_offs, int total) {
+    int words = (total + 63) / 64;
+    uint64_t *page_rows = (uint64_t *)calloc((size_t)(1u + b->nonempty_pages) * (size_t)words,
+                                             sizeof(*page_rows));
+    if (!page_rows) {
+        return false;
+    }
+
+    shrink_allocation((void **)&b->leaves, b->n_leaves * sizeof(*b->leaves));
+    shrink_allocation((void **)&b->pl_buf, b->n_pl * sizeof(*b->pl_buf));
+    shrink_allocation((void **)&b->paths, b->n_paths * sizeof(*b->paths));
+
+    for (int i = 0; i < total; i++) {
+        if (path_offs[i] != UINT32_MAX) {
+            cands[i].path = b->paths + path_offs[i];
+        }
+        if (cands[i].n_leaves) {
+            cands[i].leaves = b->pl_buf + slice_offs[i];
+            for (uint16_t k = 0u; k < cands[i].n_leaves; k++) {
+                uint16_t r = b->page_map[cands[i].leaves[k].page];
+                page_rows[(size_t)r * (size_t)words + (size_t)(i >> 6)] |= UINT64_C(1) << (i & 63);
+            }
+        }
+    }
+
+    builder_free_scratch(b);
+
+    ft->fallback_candidates = cands;
+    ft->fallback_leaves = b->leaves;
+    ft->fallback_page_leaves = b->pl_buf;
+    ft->fallback_paths = b->paths;
+    ft->fallback_page_map = b->page_map;
+    ft->fallback_page_rows = page_rows;
+    ft->fallback_total = total;
+    ft->fallback_words = words;
+    atomic_fetch_add_explicit(&ft->fallback_gen, 1u, memory_order_release);
+    atomic_store_explicit(&ft->fallback_ready_flag, true, memory_order_release);
+    return true;
+}
+#endif /* HAVE_SYSTEM_FALLBACK */
 
 static bool fallback_init_locked(wui_tk_font_session *session, struct wui_tk_ft_session *ft,
                                  wui_tk_ft_tls_slot *ts) {
@@ -698,7 +757,6 @@ static bool fallback_init_locked(wui_tk_font_session *session, struct wui_tk_ft_
     int embedded = (wui_tk_ft_cell_mode(ft) && b.page_map && b.tmp_pages &&
                     collect_embedded_charset(&b, ts, &embedded_off, &embedded_cnt)) ? 1 : 0;
     int total = nfont + embedded;
-    int words = (total + 63) / 64;
 
     struct wui_tk_ft_fallback_candidate *cands =
         (struct wui_tk_ft_fallback_candidate *)calloc((size_t)total + 1u, sizeof(*cands));
@@ -746,43 +804,11 @@ static bool fallback_init_locked(wui_tk_font_session *session, struct wui_tk_ft_
     fc->FcFontSetDestroy(fonts);
     fonts = NULL;
 
-    uint64_t *page_rows = (uint64_t *)calloc((size_t)(1u + b.nonempty_pages) * (size_t)words,
-                                             sizeof(*page_rows));
-    if (!page_rows) {
+    if (!publish_candidates(ft, &b, cands, slice_offs, path_offs, total)) {
         goto fail;
     }
-
-    shrink_allocation((void **)&b.leaves, b.n_leaves * sizeof(*b.leaves));
-    shrink_allocation((void **)&b.pl_buf, b.n_pl * sizeof(*b.pl_buf));
-    shrink_allocation((void **)&b.paths, b.n_paths * sizeof(*b.paths));
-
-    for (int i = 0; i < total; i++) {
-        if (path_offs[i] != UINT32_MAX) {
-            cands[i].path = b.paths + path_offs[i];
-        }
-        if (cands[i].n_leaves) {
-            cands[i].leaves = b.pl_buf + slice_offs[i];
-            for (uint16_t k = 0u; k < cands[i].n_leaves; k++) {
-                uint16_t r = b.page_map[cands[i].leaves[k].page];
-                page_rows[(size_t)r * (size_t)words + (size_t)(i >> 6)] |= UINT64_C(1) << (i & 63);
-            }
-        }
-    }
-
-    builder_free_scratch(&b);
     free(slice_offs);
     free(path_offs);
-
-    ft->fallback_candidates = cands;
-    ft->fallback_leaves = b.leaves;
-    ft->fallback_page_leaves = b.pl_buf;
-    ft->fallback_paths = b.paths;
-    ft->fallback_page_map = b.page_map;
-    ft->fallback_page_rows = page_rows;
-    ft->fallback_total = total;
-    ft->fallback_words = words;
-    atomic_fetch_add_explicit(&ft->fallback_gen, 1u, memory_order_release);
-    atomic_store_explicit(&ft->fallback_ready_flag, true, memory_order_release);
 
     wui_tk_ft_fc_query_unlock();
     wui_tk_ft_fc_unpin(session);
@@ -800,6 +826,61 @@ fail:
     wui_tk_ft_fc_unpin(session);
     fallback_destroy_locked(ft);
     return false;
+#elif defined(_WIN32)
+    wui_tk_font_system *sys = wui_tk_font_shared_system_peek(session);
+    if (!sys || !ts || !ts->ft_lib) {
+        return false;
+    }
+    int nfont = (int)wui_tk_font_dw_fallback_count();
+    int total = 1 + nfont;
+    struct fb_builder b = {0};
+    b.page_map = (uint16_t *)calloc(WUI_TK_FT_FALLBACK_PAGES, sizeof(*b.page_map));
+    b.tmp_pages = (struct wui_tk_ft_fallback_page_leaf *)malloc(
+        WUI_TK_FT_FALLBACK_PAGES * sizeof(*b.tmp_pages));
+    struct wui_tk_ft_fallback_candidate *cands =
+        (struct wui_tk_ft_fallback_candidate *)calloc((size_t)total, sizeof(*cands));
+    uint32_t *slice_offs = (uint32_t *)calloc((size_t)total, sizeof(*slice_offs));
+    uint32_t *path_offs = (uint32_t *)malloc((size_t)total * sizeof(*path_offs));
+    bool ok = b.page_map && b.tmp_pages && cands && slice_offs && path_offs;
+    for (int i = 0; ok && i < total; i++) {
+        path_offs[i] = UINT32_MAX;
+    }
+    if (ok && wui_tk_ft_cell_mode(ft) &&
+        collect_embedded_charset(&b, ts, &slice_offs[0], &cands[0].n_leaves)) {
+        cands[0].path = wui_tk_embedded_cards_path;
+        cands[0].mem = embedded_cards_font;
+        cands[0].mem_len = sizeof(embedded_cards_font);
+    }
+    for (int i = 1; ok && i < total; i++) {
+        char path[4096];
+        uint32_t index = 0u;
+        bool is_emoji = false;
+        FT_Face face = NULL;
+        struct wui_tk_ft_font_blob *blob = NULL;
+        wui_tk_font_mutex_lock(&sys->mutex);
+        bool found = wui_tk_font_dw_fallback_face(sys, (size_t)(i - 1), path, sizeof(path),
+                                                  &index, &is_emoji);
+        wui_tk_font_mutex_unlock(&sys->mutex);
+        if (!found || !wui_tk_ft_new_face_cached(ts, path, (int)index, &face, &blob)) {
+            continue;
+        }
+        cands[i].index = (int)index;
+        cands[i].is_emoji = is_emoji;
+        cands[i].color = FT_HAS_COLOR(face) != 0;
+        ok = intern_path(&b, path, &path_offs[i]) &&
+             collect_face_charset(&b, face, &slice_offs[i], &cands[i].n_leaves);
+        FT_Done_Face(face);
+        wui_tk_ft_blob_release(blob);
+    }
+    ok = ok && publish_candidates(ft, &b, cands, slice_offs, path_offs, total);
+    free(slice_offs);
+    free(path_offs);
+    if (!ok) {
+        builder_free_all(&b);
+        free(cands);
+        fallback_destroy_locked(ft);
+    }
+    return ok;
 #else
     (void)session;
     (void)ft;

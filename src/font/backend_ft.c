@@ -358,6 +358,32 @@ static bool dw_find_family_face(void *collection, const WCHAR *family_w, uint32_
     return ok;
 }
 
+/* Families that cover the scripts of the world on a stock Windows, in order of preference. */
+static const WCHAR *const k_fallback_families[] = {
+    L"Segoe UI", L"Segoe UI Symbol", L"Segoe UI Emoji", L"Segoe UI Historic",
+    L"Microsoft YaHei", L"Microsoft JhengHei", L"Yu Gothic", L"Malgun Gothic",
+    L"Nirmala UI", L"Leelawadee UI", L"Ebrima", L"Gadugi", L"Myanmar Text",
+    L"Javanese Text", L"Mongolian Baiti", L"Microsoft Himalaya", L"Microsoft Yi Baiti",
+    L"Microsoft Tai Le", L"Microsoft New Tai Lue", L"Sylfaen", L"Cambria Math",
+    L"Arial Unicode MS", L"SimSun-ExtB"
+};
+
+size_t wui_tk_font_dw_fallback_count(void) {
+    return sizeof(k_fallback_families) / sizeof(k_fallback_families[0]);
+}
+
+bool wui_tk_font_dw_fallback_face(wui_tk_font_system *sys, size_t i, char *out_path,
+                                  size_t out_path_cap, uint32_t *out_face_index,
+                                  bool *out_is_emoji) {
+    void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
+    if (!collection || i >= wui_tk_font_dw_fallback_count()) {
+        return false;
+    }
+    *out_is_emoji = wcscmp(k_fallback_families[i], L"Segoe UI Emoji") == 0;
+    return dw_find_family_face(collection, k_fallback_families[i], 400u, false, 0u, out_path,
+                               out_path_cap, out_face_index);
+}
+
 static const WCHAR *dw_generic_family(wui_tk_font_generic generic) {
     switch (generic) {
     case WUI_TK_FONT_GENERIC_SERIF:
@@ -1304,14 +1330,6 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     /* DirectWrite offers per-character fallback only through IDWriteFontFallback, which
      * requires a COM text analysis source; probing the script families that Windows ships
      * covers the same scripts with one HasCharacter() call per family. */
-    static const WCHAR *const k_fallback_families[] = {
-        L"Segoe UI", L"Segoe UI Symbol", L"Segoe UI Emoji", L"Segoe UI Historic",
-        L"Microsoft YaHei", L"Microsoft JhengHei", L"Yu Gothic", L"Malgun Gothic",
-        L"Nirmala UI", L"Leelawadee UI", L"Ebrima", L"Gadugi", L"Myanmar Text",
-        L"Javanese Text", L"Mongolian Baiti", L"Microsoft Himalaya", L"Microsoft Yi Baiti",
-        L"Microsoft Tai Le", L"Microsoft New Tai Lue", L"Sylfaen", L"Cambria Math",
-        L"Arial Unicode MS", L"SimSun-ExtB"
-    };
     void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
     if (!collection) {
         return false;

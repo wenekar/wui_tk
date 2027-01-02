@@ -223,10 +223,10 @@ WUI_TK_EXPORT wui_tk_status wui_tk_font_get_settings(
  * Errors: WUI_TK_ERR_INVALID_ARG when amodes is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_font_get_raster_modes(wui_tk_font_raster_modes *amodes);
 
-/* Allocates a snapshot of the installed font families visible to session, including families
- * of font files and directories attached to session, and writes it to alist. The list is
- * empty when the platform cannot enumerate families. Release the list with
- * wui_tk_font_done_family_list().
+/* Allocates a snapshot of the installed font families visible to session and writes it to
+ * alist. Except on Windows, which lists only the system collection, the snapshot includes
+ * the families of font files and directories attached to session. The list is empty when the
+ * platform cannot enumerate families. Release the list with wui_tk_font_done_family_list().
  * Errors: WUI_TK_ERR_INVALID_ARG when session or alist is NULL; WUI_TK_ERR_OUT_OF_MEMORY
  * when allocation fails, in which case *alist is NULL. */
 WUI_TK_EXPORT wui_tk_status wui_tk_font_new_family_list(

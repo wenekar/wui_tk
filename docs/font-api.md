@@ -329,7 +329,7 @@ A tile is a glyph pre-blended over the current default colors. Only a glyph with
 | `slant` | Base slant, one value of `wui_tk_font_slant` | `WUI_TK_FONT_SLANT_NORMAL` |
 | `proportional` | Requests the natural advance of each glyph | `false`, one advance for every glyph |
 
-A weight of `WUI_TK_FONT_WEIGHT_BOLD_MIN` or more adds `WUI_TK_FONT_STYLE_BOLD` to every glyph request of the instance, and a slant other than `WUI_TK_FONT_SLANT_NORMAL` adds `WUI_TK_FONT_STYLE_ITALIC`. The instance adds these bits to the style that the caller passes to `wui_tk_glyph_cache_fetch()`, `wui_tk_glyph_cache_shape_segment()`, and `wui_tk_font_instance_render_glyph()`. The glyph cache key stores the result, so every instance caches its own glyphs. The backend draws the face when the family has one and synthesizes it when the family does not.
+A weight of `WUI_TK_FONT_WEIGHT_BOLD_MIN` or more adds `WUI_TK_FONT_STYLE_BOLD` to every glyph request of the instance, and a slant other than `WUI_TK_FONT_SLANT_NORMAL` adds `WUI_TK_FONT_STYLE_ITALIC`. The instance adds these bits to the style that the caller passes to `wui_tk_glyph_cache_fetch()`, `wui_tk_glyph_cache_shape_segment()`, and `wui_tk_font_instance_render_glyph()`. The glyph cache key stores the result, so every instance caches its own glyphs. The backend draws the face when the family has one and synthesizes it when the family does not. The Windows backend looks up only the regular face, so it always synthesizes bold and italic.
 
 `wui_tk_font_instance_monospace()` reports the advance choice, and `wui_tk_font_instance_weight()` reports the weight.
 

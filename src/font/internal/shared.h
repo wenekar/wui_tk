@@ -23,4 +23,16 @@ void wui_tk_font_shared_set_wake(wui_tk_font_session *session, wui_tk_font_wake_
  * The next wui_tk_font_shared_system(session) call creates a new one. */
 void wui_tk_font_shared_system_destroy(wui_tk_font_session *session);
 
+#ifdef _WIN32
+/* Returns the number of script families that font fallback searches on Windows. */
+size_t wui_tk_font_dw_fallback_count(void);
+
+/* Writes the file and index of the regular face of script family i, in order of preference, and
+ * whether it is the emoji family. Returns false when the family is not installed. Call with
+ * sys->mutex held. */
+bool wui_tk_font_dw_fallback_face(wui_tk_font_system *sys, size_t i, char *out_path,
+                                  size_t out_path_cap, uint32_t *out_face_index,
+                                  bool *out_is_emoji);
+#endif
+
 #endif /* WUI_TK_FONT_INTERNAL_SHARED_H */

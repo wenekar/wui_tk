@@ -336,7 +336,7 @@ struct wui_tk_ft_font_blob {
     size_t size;
 };
 
-static void ft_blob_release(struct wui_tk_ft_font_blob *b) {
+void wui_tk_ft_blob_release(struct wui_tk_ft_font_blob *b) {
     if (b) {
         wui_tk_font_blob_free_storage(b->file);
         free(b);
@@ -348,7 +348,7 @@ static struct wui_tk_ft_font_blob *ft_blob_acquire(const char *path) {
     if (!b) return NULL;
     if (wui_tk_font_blob_open_file(path, &b->file) != WUI_TK_OK ||
         !b->file->len || b->file->len > LONG_MAX) {
-        ft_blob_release(b);
+        wui_tk_ft_blob_release(b);
         return NULL;
     }
     b->data = b->file->bytes;
@@ -479,7 +479,7 @@ static struct wui_tk_ft_font_blob *ft_blob_acquire(const char *path) {
     return b;
 }
 
-static void ft_blob_release(struct wui_tk_ft_font_blob *b) {
+void wui_tk_ft_blob_release(struct wui_tk_ft_font_blob *b) {
     if (!b) {
         return;
     }
@@ -498,7 +498,7 @@ static void ft_blob_release(struct wui_tk_ft_font_blob *b) {
 
 #endif
 
-static bool ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int index,
+bool wui_tk_ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int index,
                                FT_Face *out_face, struct wui_tk_ft_font_blob **out_blob) {
     *out_face = NULL;
     *out_blob = NULL;
@@ -511,7 +511,7 @@ static bool ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int ind
     }
     FT_Face face = NULL;
     if (FT_New_Memory_Face(ts->ft_lib, blob->data, (FT_Long)blob->size, index, &face) != 0) {
-        ft_blob_release(blob);
+        wui_tk_ft_blob_release(blob);
         return false;
     }
     *out_face = face;
@@ -899,14 +899,14 @@ static FT_Face load_verified_style_face(wui_tk_font_session *session, wui_tk_ft_
                                         struct wui_tk_ft_font_blob **out_blob) {
     FT_Face styled = NULL;
     struct wui_tk_ft_font_blob *blob = NULL;
-    if (!ft_new_face_cached(ts, path, index, &styled, &blob)) {
+    if (!wui_tk_ft_new_face_cached(ts, path, index, &styled, &blob)) {
         return NULL;
     }
 #ifdef WUI_TK_HAVE_FC_DLOPEN
     if ((slant != WUI_TK_FC_SLANT_ROMAN && !(styled->style_flags & FT_STYLE_FLAG_ITALIC)) ||
         !fc_file_weight_matches(session, path, index, weight)) {
         FT_Done_Face(styled);
-        ft_blob_release(blob);
+        wui_tk_ft_blob_release(blob);
         return NULL;
     }
 #else
@@ -1198,12 +1198,12 @@ void wui_tk_ft_ensure_primary_face(wui_tk_ft_tls_slot *ts, int i) {
     }
     FT_Face face = NULL;
     struct wui_tk_ft_font_blob *blob = NULL;
-    if (!ft_new_face_cached(ts, f->path, f->index, &face, &blob)) {
+    if (!wui_tk_ft_new_face_cached(ts, f->path, f->index, &face, &blob)) {
         return;
     }
     if (!slot_size_face(f, face)) {
         FT_Done_Face(face);
-        ft_blob_release(blob);
+        wui_tk_ft_blob_release(blob);
         return;
     }
     f->styles[0] = face;
@@ -1237,7 +1237,7 @@ void wui_tk_ft_ensure_styled_face(wui_tk_font_session *session, struct wui_tk_ft
                                          slant, weight, &f->blobs[variant]);
     if (f->styles[variant] && !slot_size_face(f, f->styles[variant])) {
         FT_Done_Face(f->styles[variant]);
-        ft_blob_release(f->blobs[variant]);
+        wui_tk_ft_blob_release(f->blobs[variant]);
         f->styles[variant] = NULL;
         f->blobs[variant] = NULL;
     }
@@ -1442,7 +1442,7 @@ static void release_face(wui_tk_ft_tls_slot *ts, int i) {
         if (ts->faces[i].styles[s]) {
             FT_Done_Face(ts->faces[i].styles[s]);
         }
-        ft_blob_release(ts->faces[i].blobs[s]);
+        wui_tk_ft_blob_release(ts->faces[i].blobs[s]);
     }
     free(ts->faces[i].path);
     ts->faces[i] = (wui_tk_ft_face_slot){0};
@@ -1476,7 +1476,7 @@ static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *t
         int cfg = wui_tk_ft_configured_faces_count(ft);
         if (cfg >= WUI_TK_MAX_FACES) {
             FT_Done_Face(face);
-            ft_blob_release(blob);
+            wui_tk_ft_blob_release(blob);
             return -1;
         }
         slot = cfg;
@@ -1488,7 +1488,7 @@ static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *t
         px = ts->faces[slot].applied_px;
     } else if (!faces_ensure(ts, ts->num_faces + 1)) {
         FT_Done_Face(face);
-        ft_blob_release(blob);
+        wui_tk_ft_blob_release(blob);
         return -1;
     }
 
@@ -1497,7 +1497,7 @@ static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *t
     if (!path_copy || !slot_size_face(&probe, face)) {
         free(path_copy);
         FT_Done_Face(face);
-        ft_blob_release(blob);
+        wui_tk_ft_blob_release(blob);
         return -1;
     }
 
@@ -1527,7 +1527,7 @@ int wui_tk_ft_load_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *
     }
     FT_Face face = NULL;
     struct wui_tk_ft_font_blob *blob = NULL;
-    if (!ft_new_face_cached(ts, path, index, &face, &blob)) {
+    if (!wui_tk_ft_new_face_cached(ts, path, index, &face, &blob)) {
         return -1;
     }
     return insert_face(ft, ts, face, blob, path, index, is_emoji);
