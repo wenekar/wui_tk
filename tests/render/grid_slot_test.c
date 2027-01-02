@@ -409,6 +409,51 @@ static void test_clipped_slot_spill(wui_tk_renderer *r, int32_t cw, int32_t ch) 
     free(px);
 }
 
+static wui_tk_grid_line_size double_width(const void *source, int32_t row) {
+    (void)source;
+    (void)row;
+    return WUI_TK_LINE_DOUBLE_WIDTH;
+}
+
+/* A one-column, double-width line occupies two physical cells. Scrolling it partly
+ * above the viewport forces the renderer to copy the visible rows from scratch. */
+static void test_clipped_double_width(wui_tk_renderer *r, int32_t cw, int32_t ch) {
+    const int32_t w = 3 * cw;
+    uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)ch, sizeof(*px));
+    assert(px);
+    wui_tk_framebuffer_history hist = {0};
+    wui_tk_framebuffer fb = { .pixels = px, .history = &hist, .size = wui_tk_vec2i_make(w, ch) };
+
+    struct test_grid g;
+    test_grid_init(&g, 1, 1, 0xFFFFFFFFu, 0xFF101820u, 0);
+    test_grid_set_row(&g, 0, ' ', 1u);
+    wui_tk_grid_ops ops = TEST_OPS;
+    ops.line_size = double_width;
+    wui_tk_grid_view view = make_view(&g, wui_tk_rect2i_make(0, -1, w, ch));
+    view.default_bg = 0xFF6688AAu;
+    view.ops = &ops;
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, (float)w, (float)ch)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, view.rect, 0u) == WUI_TK_OK);
+    wui_tk_damage damage = {0};
+    wui_tk_grid_frame frame = {
+        .ui = &scene, .ui_damage = &damage, .base = 0xFF224466u, .cpu_only = true,
+        .grid_slots = &view, .grid_slot_count = 1u,
+    };
+    for (int i = 0; i < 2; ++i) {
+        fb.fresh = i == 0;
+        g.bg += 1u;
+        ++g.keys[0];
+        (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+        assert_rect_eq(px, w, wui_tk_rect2i_make(0, 0, 2 * cw, ch - 1), g.bg);
+        assert_rect_eq(px, w, wui_tk_rect2i_make(2 * cw, 0, cw, ch - 1), view.default_bg);
+        assert_rect_eq(px, w, wui_tk_rect2i_make(0, ch - 1, w, 1), frame.base);
+    }
+    wui_tk_scene_destroy(&scene);
+    wui_tk_framebuffer_history_release(&hist);
+    free(px);
+}
+
 /* A later slot covers part of an earlier one. Each frame drawn over the previous one has to
  * equal a full repaint when a slot appears, when only the lower slot changes, and when only the
  * upper slot scrolls. */
@@ -912,6 +957,7 @@ int main(void) {
     test_zorder_and_clip(r, fonts, m->cell_w, m->cell_h);
     test_two_independent_slots_and_overlay_scroll(r, m->cell_w, m->cell_h);
     test_clipped_slot_spill(r, m->cell_w, m->cell_h);
+    test_clipped_double_width(r, m->cell_w, m->cell_h);
     test_overlapping_slots(r, m->cell_w, m->cell_h);
 
     wui_tk_renderer_destroy(r);

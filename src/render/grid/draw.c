@@ -1140,9 +1140,10 @@ static bool slot_geom_of(
     return true;
 }
 
-static void slot_fill_margins(
+/* The row rasterizer fills each right margin using the line's actual cell width. */
+static void slot_fill_bottom_margin(
     const struct wui_tk_grid_renderer *gr, uint32_t *px, int32_t stride,
-    const wui_tk_grid_view *gv, wui_tk_rect2i fill, int32_t cw, int32_t ch, int32_t cols) {
+    const wui_tk_grid_view *gv, wui_tk_rect2i fill, int32_t ch) {
     int64_t rows_end = (int64_t)gv->rect.y + (int64_t)gv->cells.y * ch;
     int64_t fill_end_y = (int64_t)fill.y + fill.height;
     if (rows_end < fill_end_y) {
@@ -1150,17 +1151,6 @@ static void slot_fill_margins(
         fill_rect(gr, px, stride,
                   wui_tk_rect2i_make(fill.x, my, fill.width, (int32_t)(fill_end_y - my)),
                   gv->default_bg);
-    }
-    int64_t cols_end = (int64_t)gv->rect.x + (int64_t)cols * cw;
-    int64_t fill_end_x = (int64_t)fill.x + fill.width;
-    if (cols_end < fill_end_x) {
-        int32_t mx = cols_end > fill.x ? (int32_t)cols_end : fill.x;
-        int32_t mh = rows_end < fill_end_y ? (int32_t)(rows_end - fill.y) : fill.height;
-        if (mh > 0) {
-            fill_rect(gr, px, stride,
-                      wui_tk_rect2i_make(mx, fill.y, (int32_t)(fill_end_x - mx), mh),
-                      gv->default_bg);
-        }
     }
 }
 
@@ -1220,7 +1210,7 @@ static bool slot_paint_region(
         (record_reach && sh && !wui_tk_grid_surface_reserve(&sh->surface, vis_rows))) {
         return false;
     }
-    slot_fill_margins(gr, px, stride, gv, fill, cw, ch, cols);
+    slot_fill_bottom_margin(gr, px, stride, gv, fill, ch);
     if (vis_rows <= 0) {
         return true;
     }
@@ -1720,7 +1710,7 @@ static bool slot_update_incremental(
     }
 
     if (out.all) {
-        slot_fill_margins(gr, px, stride, gv, fill, cw, ch, cols);
+        slot_fill_bottom_margin(gr, px, stride, gv, fill, ch);
     }
 
     if (n_direct > 0) {
