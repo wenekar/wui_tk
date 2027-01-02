@@ -1598,7 +1598,7 @@ static void test_fixed_strike_size(void) {
         assert(glyph);
         for (unsigned px = 4; px <= 16; px *= 2) {
             float scale = (float)px / WUI_TK_FONT_REF_SIZE_PX;
-            assert(be->rasterize_glyph(sys, face, glyph, scale, scale, px == 16 ? 2 : 1, 0, 0, &bm));
+            assert(be->rasterize_glyph(sys, face, glyph, scale, scale, px == 16 ? 2.0f : 1.0f, 0, 0, &bm));
             assert(!bm.is_color && bm.width == px && bm.height == px);
             assert(bm.top == (int32_t)(px * 3u / 4u) && bm.left == 0);
             assert(bm.alpha[0] == 255 && bm.alpha[px - 1] == 0);
