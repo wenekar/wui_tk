@@ -178,7 +178,7 @@ static void render_cpu_rgba(
 #endif
 
 static int case_deep_clips(bool gpu) {
-    enum { DEPTH = 100, W = DEPTH + 4, H = DEPTH + 1 };
+    enum { DEPTH = 100, W = DEPTH + 4, H = DEPTH + 32 };
     wui_tk_gpu_context *ctx = NULL;
     if (gpu) {
         ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){ .allow_software_vulkan = true });
@@ -204,6 +204,17 @@ static int case_deep_clips(bool gpu) {
                 assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
             }
         }
+        /* Only the innermost mask intersects this panel's corners. */
+        wui_tk_rect2i panel = wui_tk_rect2i_make(4 + frame, DEPTH + 4, W - 12, 20);
+        for (int i = 0; i < DEPTH; i++) {
+            assert(wui_tk_scene_push_rounded_clip_px(
+                       &scene, wui_tk_rect2i_make(0, 0, W, H), 1) == WUI_TK_OK);
+        }
+        assert(wui_tk_scene_push_rounded_clip_px(&scene, panel, 8) == WUI_TK_OK);
+        assert(wui_tk_scene_add_rect_px(&scene, panel, wui_tk_rgb(0, 255, 0)) == WUI_TK_OK);
+        for (int i = 0; i <= DEPTH; i++) {
+            assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        }
         if (gpu) {
             assert(wui_tk_gpu_render_offscreen(
                        ctx, &scene, W, H, 1.0f, clear, pixels, sizeof(pixels)) == WUI_TK_OK);
@@ -216,6 +227,8 @@ static int case_deep_clips(bool gpu) {
             return SKIP;
 #endif
         }
+        assert_rgba_near(pixels, W, panel.x, panel.y, 0, 0, 0, 255, 0, "deep rounded corner");
+        assert_rgba_near(pixels, W, panel.x + 10, panel.y + 10, 0, 255, 0, 255, 0, "rounded interior");
         for (int depth = DEPTH; depth >= 0; depth--) {
             int left = depth ? depth + frame : 0;
             for (int x = 0; x < W; x++) {

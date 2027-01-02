@@ -3923,7 +3923,10 @@ static bool build_scene(
     wui_tk_rect2i *stack = b->clips ? b->clips : inline_stack;
     int stack_cap = b->clips ? b->cap_clips : (int)(sizeof(inline_stack) / sizeof(inline_stack[0]));
     int depth = 0;
-    struct gpu_rclip_stack_entry rclip_stack[16];
+    struct gpu_rclip_stack_entry inline_rclips[16];
+    struct gpu_rclip_stack_entry *rclip_stack = b->rounded_clips ? b->rounded_clips : inline_rclips;
+    int rclip_cap = b->rounded_clips ? b->cap_rounded_clips
+                                    : (int)(sizeof(inline_rclips) / sizeof(inline_rclips[0]));
     int rclip_count = 0;
     bool ufont_resolved = (ufont != NULL);
     bool used_ufont = false;
@@ -3982,8 +3985,7 @@ static bool build_scene(
             }
             stack[depth++] = clip;
             clip = wui_tk_rect2i_intersect(clip, op->bounds_px);
-            if (!wui_tk_rect2i_is_empty(op->bounds_px) &&
-                rclip_count < (int)(sizeof(rclip_stack) / sizeof(rclip_stack[0]))) {
+            if (!wui_tk_rect2i_is_empty(op->bounds_px)) {
                 int32_t max_r = wui_tk_min_i32(op->bounds_px.width, op->bounds_px.height) / 2;
                 float clamped[4];
                 bool any_r = false;
@@ -3994,6 +3996,21 @@ static bool build_scene(
                     if (rv > 0) any_r = true;
                 }
                 if (any_r) {
+                    /* The innermost masks touching a draw can be arbitrarily deep. */
+                    if (rclip_count == rclip_cap) {
+                        bool was_inline = rclip_stack == inline_rclips;
+                        if (rclip_count == INT_MAX ||
+                            !WUI_TK_GROW_I32(b->rounded_clips, b->cap_rounded_clips, rclip_count + 1)) {
+                            b->failed = true;
+                            b->active_rclip = -1;
+                            return false;
+                        }
+                        if (was_inline) {
+                            memcpy(b->rounded_clips, inline_rclips, sizeof(inline_rclips));
+                        }
+                        rclip_stack = b->rounded_clips;
+                        rclip_cap = b->cap_rounded_clips;
+                    }
                     rclip_stack[rclip_count++] = (struct gpu_rclip_stack_entry){
                         .box = op->bounds_px,
                         .radii = { clamped[0], clamped[1], clamped[2], clamped[3] },
@@ -4395,6 +4412,7 @@ void wui_tk_gpu_build_release(struct wui_tk_gpu_build *b) {
     }
     free(b->cmds);
     free(b->clips);
+    free(b->rounded_clips);
     free(b->path_pts);
     free(b->poly_pts);
     free(b->poly_idx);

@@ -209,6 +209,7 @@ struct wui_tk_gpu_build {
     struct wui_tk_gpu_ui_cache *ui_cache;
 #endif
     wui_tk_rect2i *clips;
+    struct gpu_rclip_stack_entry *rounded_clips;
     wui_tk_vec2f *path_pts;
     wui_tk_vec2f *poly_pts;
     int *poly_idx;
@@ -218,6 +219,7 @@ struct wui_tk_gpu_build {
     const wui_tk_damage *region;
     uint64_t image_clock;
     int cap_clips;
+    int cap_rounded_clips;
     int cap_path_pts;
     int cap_poly_pts;
     int cap_poly_idx;
