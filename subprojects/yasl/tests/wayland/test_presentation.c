@@ -984,8 +984,31 @@ static void test_commit_timestamp(void)
         assert(si.last_commit_timer_ns == shown + refresh - refresh / 4);
 
 #if TEST_GL
-        if (gl)
+        if (gl) {
+            /* An EGL failure before wl_surface.commit leaves the timestamp pending.
+             * A second set_timestamp would violate commit-timing-v1. */
+            shown = clock_now_ns(CLOCK_MONOTONIC);
+            send_presented(mc, s, si.last_pres_fb_id, shown, refresh, MC_PRES_KIND_VSYNC);
+            size_t commits = si.commit_count;
+            mock_egl.fail_swap = true;
+            assert(yasl_gl_present(s, 0) < 0);
+            assert(yasl_gl_present(s, 0) < 0);
+            mock_egl.fail_swap = false;
+            assert(mc_display_roundtrip(s) == 0);
+            assert(mc_get_surface(mc, id, &si) && si.commit_count == commits);
+            assert(si.commit_timer_set_count == 3);
+            assert(si.last_commit_timer_ns == shown + refresh - refresh / 4);
+
+            (void)present_gl(mc, s, 1, 0);
+            assert(mc_get_surface(mc, id, &si) && si.commit_count == commits + 1);
+            assert(si.commit_timer_set_count == 3);
+            shown = clock_now_ns(CLOCK_MONOTONIC);
+            send_presented(mc, s, si.last_pres_fb_id, shown, refresh, MC_PRES_KIND_VSYNC);
+            (void)present_gl(mc, s, 1, 0);
+            assert(mc_get_surface(mc, id, &si) && si.commit_timer_set_count == 4);
+            assert(si.last_commit_timer_ns == shown + refresh - refresh / 4);
             assert(yasl_gl_make_current(NULL) == 0);
+        }
 #endif
         mc_drain_events(NULL, 0, 0);
         assert(yasl_surface_destroy(s) == 0);

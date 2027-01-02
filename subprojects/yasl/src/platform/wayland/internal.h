@@ -516,6 +516,8 @@ struct wayland_surface {
     bool synced_large;
 #if YASL_HAS_WAYLAND_EGL
     bool gl_built;
+    /* Held under gl_swap_mutex until a successful swap or surface replacement. */
+    bool gl_timestamp_pending;
     /* True when the geometry changed after surface_gl_take_geometry last copied it into
      * gl_window. A swap takes the new geometry before eglSwapBuffers when it preserves the
      * window's size, and otherwise right after eglSwapBuffers, where it also resizes the
@@ -667,7 +669,8 @@ bool buffer_size(int width, int height, size_t *bytes);
 void buffer_destroy(struct buffer *b);
 int buffer_pick_free_index(const struct buffer *bufs, int cur);
 bool wayland_surface_arm_frame(struct wayland_surface *w);
-void surface_time_commit(struct wayland_surface *w);
+/* Returns true if the next commit now has a presentation timestamp. */
+bool surface_time_commit(struct wayland_surface *w);
 int surface_feedback_init(struct wayland_surface *w);
 void surface_feedback_fini(struct wayland_surface *w);
 void surface_feedback_destroy(struct wayland_surface *w);

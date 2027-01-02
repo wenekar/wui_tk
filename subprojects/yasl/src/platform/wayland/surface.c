@@ -301,6 +301,7 @@ void surface_release_native(struct wayland_surface *w)
     DROP(tearing_control, wp_tearing_control_v1_destroy);
 #if YASL_HAS_WAYLAND_EGL
     wayland_egl_surface_release(w);
+    w->gl_timestamp_pending = false;
 #endif
     DROP(fifo, wp_fifo_v1_destroy); DROP(commit_timer, wp_commit_timer_v1_destroy);
     surface_feedback_destroy(w);

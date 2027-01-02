@@ -593,9 +593,13 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
      * apply pacing constraints when vsync is active; skip when eglSwapInterval is 0. */
     if (!w->tearing && w->gl_swap_interval > 0) {
         if (w->fifo) { wp_fifo_v1_wait_barrier(w->fifo); wp_fifo_v1_set_barrier(w->fifo); }
-        pthread_mutex_lock(&w->fb_mutex);
-        surface_time_commit(w);
-        pthread_mutex_unlock(&w->fb_mutex);
+        /* A failed swap may leave a timestamp on the next wl_surface.commit.
+         * A duplicate would disconnect the client with timestamp_exists. */
+        if (!w->gl_timestamp_pending) {
+            pthread_mutex_lock(&w->fb_mutex);
+            w->gl_timestamp_pending = surface_time_commit(w);
+            pthread_mutex_unlock(&w->fb_mutex);
+        }
     }
     /* The entry starts in_swap, so a handler that runs before the settle stores the outcome
      * instead of freeing an entry that this swap still refers to. */
@@ -610,6 +614,7 @@ bool wayland_gl_swap_buffers(struct yasl_private_display *d, struct yasl_surface
      * acknowledges it. A failed swap can still hold its back buffer, so only a successful one
      * takes the geometry. */
     if (swapped) {
+        w->gl_timestamp_pending = false;
         pthread_mutex_lock(&w->gl_state_mutex);
         bool resize = (w->has_pending_serial || w->gl_geometry_pending) &&
                       surface_gl_take_geometry(w);

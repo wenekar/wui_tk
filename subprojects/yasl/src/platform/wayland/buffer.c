@@ -369,14 +369,14 @@ struct latency_feedback *surface_request_presentation_feedback(struct wayland_su
  * feedback from a new global arrives. GL callers hold native_mutex, which guards presentation
  * and the presentation clock, and fb_mutex, under which the owner thread writes the frame
  * clock and variable_rate of a GL surface. */
-void surface_time_commit(struct wayland_surface *w)
+bool surface_time_commit(struct wayland_surface *w)
 {
     /* presentation-time.xml (variable_rate): the compositor already shows the update no
      * sooner than refresh after the previous presentation and otherwise as soon as it is
      * ready, so a timestamp could only delay it. */
     if (!w->commit_timer || !w->conn->presentation ||
         w->clock.source != YASL_PRIVATE_TIMING_PRESENTATION || w->variable_rate)
-        return;
+        return false;
     /* commit-timing-v1.xml (set_timestamp): the update shows at the first refresh at or after
      * the timestamp, so YASL targets the next refresh after the last presentation, and only
      * when it lies within 1.5 intervals. A timestamp at exactly that refresh sits on the
@@ -390,12 +390,13 @@ void surface_time_commit(struct wayland_surface *w)
      * selects the next one. */
     uint64_t now = yasl_private_loop_now_ns();
     uint64_t next = yasl_private_clock_next_present_ns(&w->clock);
-    if (next <= now || next - now >= (uint64_t)(w->clock.refresh_ns * 1.5)) return;
+    if (next <= now || next - now >= (uint64_t)(w->clock.refresh_ns * 1.5)) return false;
     uint64_t target = conn_mono_to_pres(w->conn, next - (uint64_t)(w->clock.refresh_ns / 4));
-    if (!target) return;
+    if (!target) return false;
     uint64_t sec = target / 1000000000ull;
     wp_commit_timer_v1_set_timestamp(w->commit_timer,
             (uint32_t)(sec >> 32), (uint32_t)sec, (uint32_t)(target % 1000000000ull));
+    return true;
 }
 
 static void commit_buffer(struct wayland_surface *w, int idx,
