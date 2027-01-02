@@ -810,6 +810,44 @@ static void test_ui_cache_hit_and_invalidation(
     wui_tk_scene_destroy(&scene);
 }
 
+/* A slot whose grid is empty adds no draw command. The commands around it still have to match
+ * between the frame that records the UI cache and the frames that replay it. */
+static void test_ui_cache_empty_slot(wui_tk_font_session *fonts) {
+    const wui_tk_color color = wui_tk_rgb(200, 40, 60);
+    struct test_grid grid;
+    test_grid_init(&grid, 0, 0, 0xFFEAEFF5u, 0xFF10141Au, 0);
+    wui_tk_rect2i slot = wui_tk_rect2i_make(0, 100, 200, 100);
+    wui_tk_grid_view view = make_view(&grid, slot);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, 200.0f, 200.0f)) == WUI_TK_OK);
+    assert(wui_tk_scene_begin_node(&scene, &grid, wui_tk_vec2i_make(0, 0)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(0, 0, 200, 100), color) == WUI_TK_OK);
+    assert(wui_tk_scene_add_grid_slot_px(&scene, slot, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(10, 10, 20, 20), color) == WUI_TK_OK);
+    assert(wui_tk_scene_add_rect_px(&scene, wui_tk_rect2i_make(40, 10, 20, 20), color) == WUI_TK_OK);
+    assert(wui_tk_scene_end_scope(&scene) == WUI_TK_OK);
+
+    const wui_tk_gpu_grid_frame frame = {
+        .fonts = fonts, .ui = &scene, .base = 0xFF223344u, .grid_slots = &view, .grid_slot_count = 1u,
+    };
+    struct wui_tk_gpu_build build = {0};
+    assert(wui_tk_gpu_build_init(&build));
+    for (int f = 0; f < 3; f++) {
+        assert(wui_tk_gpu_build_frame(&build, &frame, wui_tk_vec2i_make(200, 200)));
+        uint32_t drawn = 0u;
+        for (uint32_t i = 0u; i < build.n_cmds; i++) {
+            if (build.cmds[i].stream == WUI_TK_GPU_ST_UI) {
+                drawn += build.cmds[i].count;
+            }
+        }
+        assert(build.streams[WUI_TK_GPU_ST_UI].n >= 3u);
+        assert(drawn == build.streams[WUI_TK_GPU_ST_UI].n);
+        wui_tk_gpu_build_commit(&build);
+    }
+    wui_tk_gpu_build_release(&build);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void) {
     wui_tk_font_session *fonts = NULL;
     assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
@@ -834,6 +872,7 @@ int main(void) {
 
     wui_tk_renderer_destroy(r);
 
+    test_ui_cache_empty_slot(fonts);
     test_ui_cache_hit_and_invalidation(fonts, m->cell_w, m->cell_h);
     bool vk_ran = test_vulkan_slots(fonts, m->cell_w, m->cell_h);
 

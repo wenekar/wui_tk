@@ -268,7 +268,7 @@ static struct wui_tk_gpu_cmd *cmd_open(
     enum wui_tk_gpu_stream_id stream, wui_tk_rect2i scissor, int image, uint32_t blend) {
     uint32_t next = b->streams[stream].n;
     int16_t rclip = b->active_rclip;
-    if (b->n_cmds) {
+    if (b->n_cmds > b->sealed_cmds) {
         struct wui_tk_gpu_cmd *last = &b->cmds[b->n_cmds - 1u];
         if (last->kind == (uint8_t)kind && last->stream == (uint8_t)stream &&
             last->image == image && last->rclip == rclip &&
@@ -362,6 +362,7 @@ static void begin_build(struct wui_tk_gpu_build *b) {
         b->streams[i].n = 0u;
     }
     b->n_cmds = 0u;
+    b->sealed_cmds = 0u;
     b->n_gpu_images = 0;
     b->n_rclips = 0;
     b->active_rclip = -1;
@@ -3719,7 +3720,7 @@ static bool ui_cache_grow_buf(void **ptr, uint32_t *cap, uint32_t need, size_t e
 }
 
 static void ui_cache_flush_cmds(
-    struct wui_tk_gpu_ui_cache *c, const struct wui_tk_gpu_build *b) {
+    struct wui_tk_gpu_ui_cache *c, struct wui_tk_gpu_build *b) {
     if (!c || !c->recording || c->uncacheable) {
         return;
     }
@@ -3743,6 +3744,7 @@ static void ui_cache_flush_cmds(
         c->n_cmds += avail;
     }
     c->cmd_cursor = b->n_cmds;
+    b->sealed_cmds = b->n_cmds;
     if (c->n_cmds > c->seg_cmd_start) {
         if (c->n_segs == UINT32_MAX ||
             !ui_cache_grow_buf((void **)&c->segs, &c->cap_segs, c->n_segs + 1u,
@@ -3760,7 +3762,7 @@ static void ui_cache_flush_cmds(
 }
 
 static void ui_cache_record_slot(
-    struct wui_tk_gpu_ui_cache *c, const struct wui_tk_gpu_build *b,
+    struct wui_tk_gpu_ui_cache *c, struct wui_tk_gpu_build *b,
     uint32_t slot, wui_tk_rect2i eff_clip, int16_t rclip, bool has_later_slot) {
     if (!c || !c->recording || c->uncacheable) {
         return;
@@ -3785,7 +3787,7 @@ static void ui_cache_record_slot(
 }
 
 static void ui_cache_finish_record(
-    struct wui_tk_gpu_ui_cache *c, const struct wui_tk_gpu_build *b,
+    struct wui_tk_gpu_ui_cache *c, struct wui_tk_gpu_build *b,
     const struct gpu_ui_cache_key *key, wui_tk_font_instance *ufont, bool used_ufont) {
     if (!c || !c->recording) {
         return;
@@ -4176,6 +4178,7 @@ static bool build_scene(
                         eff_clip, has_later_slot, repaint);
                     if (ui_rec && ui_rec->recording) {
                         ui_rec->cmd_cursor = b->n_cmds;
+                        b->sealed_cmds = b->n_cmds;
                     }
                     b->active_rclip = -1;
                 }

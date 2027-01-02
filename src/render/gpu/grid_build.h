@@ -185,6 +185,8 @@ struct wui_tk_gpu_build {
     struct wui_tk_gpu_cmd *cmds;
     uint32_t n_cmds;
     uint32_t cap_cmds;
+    /* Commands below this index take no more instances, because the UI cache holds a copy. */
+    uint32_t sealed_cmds;
     struct wui_tk_gpu_atlas atlas;
     struct wui_tk_gpu_image_slot *images;
     int n_images;
