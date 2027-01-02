@@ -1786,6 +1786,97 @@ static void test_core_text_stems(void) {
     printf("test_font_text: Core Text stems OK\n");
 }
 
+/* Rasterizes cp at 1x or 2x and returns the glyph advance. */
+static float core_text_bitmap(wui_tk_font_system *sys, void *face, uint32_t cp, float size_px, float dpr,
+                              wui_tk_font_hint_style hint, wui_tk_raster_bitmap *bm) {
+    uint32_t glyph = sys->backend->nominal_glyph(face, cp);
+    float scale = size_px * dpr / (float)WUI_TK_FONT_REF_SIZE_PX;
+    sys->hint_style = hint;
+    *bm = (wui_tk_raster_bitmap){0};
+    assert(glyph != 0u);
+    assert(sys->backend->rasterize_glyph(sys, face, glyph, scale, scale, dpr, 0u, 0u, bm));
+    assert(bm->width > 0u && bm->height > 0u);
+    return bm->advance_x_px;
+}
+
+/* Returns whether hinting changes the bitmap of cp. */
+static bool core_text_hint_changes(wui_tk_font_system *sys, void *face, uint32_t cp, float size_px, float dpr) {
+    wui_tk_raster_bitmap plain, fitted;
+    float a = core_text_bitmap(sys, face, cp, size_px, dpr, WUI_TK_FONT_HINT_NONE, &plain);
+    float b = core_text_bitmap(sys, face, cp, size_px, dpr, WUI_TK_FONT_HINT_AUTO, &fitted);
+    assert(a == b);
+    bool same = plain.left == fitted.left && plain.top == fitted.top &&
+                plain.width == fitted.width && plain.height == fitted.height &&
+                memcmp(plain.alpha, fitted.alpha, (size_t)plain.width * plain.height) == 0;
+    wui_tk_raster_bitmap_destroy(&plain);
+    wui_tk_raster_bitmap_destroy(&fitted);
+    return !same;
+}
+
+static uint8_t row_peak(const wui_tk_raster_bitmap *bm, uint32_t y) {
+    uint8_t peak = 0u;
+    for (uint32_t x = 0u; x < bm->width; x++) {
+        uint8_t a = bm->alpha[(size_t)y * bm->width + x];
+        if (a > peak) peak = a;
+    }
+    return peak;
+}
+
+/* At 1x, Core Text fills whole pixel rows with the horizontal strokes of a glyph, and letters of
+ * one height stay equally tall. Box drawing characters keep the outline that meets the next one. */
+static void test_core_text_rows(void) {
+    static const char *const paths[] = { "/System/Library/Fonts/Menlo.ttc" };
+    const char *path = wui_tk_test_first_existing(paths, 1u);
+    wui_tk_font_system *sys = new_offline_system();
+    if (!path || strcmp(sys->backend->name, "coretext") != 0) {
+        wui_tk_font_system_destroy(sys);
+        return;
+    }
+    size_t len = 0u;
+    uint8_t *bytes = wui_tk_test_read_file(path, &len);
+    assert(bytes != NULL);
+    assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_REGULAR, wui_tk_bytes_from(bytes, len), NULL, NULL) == WUI_TK_OK);
+    void *face = source_at(sys, 1u)->shared_face->be_face;
+    sys->aa_mode = WUI_TK_FONT_AA_GRAYSCALE;
+
+    for (float size_px = 11.0f; size_px <= 16.0f; size_px += 1.0f) {
+        static const struct { const char *letters; bool solid; } groups[] = {
+            { "EZTFHIKLMNPRUVWXY", false }, { "EZ", true }, { "zxvuwnmrsaceo", false }, { "z", true },
+        };
+        for (size_t i = 0u; i < sizeof(groups) / sizeof(groups[0]); i++) {
+            int32_t top = 0;
+            for (const char *p = groups[i].letters; *p; p++) {
+                wui_tk_raster_bitmap bm;
+                (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, WUI_TK_FONT_HINT_AUTO, &bm);
+                if (p == groups[i].letters) top = bm.top;
+                assert(bm.top == top && bm.height == (uint32_t)abs(top));
+                if (groups[i].solid) {
+                    assert(row_peak(&bm, 0u) == 255u && row_peak(&bm, bm.height - 1u) == 255u);
+                }
+                wui_tk_raster_bitmap_destroy(&bm);
+            }
+        }
+        /* Each bar of the equals sign fills one row. A thicker bar leaves a faint second one. */
+        wui_tk_raster_bitmap bm;
+        (void)core_text_bitmap(sys, face, '=', size_px, 1.0f, WUI_TK_FONT_HINT_AUTO, &bm);
+        uint32_t solid = 0u;
+        for (uint32_t y = 0u; y < bm.height; y++) {
+            uint8_t peak = row_peak(&bm, y);
+            assert(peak == 255u || peak < 128u);
+            solid += peak == 255u;
+        }
+        assert(solid == 2u);
+        wui_tk_raster_bitmap_destroy(&bm);
+
+        assert(core_text_hint_changes(sys, face, 'E', size_px, 1.0f));
+        assert(!core_text_hint_changes(sys, face, 'E', size_px, 2.0f));
+        assert(!core_text_hint_changes(sys, face, 0x2500u, size_px, 1.0f));
+    }
+    wui_tk_font_system_destroy(sys);
+    free(bytes);
+    printf("test_font_text: Core Text rows OK\n");
+}
+
 /* A session without attached faces draws each role with a system face of that role's style. */
 static void test_role_system_faces(void) {
     static const char *const samples[] = { "iiii", "WWWW", "\xE6\xBC\xA2" };
@@ -1858,6 +1949,7 @@ int main(void) {
     test_platform_family_resolution();
     test_role_system_faces();
     test_core_text_stems();
+    test_core_text_rows();
 #ifndef WUI_TK_USE_CORETEXT
     test_freetype_stems();
 #endif

@@ -340,6 +340,7 @@ if(WUI_TK_FONT_BACKEND_RESOLVED STREQUAL "coretext")
     list(APPEND WUI_TK_FONT_SOURCES
         src/font/backend_coretext.m
         src/font/backends/coretext.m
+        src/font/backends/coretext/fit.c
     )
     list(APPEND WUI_TK_FONT_DEFINES WUI_TK_USE_CORETEXT=1)
     list(APPEND WUI_TK_FONT_DEPS "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation" "-framework Foundation")

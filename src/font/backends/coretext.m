@@ -8,6 +8,7 @@
 
 #include "font/internal/backend.h"
 #include "font/internal/cell_font.h"
+#include "font/internal/ct_fit.h"
 #include "font/internal/glyph.h"
 #include "font/internal/layout.h"
 #include "font/internal/session.h"
@@ -324,6 +325,7 @@ struct wui_tk_cell_font_handle {
     CTFontRef regular;
     int pixel_size;
     bool monospace;
+    bool low_density; /* At most one device pixel per logical pixel. */
     CGFloat scale;
     uint32_t serial;
     struct ct_variant_data variants[WUI_TK_FONT_VARIANT_COUNT];
@@ -490,7 +492,7 @@ static inline bool ct_cov_has(const struct ct_cov *cov, uint32_t cp) {
 
 static _Atomic uint32_t ct_face_serial;
 
-enum { CT_NO_QUANTIZE = 1, CT_SMOOTH = 2, CT_MONO = 4 };
+enum { CT_NO_QUANTIZE = 1, CT_SMOOTH = 2, CT_MONO = 4, CT_NO_FIT = 8 };
 
 static unsigned ct_get_render_options(const wui_tk_font_session *session) {
     struct wui_tk_ct_session *ct = ct_session_get(session);
@@ -516,8 +518,10 @@ static void ct_set_render_options(wui_tk_font_session *session, unsigned mask, u
 
 void wui_tk_font_global_set_hint_style(wui_tk_font_session *session,
                                        wui_tk_font_hint_style style) {
-    ct_set_render_options(session, CT_NO_QUANTIZE,
-                          style == WUI_TK_FONT_HINT_NONE ? CT_NO_QUANTIZE : 0u);
+    bool fit = style == WUI_TK_FONT_HINT_AUTO || style == WUI_TK_FONT_HINT_FULL;
+    ct_set_render_options(session, CT_NO_QUANTIZE | CT_NO_FIT,
+                          (style == WUI_TK_FONT_HINT_NONE ? CT_NO_QUANTIZE : 0u) |
+                          (fit ? 0u : CT_NO_FIT));
 }
 
 void wui_tk_font_global_set_aa_mode(wui_tk_font_session *session, wui_tk_font_aa_mode aa) {
@@ -1090,7 +1094,8 @@ static wui_tk_cell_font_handle *ct_face_open(wui_tk_font_session *session,
     if (!session || !desc) {
         return NULL;
     }
-    int pt = wui_tk_font_size_resolve(session, desc->size).pt;
+    wui_tk_font_size size = wui_tk_font_size_resolve(session, desc->size);
+    int pt = size.pt;
     int pixel_size = wui_tk_font_size_px(session, desc->size);
 
     CTFontRef base = ct_load_base_font(session, desc->family_list, (CGFloat)pt);
@@ -1108,6 +1113,7 @@ static wui_tk_cell_font_handle *ct_face_open(wui_tk_font_session *session,
     face->regular = base;
     face->pixel_size = pixel_size;
     face->monospace = !desc->proportional;
+    face->low_density = size.scale_120 <= 120u;
     face->scale = (CGFloat)pixel_size / (CGFloat)pt;
     face->serial = atomic_fetch_add_explicit(&ct_face_serial, 1u, memory_order_relaxed) + 1u;
     for (int i = 0; i < WUI_TK_FONT_VARIANT_COUNT; i++) {
@@ -1679,9 +1685,29 @@ static void ct_copy_ink_rows(wui_tk_glyph *out, const uint8_t *pixels,
 #endif
 }
 
+/* Icon fonts place their glyphs in the private use areas. */
+static inline bool ct_is_private_use(uint32_t cp) {
+    return (cp >= 0xE000u && cp <= 0xF8FFu) || cp >= 0xF0000u;
+}
+
+/* Returns the fitted outline of gid in device pixels, or NULL to draw the glyph as it is. Font
+ * smoothing thickens glyphs only when Core Text draws them, so it takes precedence. */
+static CGPathRef ct_create_fitted_path(const wui_tk_cell_font_handle *face, CTFontRef font,
+                                       const struct ct_font_props *props, CGGlyph gid,
+                                       uint8_t phase) {
+    if (!face->low_density || !props || props->is_color || props->is_last_resort ||
+        (ct_get_render_options(face->session) & (CT_SMOOTH | CT_MONO | CT_NO_FIT))) {
+        return NULL;
+    }
+    CGSize advance = CGSizeZero;
+    CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &gid, &advance, 1);
+    return wui_tk_ct_create_fitted_path(font, gid, face->scale, (CGFloat)phase * 0.25 * face->scale,
+                                        round(advance.width * face->scale));
+}
+
 static bool ct_rasterize_ink(const wui_tk_font_session *session, CTFontRef font,
                              const struct ct_font_props *props,
-                             CGGlyph gid, CTLineRef line,
+                             CGGlyph gid, CTLineRef line, CGPathRef path,
                              CGRect bb, int advance, uint8_t phase, CGFloat units,
                              bool color, uint16_t style, const wui_tk_cell_metrics *m,
                              wui_tk_glyph *out) {
@@ -1755,15 +1781,21 @@ static bool ct_rasterize_ink(const wui_tk_font_session *session, CTFontRef font,
     }
     CGContextTranslateCTM(ctx, (dst_x - span_l) - left * scale,
                           scratch->height - dst_y - above * scale);
-    CGContextScaleCTM(ctx, scale * units, scale * units);
-    if (phase) {
-        CGContextTranslateCTM(ctx, phase * 0.25, 0);
-    }
-    if (line) {
-        CGContextSetTextPosition(ctx, 0, 0);
-        CTLineDraw(line, ctx);
+    if (path) {
+        CGContextScaleCTM(ctx, scale, scale);
+        CGContextAddPath(ctx, path);
+        CGContextFillPath(ctx);
     } else {
-        ct_draw_single_glyph(ctx, font, props, gid);
+        CGContextScaleCTM(ctx, scale * units, scale * units);
+        if (phase) {
+            CGContextTranslateCTM(ctx, phase * 0.25, 0);
+        }
+        if (line) {
+            CGContextSetTextPosition(ctx, 0, 0);
+            CTLineDraw(line, ctx);
+        } else {
+            ct_draw_single_glyph(ctx, font, props, gid);
+        }
     }
     ct_scratch_put(scratch);
     out->x_offset = (int16_t)span_l;
@@ -1813,7 +1845,7 @@ static bool ct_rasterize_cluster(wui_tk_cell_font_handle *face,
     CGRect bb = ct_device_rect(CTLineGetImageBounds(line, bounds_context), face->scale);
     ct_scratch_put(bounds_scratch);
     int advance = (int)lround(CTLineGetTypographicBounds(line, NULL, NULL, NULL) * face->scale);
-    bool ok = ct_rasterize_ink(face->session, NULL, NULL, 0, line, bb, advance, phase,
+    bool ok = ct_rasterize_ink(face->session, NULL, NULL, 0, line, NULL, bb, advance, phase,
                                face->scale, color, style, m, out);
     CFRelease(line);
     return ok;
@@ -2400,6 +2432,7 @@ static bool ct_rasterize_glyph(wui_tk_cell_font_handle *face, uint32_t cp, uint1
     CGRect bb;
     CGSize advance;
     CTFontGetBoundingRectsForGlyphs(matched, kCTFontOrientationHorizontal, &gid, &bb, 1);
+    CGPathRef path = NULL;
     bool is_bold = props ? props->is_bold
                          : ((CTFontGetSymbolicTraits(matched) & kCTFontTraitBold) != 0);
     if ((style & WUI_TK_FONT_STYLE_BOLD) && !is_bold) {
@@ -2407,14 +2440,17 @@ static bool ct_rasterize_glyph(wui_tk_cell_font_handle *face, uint32_t cp, uint1
         CGFloat lw = fmax(0.5 / face->scale, fsize * 0.04) * face->scale;
         CGFloat pad = ceil(lw * 0.5);
         bb = CGRectInset(bb, -pad, -pad);
+    } else if (!ct_is_private_use(cp)) {
+        path = ct_create_fitted_path(face, matched, props, gid, phase);
     }
     CTFontGetAdvancesForGlyphs(matched, kCTFontOrientationHorizontal, &gid, &advance, 1);
     bool color = props ? props->is_color
                        : ((CTFontGetSymbolicTraits(matched) & kCTFontTraitColorGlyphs) != 0);
-    bool ok = ct_rasterize_ink(face->session, matched, props, gid, NULL,
-                               ct_device_rect(bb, face->scale),
+    bb = path ? CGPathGetPathBoundingBox(path) : ct_device_rect(bb, face->scale);
+    bool ok = ct_rasterize_ink(face->session, matched, props, gid, NULL, path, bb,
                                (int)lround(advance.width * face->scale), phase,
                                face->scale, color, style, m, out);
+    CGPathRelease(path);
     if (ok && cache_lr) {
         ct_lr_cache_save(face, gid, style, phase, options, m, out);
     }
@@ -2572,13 +2608,18 @@ static const struct ct_raster *ct_raster_gid(const wui_tk_cell_font_handle *face
         .options = (uint8_t)options
     };
 
+    bool is_bold = props ? props->is_bold
+                         : ((CTFontGetSymbolicTraits(font) & kCTFontTraitBold) != 0);
+    bool synth_bold = (variant & WUI_TK_FONT_VARIANT_BOLD) && !is_bold;
+    CGPathRef path = synth_bold ? NULL : ct_create_fitted_path(face, font, props, gid, 0u);
     CGRect bb = CGRectNull;
-    CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &gid, &bb, 1);
-    bb = ct_device_rect(bb, face->scale);
+    if (path) {
+        bb = CGPathGetPathBoundingBox(path);
+    } else {
+        CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &gid, &bb, 1);
+        bb = ct_device_rect(bb, face->scale);
+    }
     if (!CGRectIsNull(bb) && bb.size.width > 0.0 && bb.size.height > 0.0) {
-        bool is_bold = props ? props->is_bold
-                             : ((CTFontGetSymbolicTraits(font) & kCTFontTraitBold) != 0);
-        bool synth_bold = (variant & WUI_TK_FONT_VARIANT_BOLD) && !is_bold;
         CGFloat fsize = props ? props->font_size : CTFontGetSize(font);
         int pad = 0;
         if (synth_bold) {
@@ -2592,12 +2633,14 @@ static const struct ct_raster *ct_raster_gid(const wui_tk_cell_font_handle *face
         size_t row_bytes = 0u;
         r->alpha = (uint8_t *)calloc((size_t)r->w, (size_t)r->h);
         if (!r->alpha) {
+            CGPathRelease(path);
             return NULL;
         }
         struct ct_scratch *gs = ct_gid_scratch_pick(r->h);
         CGContextRef ctx = ct_scratch_get(gs, face->session, false,
                                           r->w, r->h, &row_bytes);
         if (!ctx) {
+            CGPathRelease(path);
             return NULL;
         }
         uint8_t *scratch = gs->pixels;
@@ -2605,14 +2648,20 @@ static const struct ct_raster *ct_raster_gid(const wui_tk_cell_font_handle *face
             ct_configure_synthetic_bold_size(ctx, fsize, face->scale);
         }
         CGContextTranslateCTM(ctx, -r->left, gs->height - r->above);
-        CGContextScaleCTM(ctx, face->scale, face->scale);
-        ct_draw_single_glyph(ctx, font, props, gid);
+        if (path) {
+            CGContextAddPath(ctx, path);
+            CGContextFillPath(ctx);
+        } else {
+            CGContextScaleCTM(ctx, face->scale, face->scale);
+            ct_draw_single_glyph(ctx, font, props, gid);
+        }
         ct_scratch_put(gs);
         for (int y = 0; y < r->h; y++) {
             memcpy(r->alpha + (size_t)y * (size_t)r->w,
                    scratch + (size_t)y * row_bytes, (size_t)r->w);
         }
     }
+    CGPathRelease(path);
     r->valid = true;
     return r;
 }

@@ -189,11 +189,67 @@ static void test_parallel_window_drain(void) {
     wui_tk_font_done_session(session);
 }
 
+#ifdef WUI_TK_USE_CORETEXT
+/* Sums the coverage of partly covered pixels over letters that fill whole rows when fitted. */
+static uint64_t partial_coverage(wui_tk_font_instance *fi) {
+    uint64_t partial = 0u;
+    for (const char *p = "EFHLTZz=-+"; *p; p++) {
+        const wui_tk_glyph *g = wui_tk_glyph_cache_fetch(fi, (uint32_t)*p, WUI_TK_FONT_STYLE_NONE);
+        assert(g);
+        for (int y = 0; y < wui_tk_glyph_rows(g); y++) {
+            for (int x = 0; x < g->width; x++) {
+                unsigned a = g->alpha[y][x];
+                partial += a * (255u - a);
+            }
+        }
+    }
+    return partial;
+}
+
+/* Core Text cells fit their strokes to pixel rows at 1x, except with font smoothing. At 2x they
+ * keep their outlines. SLIGHT turns the fit off without other effects. */
+static void test_core_text_cell_fit(void) {
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_settings settings = { .cell_family = "Menlo", .cell_size_pt = 10 };
+    assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
+    assert(wui_tk_cell_font_init(s));
+    for (int pt = 9; pt <= 13; pt++) {
+        for (uint32_t ratio = 1u; ratio <= 2u; ratio++) {
+            const wui_tk_font_instance_desc desc = { .size = { .pt = pt, .scale_120 = 120u * ratio } };
+            wui_tk_font_instance *fi = wui_tk_font_instance_acquire(s, &desc);
+            assert(fi);
+            const wui_tk_cell_metrics before = *wui_tk_font_instance_metrics(fi);
+            uint64_t partial[3];
+            for (int pass = 0; pass < 3; pass++) {
+                settings.hinting = pass == 1 ? WUI_TK_FONT_HINT_SLIGHT : WUI_TK_FONT_HINT_AUTO;
+                settings.smoothing = pass == 2;
+                assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
+                wui_tk_glyph_cache_refresh(fi);
+                partial[pass] = partial_coverage(fi);
+            }
+            const wui_tk_cell_metrics *after = wui_tk_font_instance_metrics(fi);
+            assert(after->cell_w == before.cell_w && after->cell_h == before.cell_h);
+            if (ratio == 1u) {
+                assert(partial[0] > 0u && partial[0] < partial[1] && partial[0] < partial[2]);
+            } else {
+                assert(partial[0] == partial[1]);
+            }
+            wui_tk_font_instance_unref(fi);
+        }
+    }
+    wui_tk_glyph_cache_flush_frame(s);
+    wui_tk_font_done_session(s);
+}
+#endif
+
 int main(void) {
 #ifndef WUI_TK_USE_CORETEXT
     test_noto_cell_hinting();
     check_cell_lcd_order(WUI_TK_FONT_AA_RGB, WUI_TK_FONT_AA_BGR);
     check_cell_lcd_order(WUI_TK_FONT_AA_VRGB, WUI_TK_FONT_AA_VBGR);
+#else
+    test_core_text_cell_fit();
 #endif
     test_parallel_window_drain();
     printf("test_font_cache: all assertions passed\n");

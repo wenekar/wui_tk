@@ -19,7 +19,7 @@ font_sources = files(
 )
 
 if font_backend == 'coretext'
-    font_sources += files('backend_coretext.m', 'backends/coretext.m')
+    font_sources += files('backend_coretext.m', 'backends/coretext.m', 'backends/coretext/fit.c')
 else
     font_sources += files(
         'backend_ft.c',
