@@ -35,9 +35,9 @@ typedef struct wui_tk_font_session wui_tk_font_session;
 /* Outline hinting policy. At 8 through 20 device pixels per em, FreeType AUTO
  * uses light vertical hinting and higher contrast for Noto Sans and Noto Sans
  * Mono. It can shift upright glyphs up to half a device pixel horizontally.
- * At a device pixel ratio of 1 or less, Core Text AUTO and FULL move horizontal
- * and vertical strokes to whole device pixels and round their thickness. None of
- * these changes affects advances. */
+ * At a device pixel ratio of 1 or less, every Core Text style except NONE moves
+ * horizontal strokes to whole device pixels and rounds their thickness. MEDIUM and
+ * FULL do the same with vertical strokes. None of these changes affects advances. */
 typedef enum wui_tk_font_hint_style {
     WUI_TK_FONT_HINT_AUTO = 0,
     WUI_TK_FONT_HINT_NONE = 1,

@@ -223,8 +223,7 @@ static double cell_ink_top(wui_tk_font_instance *fi, uint32_t cp) {
 }
 
 /* Core Text cells fit their strokes to pixel rows at 1x, except with font smoothing, and keep the
- * height that macOS draws. At 2x they keep their outlines. SLIGHT turns the fit off without other
- * effects. */
+ * height that macOS draws. FULL also fits them to columns. At 2x they keep their outlines. */
 static void test_core_text_cell_fit(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
@@ -237,11 +236,15 @@ static void test_core_text_cell_fit(void) {
             wui_tk_font_instance *fi = wui_tk_font_instance_acquire(s, &desc);
             assert(fi);
             const wui_tk_cell_metrics before = *wui_tk_font_instance_metrics(fi);
-            uint64_t partial[3];
-            double tops[3][2];
-            for (int pass = 0; pass < 3; pass++) {
-                settings.hinting = pass == 1 ? WUI_TK_FONT_HINT_SLIGHT : WUI_TK_FONT_HINT_AUTO;
-                settings.smoothing = pass == 2;
+            enum { AUTO, NONE, SLIGHT, FULL, SMOOTH, PASSES };
+            static const wui_tk_font_hint_style styles[PASSES] = {
+                [NONE] = WUI_TK_FONT_HINT_NONE, [SLIGHT] = WUI_TK_FONT_HINT_SLIGHT, [FULL] = WUI_TK_FONT_HINT_FULL,
+            };
+            uint64_t partial[PASSES];
+            double tops[PASSES][2];
+            for (int pass = 0; pass < PASSES; pass++) {
+                settings.hinting = styles[pass];
+                settings.smoothing = pass == SMOOTH;
                 assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
                 wui_tk_glyph_cache_refresh(fi);
                 partial[pass] = partial_coverage(fi);
@@ -250,11 +253,14 @@ static void test_core_text_cell_fit(void) {
             }
             const wui_tk_cell_metrics *after = wui_tk_font_instance_metrics(fi);
             assert(after->cell_w == before.cell_w && after->cell_h == before.cell_h);
-            assert(fabs(tops[0][0] - tops[1][0]) < 0.51 && fabs(tops[0][1] - tops[1][1]) < 0.51);
+            assert(fabs(tops[AUTO][0] - tops[NONE][0]) < 0.51 && fabs(tops[AUTO][1] - tops[NONE][1]) < 0.51);
+            assert(tops[FULL][0] == tops[AUTO][0] && tops[FULL][1] == tops[AUTO][1]);
+            assert(partial[AUTO] == partial[SLIGHT]);
             if (ratio == 1u) {
-                assert(partial[0] > 0u && partial[0] < partial[1] && partial[0] < partial[2]);
+                assert(partial[FULL] > 0u && partial[FULL] < partial[AUTO]);
+                assert(partial[AUTO] < partial[NONE] && partial[AUTO] < partial[SMOOTH]);
             } else {
-                assert(partial[0] == partial[1]);
+                assert(partial[FULL] == partial[AUTO]);
             }
             wui_tk_font_instance_unref(fi);
         }

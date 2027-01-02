@@ -1,7 +1,8 @@
 /* Pixel fitting of Core Text outlines. macOS draws strokes where the outline has them, so at a
  * device pixel ratio of 1 the strokes of small text cover parts of two pixel rows or columns and
  * look gray. The fit finds the edges of the strokes, moves them to whole pixels, and moves the
- * points between them in proportion. */
+ * points between them in proportion. Slight hinting fits only the rows, which keeps the width and the
+ * spacing of letters. */
 
 #include "font/internal/ct_fit.h"
 
@@ -369,7 +370,7 @@ static double least_space(double space) {
 }
 
 CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, const wui_tk_ct_metrics *metrics, CGGlyph glyph,
-                                       CGFloat scale, CGFloat phase, CGFloat width) {
+                                       CGFloat scale, CGFloat phase, CGFloat width, bool columns) {
     ct_outline o;
     CGPathRef path = load_outline(font, glyph, scale, &o);
     if (!path) return NULL;
@@ -400,8 +401,8 @@ CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, const wui_tk_ct_metrics *
     }
     double end = width > 0.0 ? width : advance, ink[2] = { CGRectGetMinX(box), CGRectGetMaxX(box) };
     double limits[2] = { least_space(ink[0]), end - least_space(end - ink[1]) };
-    ct_rebuild r = { .outline = &o, .path = CGPathCreateMutable() };
-    r.offset = fit_columns(&o.columns, metrics, phase, ink, limits);
+    ct_rebuild r = { .outline = &o, .path = CGPathCreateMutable(), .offset = phase };
+    if (columns) r.offset = fit_columns(&o.columns, metrics, phase, ink, limits);
     if (r.path) CGPathApply(path, &r, append_fitted);
     CGPathRelease(path);
     return r.path;

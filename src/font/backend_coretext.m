@@ -590,10 +590,11 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
 
     CGFloat subpx = (CGFloat)(phase & 3u) * 0.25;
     bool fit = dpr <= 1.0f && sys && !bf->is_color && !has_xf &&
-        (sys->hint_style == WUI_TK_FONT_HINT_AUTO || sys->hint_style == WUI_TK_FONT_HINT_FULL) &&
+        sys->hint_style != WUI_TK_FONT_HINT_NONE &&
         sys->aa_mode != WUI_TK_FONT_AA_MONO && !(style_flags & WUI_TK_FONT_RASTER_NO_SUBPX);
     CGPathRef path = fit ? wui_tk_ct_create_fitted_path(scaled_font, ct_be_scaled_metrics(bf, scaled_font),
-                                                        gid, 1.0, subpx, 0.0) : NULL;
+                                                        gid, 1.0, subpx, 0.0,
+                                                        sys->hint_style >= WUI_TK_FONT_HINT_MEDIUM) : NULL;
     if (path) {
         bbox = CGPathGetPathBoundingBox(path);
         subpx = 0.0;

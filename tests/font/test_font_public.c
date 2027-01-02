@@ -180,11 +180,14 @@ static void test_raster_modes(void) {
     assert(strcmp(modes.antialias[0].name, "auto") == 0);
 
 #ifdef WUI_TK_USE_CORETEXT
-    /* Core Text only distinguishes quantized from unquantized outline placement and
-     * grayscale from 1-bit coverage, so the other styles and modes are not offered. */
+    /* Core Text draws MEDIUM like FULL and only distinguishes grayscale from 1-bit
+     * coverage, so the other styles and modes are not offered. */
     assert(strcmp(modes.hinting[1].name, "none") == 0);
     assert(strcmp(modes.hinting[2].name, "off") == 0);
-    assert(modes.hinting[3].name == NULL);
+    assert(strcmp(modes.hinting[3].name, "slight") == 0);
+    assert(strcmp(modes.hinting[4].name, "light") == 0);
+    assert(strcmp(modes.hinting[5].name, "full") == 0);
+    assert(modes.hinting[6].name == NULL);
     assert(strcmp(modes.antialias[1].name, "grayscale") == 0);
     assert(strcmp(modes.antialias[2].name, "mono") == 0);
     assert(modes.antialias[3].name == NULL);

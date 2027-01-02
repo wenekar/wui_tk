@@ -229,6 +229,9 @@ static const wui_tk_enum_name hint_style_names[] = {
     { "auto", WUI_TK_FONT_HINT_AUTO },
     { "none", WUI_TK_FONT_HINT_NONE },
     { "off", WUI_TK_FONT_HINT_NONE },
+    { "slight", WUI_TK_FONT_HINT_SLIGHT },
+    { "light", WUI_TK_FONT_HINT_SLIGHT },
+    { "full", WUI_TK_FONT_HINT_FULL },
     { NULL, 0 }
 };
 static const wui_tk_enum_name aa_mode_names[] = {

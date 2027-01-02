@@ -496,7 +496,8 @@ static inline bool ct_cov_has(const struct ct_cov *cov, uint32_t cp) {
 
 static _Atomic uint32_t ct_face_serial;
 
-enum { CT_NO_QUANTIZE = 1, CT_SMOOTH = 2, CT_MONO = 4, CT_NO_FIT = 8 };
+/* CT_NO_HINTING keeps the outlines and positions that macOS uses. */
+enum { CT_NO_HINTING = 1, CT_SMOOTH = 2, CT_MONO = 4, CT_FIT_COLUMNS = 8 };
 
 static unsigned ct_get_render_options(const wui_tk_font_session *session) {
     struct wui_tk_ct_session *ct = ct_session_get(session);
@@ -522,10 +523,9 @@ static void ct_set_render_options(wui_tk_font_session *session, unsigned mask, u
 
 void wui_tk_font_global_set_hint_style(wui_tk_font_session *session,
                                        wui_tk_font_hint_style style) {
-    bool fit = style == WUI_TK_FONT_HINT_AUTO || style == WUI_TK_FONT_HINT_FULL;
-    ct_set_render_options(session, CT_NO_QUANTIZE | CT_NO_FIT,
-                          (style == WUI_TK_FONT_HINT_NONE ? CT_NO_QUANTIZE : 0u) |
-                          (fit ? 0u : CT_NO_FIT));
+    ct_set_render_options(session, CT_NO_HINTING | CT_FIT_COLUMNS,
+                          style == WUI_TK_FONT_HINT_NONE ? CT_NO_HINTING :
+                          style >= WUI_TK_FONT_HINT_MEDIUM ? CT_FIT_COLUMNS : 0u);
 }
 
 void wui_tk_font_global_set_aa_mode(wui_tk_font_session *session, wui_tk_font_aa_mode aa) {
@@ -546,7 +546,7 @@ static void ct_configure_context_options(CGContextRef ctx, unsigned options, boo
     CGContextSetAllowsFontSubpixelPositioning(ctx, true);
     CGContextSetShouldSubpixelPositionFonts(ctx, !(options & CT_MONO));
     CGContextSetAllowsFontSubpixelQuantization(ctx, true);
-    CGContextSetShouldSubpixelQuantizeFonts(ctx, !(options & CT_NO_QUANTIZE));
+    CGContextSetShouldSubpixelQuantizeFonts(ctx, !(options & CT_NO_HINTING));
 }
 
 static CGRect ct_device_rect(CGRect r, CGFloat scale) {
@@ -1720,8 +1720,9 @@ static const wui_tk_ct_metrics *ct_props_ensure_metrics(const struct ct_font_pro
 static CGPathRef ct_create_fitted_path(const wui_tk_cell_font_handle *face, CTFontRef font,
                                        const struct ct_font_props *props, CGGlyph gid,
                                        uint8_t phase) {
+    unsigned options = ct_get_render_options(face->session);
     if (!face->low_density || !props || props->is_color || props->is_last_resort ||
-        (ct_get_render_options(face->session) & (CT_SMOOTH | CT_MONO | CT_NO_FIT))) {
+        (options & (CT_SMOOTH | CT_MONO | CT_NO_HINTING))) {
         return NULL;
     }
     const wui_tk_ct_metrics *metrics = ct_props_ensure_metrics(props, face->scale);
@@ -1731,7 +1732,7 @@ static CGPathRef ct_create_fitted_path(const wui_tk_cell_font_handle *face, CTFo
     CGSize advance = CGSizeZero;
     CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &gid, &advance, 1);
     return wui_tk_ct_create_fitted_path(font, metrics, gid, face->scale, (CGFloat)phase * 0.25 * face->scale,
-                                        round(advance.width * face->scale));
+                                        round(advance.width * face->scale), options & CT_FIT_COLUMNS);
 }
 
 static bool ct_rasterize_ink(const wui_tk_font_session *session, CTFontRef font,

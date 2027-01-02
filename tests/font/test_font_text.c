@@ -1760,8 +1760,8 @@ static void test_freetype_stems(void) {
 }
 #endif
 
-/* At 1x, Core Text puts the stems of a glyph at the same place within a device pixel for
- * every subpixel phase, unless hinting is off. */
+/* At 1x, full hinting puts the stems of a Core Text glyph at the same place within a device pixel
+ * for every subpixel phase. The default leaves them where the text places them. */
 static void test_core_text_stems(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
@@ -1776,11 +1776,12 @@ static void test_core_text_stems(void) {
     /* At 17 px, the stems are about 1.5 device pixels wide. Their two edges then call for
      * opposing shifts, and the glyph keeps its phase. */
     for (float size_px = 11.0f; size_px <= 16.0f; size_px += 1.0f) {
+        sys->hint_style = WUI_TK_FONT_HINT_FULL;
         assert(phases_share_ink(sys, src, size_px, 1.0f));
         assert(!phases_share_ink(sys, src, size_px, 2.0f));
+        sys->hint_style = WUI_TK_FONT_HINT_AUTO;
+        assert(!phases_share_ink(sys, src, size_px, 1.0f));
     }
-    sys->hint_style = WUI_TK_FONT_HINT_NONE;
-    assert(!phases_share_ink(sys, src, 13.0f, 1.0f));
     wui_tk_font_done_session(s);
     printf("test_font_text: Core Text stems OK\n");
 }
@@ -1823,7 +1824,7 @@ static uint8_t row_peak(const wui_tk_raster_bitmap *bm, uint32_t y) {
 
 /* At 1x, Core Text fills whole pixel rows with the horizontal strokes of a glyph, and letters of
  * one height stay equally tall. Box drawing characters keep the outline that meets the next one. */
-static void test_core_text_rows(void) {
+static void check_core_text_rows(wui_tk_font_hint_style hint) {
     static const char *const paths[] = { "/System/Library/Fonts/Menlo.ttc" };
     const char *path = wui_tk_test_first_existing(paths, 1u);
     wui_tk_font_system *sys = new_offline_system();
@@ -1846,7 +1847,7 @@ static void test_core_text_rows(void) {
             int32_t top = 0;
             for (const char *p = groups[i].letters; *p; p++) {
                 wui_tk_raster_bitmap bm;
-                (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, WUI_TK_FONT_HINT_AUTO, &bm);
+                (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, hint, &bm);
                 if (p == groups[i].letters) top = bm.top;
                 assert(bm.top == top && bm.height == (uint32_t)abs(top));
                 if (groups[i].solid) {
@@ -1858,7 +1859,7 @@ static void test_core_text_rows(void) {
         /* Each bar of the equals sign fills one row, or two once the stems are two pixels thick. A
          * bar between these leaves a faint second row. */
         wui_tk_raster_bitmap bm;
-        (void)core_text_bitmap(sys, face, '=', size_px, 1.0f, WUI_TK_FONT_HINT_AUTO, &bm);
+        (void)core_text_bitmap(sys, face, '=', size_px, 1.0f, hint, &bm);
         uint32_t solid = 0u;
         for (uint32_t y = 0u; y < bm.height; y++) {
             uint8_t peak = row_peak(&bm, y);
@@ -1873,9 +1874,13 @@ static void test_core_text_rows(void) {
         for (const char *p = "Ez"; *p; p++) {
             (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, WUI_TK_FONT_HINT_NONE, &bm);
             float drawn = (float)bm.top - 1.0f + (float)row_peak(&bm, 0u) / 255.0f;
+            int32_t left = bm.left;
+            uint32_t width = bm.width;
             wui_tk_raster_bitmap_destroy(&bm);
-            (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, WUI_TK_FONT_HINT_AUTO, &bm);
+            (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, hint, &bm);
             assert(fabsf((float)bm.top - drawn) < 0.51f);
+            /* Only full hinting moves the sides of a letter. */
+            assert(hint == WUI_TK_FONT_HINT_FULL || (bm.left == left && bm.width == width));
             wui_tk_raster_bitmap_destroy(&bm);
         }
 
@@ -1885,11 +1890,16 @@ static void test_core_text_rows(void) {
     }
     wui_tk_font_system_destroy(sys);
     free(bytes);
+}
+
+static void test_core_text_rows(void) {
+    check_core_text_rows(WUI_TK_FONT_HINT_AUTO);
+    check_core_text_rows(WUI_TK_FONT_HINT_FULL);
     printf("test_font_text: Core Text rows OK\n");
 }
 
-/* At 1x, the outermost columns of letters with stems or bars are solid at every subpixel phase, so
- * they leave no gray fringe, and no letter loses a whole column. */
+/* With full hinting at 1x, the outermost columns of letters with stems or bars are solid at every
+ * subpixel phase, so they leave no gray fringe, and no letter loses a whole column. */
 static void test_core_text_columns(void) {
     static const char *const paths[] = { "/System/Library/Fonts/Menlo.ttc" };
     const char *path = wui_tk_test_first_existing(paths, 1u);
@@ -1904,13 +1914,13 @@ static void test_core_text_columns(void) {
     assert(wui_tk_font_add_bytes(sys, WUI_TK_FONT_REGULAR, wui_tk_bytes_from(bytes, len), NULL, NULL) == WUI_TK_OK);
     void *face = source_at(sys, 1u)->shared_face->be_face;
     sys->aa_mode = WUI_TK_FONT_AA_GRAYSCALE;
-    sys->hint_style = WUI_TK_FONT_HINT_AUTO;
+    sys->hint_style = WUI_TK_FONT_HINT_FULL;
     for (float size_px = 12.0f; size_px <= 15.0f; size_px += 1.0f) {
         float scale = size_px / (float)WUI_TK_FONT_REF_SIZE_PX;
         for (const char *p = "[]=-HEFLnue"; *p; p++) {
             uint32_t glyph = sys->backend->nominal_glyph(face, (uint32_t)*p), width = 0u;
             wui_tk_raster_bitmap large;
-            (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 16.0f, WUI_TK_FONT_HINT_AUTO, &large);
+            (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 16.0f, WUI_TK_FONT_HINT_FULL, &large);
             float outline_width = (float)large.width / 16.0f;
             wui_tk_raster_bitmap_destroy(&large);
             for (uint8_t phase = 0u; phase < 4u; phase++) {
