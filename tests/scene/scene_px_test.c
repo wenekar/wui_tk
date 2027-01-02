@@ -412,6 +412,41 @@ static void scene_damage_reordered_groups_test(void) {
     wui_tk_scene_destroy(&s);
 }
 
+/* A node moves from one parent to the next outer one and keeps its place among the nodes. It
+ * then paints after the outer node's rectangle instead of before it. */
+static void scene_damage_reparented_scope_test(void) {
+    int outer = 0, inner = 0, child = 0;
+    wui_tk_scene s = {0};
+    wui_tk_damage_tracker t = {0};
+    for (int frame = 0; frame < 4; frame++) {
+        bool nested = frame < 2;
+        assert(wui_tk_scene_reset(&s, (wui_tk_rect2f){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &outer, (wui_tk_vec2i){0}) == WUI_TK_OK);
+        assert(wui_tk_scene_begin_node(&s, &inner, (wui_tk_vec2i){0}) == WUI_TK_OK);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == (nested ? 0 : 1)) {
+                assert(wui_tk_scene_begin_node(&s, &child, (wui_tk_vec2i){0}) == WUI_TK_OK);
+                assert(wui_tk_scene_add_rect_px(&s, r_at(10, 10, 20, 20), argb(0xFFFF0000u)) == WUI_TK_OK);
+                assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+            }
+            if (pass == 0) {
+                assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+                assert(wui_tk_scene_add_rect_px(&s, r_at(20, 20, 20, 20), argb(0xFF00FF00u)) == WUI_TK_OK);
+            }
+        }
+        assert(wui_tk_scene_end_scope(&s) == WUI_TK_OK);
+        wui_tk_damage d;
+        wui_tk_damage_track(&t, &s, &d);
+        if (frame == 1 || frame == 3) {
+            assert(wui_tk_damage_is_empty(&d));
+        } else {
+            assert(damage_covers(&d, r_at(20, 20, 10, 10)));
+        }
+    }
+    wui_tk_damage_tracker_destroy(&t);
+    wui_tk_scene_destroy(&s);
+}
+
 enum { MANY_SCOPES = 300 };
 
 static void emit_row(wui_tk_scene *s, int *owners, int n, int omit, int moved) {
@@ -1377,6 +1412,7 @@ int main(void) {
     scene_damage_shifted_scope_test();
     scene_damage_changed_sibling_test();
     scene_damage_reordered_groups_test();
+    scene_damage_reparented_scope_test();
     scene_damage_many_scopes_test();
     scene_damage_columns_test();
     scene_damage_highlight_test();

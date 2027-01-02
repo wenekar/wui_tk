@@ -952,6 +952,7 @@ typedef struct wui_tk_damage_record {
     uint64_t hash;
     int32_t first_key;
     int32_t key_count;
+    int32_t depth;
 } wui_tk_damage_record;
 
 /* Incremental damage diff tracker across frames. It compares scopes, and then the ops of each
@@ -972,7 +973,8 @@ typedef struct wui_tk_damage_tracker {
 /* Computes incremental damage rectangles between the previous tracked frame and scene into out.
  * Compares the operations of changed scopes and uses the complete paint order when a scope
  * appears or disappears. Falls back to the whole scope or frame if scratch space runs out.
- * Reports full damage when scopes present in both frames change relative paint order. */
+ * Reports full damage when scopes present in both frames change relative paint order or when
+ * a scope moves to another parent. */
 WUI_TK_EXPORT void wui_tk_damage_track(
     wui_tk_damage_tracker *tracker,
     const wui_tk_scene *scene,

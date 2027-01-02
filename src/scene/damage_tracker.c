@@ -109,6 +109,7 @@ static WUI_TK_DT_COLD void damage_remember(wui_tk_damage_tracker *t, const wui_t
             .hash = s->scopes[i].hash,
             .first_key = s->scopes[i].key_count ? s->scopes[i].first_key : 0,
             .key_count = s->scopes[i].key_count,
+            .depth = s->scopes[i].depth,
         };
     }
     t->valid = true;
@@ -432,11 +433,20 @@ static WUI_TK_DT_COLD void damage_track_slow_diff(
             /* Verify remaining keys match before mutating out and records in place so
              * the slow diff path never sees partial updates. */
             bool same_order = true;
-            for (int32_t k = i + 1; k < n; k++) {
+            bool same_parents = true;
+            for (int32_t k = i; k < n; k++) {
                 if (records[k].key != scopes[k].key) {
                     same_order = false;
                     break;
                 }
+                same_parents &= records[k].depth == scopes[k].depth;
+            }
+            if (same_order && !same_parents) {
+                /* A scope moved out of its parent without leaving the preorder, so it can now
+                 * paint on the other side of its former ancestors' ops. */
+                wui_tk_damage_add_all(out);
+                damage_remember(tracker, scene);
+                return;
             }
             if (same_order) {
                 /* Keys and indices are unchanged, so tracker->slots stays valid and records
