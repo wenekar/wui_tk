@@ -479,7 +479,7 @@ static void test_slot_state(wui_tk_renderer *r, int32_t cw, int32_t ch) {
         .ui = &scene, .ui_damage = &empty, .base = 0xFF223344u, .cpu_only = true,
         .grid_slots = &view, .grid_slot_count = 1u,
     };
-    for (int step = 0; step < 7; ++step) {
+    for (int step = 0; step < 12; ++step) {
         switch (step) {
         case 1: frame.base = 0xFF334455u; break;
         case 2:
@@ -491,6 +491,11 @@ static void test_slot_state(wui_tk_renderer *r, int32_t cw, int32_t ch) {
             view.default_bg = g.bg;
             ++view.palette_gen;
             break;
+        case 7: view.rect.x += 4 * cw; break;
+        case 8: view.cells.x = 0; break;
+        case 9: view.cells.x = 3; break;
+        case 10: view.ops = NULL; break;
+        case 11: view.ops = &TEST_OPS; break;
         }
         wui_tk_grid_result result = wui_tk_renderer_draw_grid(r, &fb, &frame);
         fb.fresh = false;

@@ -1401,7 +1401,7 @@ static void slot_draw_cb(
     if (!sc->slots || slot >= sc->slot_count) {
         return;
     }
-    struct slot_history *sh = sc->gh ? grid_slot_history_of(sc->gh, slot) : NULL;
+    struct slot_history *sh = sc->gh ? &sc->gh->slots[slot] : NULL;
     if (!slot_paint_region(sc->gr, &sc->slots[slot], clip_px, out_xrgb,
                            sc->canvas, stride_pixels, sh, sc->record_reach)) {
         sc->failed = true;
@@ -1836,7 +1836,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
     uint32_t rclip_count = 0u;
     wui_tk_rect2i active = canvas_rect;
 
-    for (uint32_t i = 0u; i < scene->op_count; i++) {
+    for (uint32_t i = 0u; gh && i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
         if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
             continue;
@@ -1865,18 +1865,34 @@ static wui_tk_grid_result grid_draw_exec_slots(
             }
             continue;
         }
-        if (op->kind != WUI_TK_OP_GRID_SLOT || op->data_offset >= frame->grid_slot_count ||
-            !frame->grid_slots[op->data_offset].ops) {
+        if (op->kind != WUI_TK_OP_GRID_SLOT || op->data_offset >= frame->grid_slot_count) {
             continue;
         }
+        const wui_tk_grid_view *gv = &frame->grid_slots[op->data_offset];
+        bool populated = gv->ops && gv->cells.x > 0 && gv->cells.y > 0;
+        struct slot_history *sh = grid_slot_history_of(gh, op->data_offset);
+        if (!sh) {
+            wui_tk_grid_surface_invalidate(&gh->main);
+            gh = NULL;
+            break;
+        }
+        if (sh->has_meta && (!populated || !wui_tk_rect2i_eq(sh->grid_rect, gv->rect))) {
+            /* The same view can appear under several clips. Restore the scene
+             * beneath its old position even if the slot operation did not change. */
+            wui_tk_damage_add(ui_dmg, wui_tk_rect2i_intersect(canvas_rect, sh->grid_rect));
+            wui_tk_grid_surface_invalidate(&sh->surface);
+            sh->has_meta = false;
+        }
         wui_tk_rect2i slot_clip = wui_tk_rect2i_intersect(active, op->bounds_px);
-        if (wui_tk_rect2i_is_empty(slot_clip)) {
+        if (!populated || !wui_tk_rect2i_overlaps(slot_clip, gv->rect)) {
             continue;
         }
         if (entry_count == entry_cap) {
             uint32_t next_cap = entry_cap * 2u;
             struct slot_entry *p = (struct slot_entry *)malloc((size_t)next_cap * sizeof(*p));
             if (!p) {
+                wui_tk_grid_surface_invalidate(&gh->main);
+                gh = NULL;
                 break;
             }
             memcpy(p, entries, (size_t)entry_count * sizeof(*p));
@@ -1887,10 +1903,13 @@ static wui_tk_grid_result grid_draw_exec_slots(
             entry_cap = next_cap;
         }
         bool dup = false;
+        bool overlaps = false;
         for (uint32_t k = 0u; k < entry_count; k++) {
-            if (entries[k].slot == op->data_offset) {
-                dup = true;
-                break;
+            bool same = entries[k].slot == op->data_offset;
+            if (same || wui_tk_rect2i_overlaps(entries[k].slot_clip, slot_clip)) {
+                entries[k].overlaps = true;
+                overlaps = true;
+                dup = dup || same;
             }
         }
         entries[entry_count++] = (struct slot_entry){
@@ -1898,25 +1917,17 @@ static wui_tk_grid_result grid_draw_exec_slots(
             .slot = op->data_offset,
             .slot_clip = slot_clip,
             .has_rclip = rclip_count > 0u,
+            .overlaps = overlaps,
             .duplicate = dup,
         };
     }
 
-    bool ui_all = wui_tk_damage_is_all(ui_dmg);
+    bool ui_all = !gh || wui_tk_damage_is_all(ui_dmg);
     if (ui_all) {
         wui_tk_damage_reset(ui_dmg);
         wui_tk_damage_add(ui_dmg, canvas_rect);
     }
 
-    for (uint32_t k = 0u; k < entry_count; k++) {
-        for (uint32_t j = k + 1u; j < entry_count; j++) {
-            if (entries[k].slot == entries[j].slot ||
-                wui_tk_rect2i_overlaps(entries[k].slot_clip, entries[j].slot_clip)) {
-                entries[k].overlaps = true;
-                entries[j].overlaps = true;
-            }
-        }
-    }
     for (uint32_t k = 0u; k < entry_count; k++) {
         struct slot_entry *e = &entries[k];
         if (ui_all) {
@@ -1936,13 +1947,13 @@ static wui_tk_grid_result grid_draw_exec_slots(
         }
         /* Rounded-clip slots delegate dirty redraws to Phase 2 so rclip_save masks corners. */
         if ((e->has_rclip || e->overlaps) && !e->covered_by_ui && gh) {
-            struct slot_history *sh = grid_slot_history_of(gh, e->slot);
+            struct slot_history *sh = &gh->slots[e->slot];
             const wui_tk_grid_view *gv = &frame->grid_slots[e->slot];
             wui_tk_font_instance *gfont = NULL;
             int32_t cw = 0, ch = 0, cols = 0, r0 = 0, r1 = 0;
             wui_tk_rect2i fill = {0};
             bool dirty = true;
-            if (sh && sh->has_meta && sh->surface.valid &&
+            if (sh->has_meta && sh->surface.valid &&
                 slot_geom_of(gr, gv, e->slot_clip, &gfont, &cw, &ch, &cols, &r0, &r1, &fill)) {
                 wui_tk_grid_surface_key key = wui_tk_grid_surface_key_make(
                     canvas, gv, e->slot_clip, gfont, cw, ch, frame->base);
@@ -1977,12 +1988,12 @@ static wui_tk_grid_result grid_draw_exec_slots(
         .canvas = canvas,
     };
 
-    for (uint32_t k = 0u; k < entry_count; k++) {
+    for (uint32_t k = 0u; gh && k < entry_count; k++) {
         const struct slot_entry *e = &entries[k];
-        if (e->covered_by_ui || e->has_rclip || e->overlaps || e->duplicate) {
+        if (e->covered_by_ui || e->has_rclip || e->overlaps) {
             continue;
         }
-        struct slot_history *sh = gh ? grid_slot_history_of(gh, e->slot) : NULL;
+        struct slot_history *sh = &gh->slots[e->slot];
         if (!slot_update_incremental(gr, images, frame, e, sh, px, canvas, stride, &cb_ctx, &res.damage)) {
             cb_ctx.failed = true;
         }
@@ -2008,12 +2019,12 @@ static wui_tk_grid_result grid_draw_exec_slots(
         if (!e->touched_by_ui || e->duplicate) {
             continue;
         }
-        struct slot_history *sh = grid_slot_history_of(gh, e->slot);
+        struct slot_history *sh = &gh->slots[e->slot];
         const wui_tk_grid_view *gv = &frame->grid_slots[e->slot];
         wui_tk_font_instance *gfont = NULL;
         int32_t cw = 0, ch = 0, cols = 0, r0 = 0, r1 = 0;
         wui_tk_rect2i fill = {0};
-        if (!sh || !slot_geom_of(gr, gv, e->slot_clip, &gfont, &cw, &ch, &cols, &r0, &r1, &fill)) {
+        if (!slot_geom_of(gr, gv, e->slot_clip, &gfont, &cw, &ch, &cols, &r0, &r1, &fill)) {
             continue;
         }
         int32_t vis_rows = r1 - r0;
