@@ -144,8 +144,8 @@ static void resolve_hinting(wui_tk_font_session *session) {
     if (!ft_live) {
         return;
     }
-    if (session->hinting.current_style != WUI_TK_FONT_HINT_AUTO &&
-        session->hinting.current_aa != WUI_TK_FONT_AA_AUTO) {
+    session->hinting.lcd_filter = (int)FT_LCD_FILTER_DEFAULT;
+    if (!wui_tk_font_hinting_needs_preferences(session)) {
         return;
     }
     wui_tk_font_hint_style style;
@@ -160,8 +160,10 @@ static void resolve_hinting(wui_tk_font_session *session) {
 }
 
 void wui_tk_font_hinting_init_library(const wui_tk_font_session *session, FT_Library lib) {
-    if (session && lib && ft_lcd_mode(session->hinting.current_aa)) {
-        FT_Library_SetLcdFilter(lib, (FT_LcdFilter)session->hinting.lcd_filter);
+    if (session && lib) {
+        FT_LcdFilter filter = ft_lcd_mode(session->hinting.current_aa)
+            ? (FT_LcdFilter)session->hinting.lcd_filter : FT_LCD_FILTER_NONE;
+        FT_Library_SetLcdFilter(lib, filter);
     }
 }
 
@@ -210,12 +212,11 @@ void wui_tk_font_global_set_aa_mode(wui_tk_font_session *session,
     wui_tk_ft_apply_hinting(session);
 }
 
-bool wui_tk_font_hinting_has_auto_axis(const wui_tk_font_session *session) {
-    if (!session) {
-        return true;
-    }
-    return session->hinting.current_style == WUI_TK_FONT_HINT_AUTO ||
-           session->hinting.current_aa == WUI_TK_FONT_AA_AUTO;
+bool wui_tk_font_hinting_needs_preferences(const wui_tk_font_session *session) {
+    /* An explicit LCD order still uses the system filter, as scene text does. */
+    return !session || session->hinting.current_style == WUI_TK_FONT_HINT_AUTO ||
+           session->hinting.current_aa == WUI_TK_FONT_AA_AUTO ||
+           ft_lcd_mode(session->hinting.current_aa);
 }
 #endif /* !WUI_TK_USE_CORETEXT */
 

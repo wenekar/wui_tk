@@ -253,7 +253,7 @@ int wui_tk_font_ft_load_flags(const wui_tk_font_session *session);
 uint8_t wui_tk_raster_hint_key(const wui_tk_font_session *session);
 void wui_tk_ft_apply_hinting(wui_tk_font_session *session);
 void wui_tk_font_hinting_init_library(const wui_tk_font_session *session, FT_Library lib);
-bool wui_tk_font_hinting_has_auto_axis(const wui_tk_font_session *session);
+bool wui_tk_font_hinting_needs_preferences(const wui_tk_font_session *session);
 
 bool wui_tk_ft_supported_pixel_mode(const FT_Bitmap *bitmap);
 wui_tk_font_box wui_tk_ft_place_ink(int left, int above_baseline, int w, int h,

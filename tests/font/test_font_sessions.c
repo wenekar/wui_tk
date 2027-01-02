@@ -262,6 +262,36 @@ static void render_session_text_sample(
         &s, session, &gf, out, w, h, w, wui_tk_rect2i_make(0, 0, w, h));
     wui_tk_scene_destroy(&s);
 }
+
+/* Explicit LCD settings must produce the same coverage before and after a
+ * mode change, including on systems with a nondefault Fontconfig filter. */
+static void test_cell_lcd_mode_change(void) {
+    enum { W = 128, H = 40 };
+    uint32_t pixels[2][W * H];
+    const wui_tk_font_settings lcd = {
+        .cell_size_pt = 12,
+        .hinting = WUI_TK_FONT_HINT_SLIGHT,
+        .antialias = WUI_TK_FONT_AA_RGB,
+    };
+    for (int i = 0; i < 2; i++) {
+        wui_tk_font_session *s = NULL;
+        wui_tk_grid_cell_metrics m;
+        assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+        if (i) {
+            assert(wui_tk_grid_get_cell_metrics(s, (wui_tk_grid_font){0}, &m) == WUI_TK_OK);
+            wui_tk_font_settings gray = lcd;
+            gray.antialias = WUI_TK_FONT_AA_GRAYSCALE;
+            assert(wui_tk_font_set_settings(s, &gray) == WUI_TK_OK);
+            assert(wui_tk_grid_get_cell_metrics(s, (wui_tk_grid_font){0}, &m) == WUI_TK_OK);
+            render_session_text_sample(s, &m, pixels[i], W, H);
+        }
+        assert(wui_tk_font_set_settings(s, &lcd) == WUI_TK_OK);
+        assert(wui_tk_grid_get_cell_metrics(s, (wui_tk_grid_font){0}, &m) == WUI_TK_OK);
+        render_session_text_sample(s, &m, pixels[i], W, H);
+        wui_tk_font_done_session(s);
+    }
+    assert(memcmp(pixels[0], pixels[1], sizeof pixels[0]) == 0);
+}
 #endif
 
 static void test_six_session_tls_eviction(void) {
@@ -663,6 +693,9 @@ int main(void) {
     test_concurrent_settings_and_metrics();
     test_attach_dir_and_file_isolation();
     test_grapheme_table_isolation();
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    test_cell_lcd_mode_change();
+#endif
     test_six_session_tls_eviction();
 #if defined(WUI_TK_ENABLE_CELL_GRID) && defined(WUI_TK_ENABLE_CPU_RENDER)
     test_concurrent_renderers_and_destroy_one();

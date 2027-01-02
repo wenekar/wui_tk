@@ -149,7 +149,7 @@ static bool ft_init(wui_tk_font_session *session) {
     }
     ft->initialized = true;
     bool pinned = wui_tk_ft_fc_pin(session);
-    if (wui_tk_font_hinting_has_auto_axis(session)) {
+    if (wui_tk_font_hinting_needs_preferences(session)) {
         wui_tk_ft_apply_hinting(session);
     }
     wui_tk_ft_reload_family(session, wui_tk_font_get_family(session));
