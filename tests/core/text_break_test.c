@@ -282,6 +282,34 @@ static void test_cluster_next_and_fit(void) {
     assert(wui_tk_utf8_fit_cells(WUI_TK_LIT("a\xE4\xB8\xAD"), INT32_MIN) == 0u);
 }
 
+static void test_grapheme_runs(void) {
+    /* Keep the left context for a conjunct and a ZWJ even when the right
+     * code point otherwise starts an independent cluster. */
+    check_graphemes("\xE0\xA4\x95\xE0\xA5\x8D\xCC\x80\xE0\xA4\xB7\xE0\xA4\x95",
+                    (const size_t[]){ 11, 14 }, 2);
+    check_graphemes("\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xF0\x9F\x91\xA7",
+                    (const size_t[]){ 11, 15 }, 2);
+    check_graphemes("\xEA\xB0\x80\xEB\x82\x98\xEB\x8B\xA4",
+                    (const size_t[]){ 3, 6, 9 }, 3);
+
+    check_graphemes("\xD8\x80\xF0\x9F\x87\xAF\xF0\x9F\x87\xB5"
+                    "\xF0\x9F\x87\xAC\xF0\x9F\x87\xA7\xF0\x9F\x87\xA7",
+                    (const size_t[]){ 10, 18, 22 }, 3);
+
+    /* Regional indicators pair from the start of the run. */
+    static const char flag[] = "\xF0\x9F\x87\xAF\xF0\x9F\x87\xB5";
+    enum { COUNT = 2048, BYTES = sizeof flag - 1 };
+    char bytes[COUNT * BYTES];
+    for (size_t i = 0; i < sizeof bytes; i += BYTES) {
+        memcpy(bytes + i, flag, BYTES);
+    }
+    wui_tk_str s = wui_tk_str_from(bytes, sizeof bytes);
+    int width = wui_tk_utf8_run_cells(WUI_TK_LIT(flag));
+    assert(width > 1);
+    assert(wui_tk_utf8_fit_cells(s, COUNT * width - 1) == sizeof bytes - BYTES);
+    assert(wui_tk_utf8_offset_at_x(s, (COUNT - 1) * width, 1) == sizeof bytes - BYTES);
+}
+
 static void test_break_before(void) {
     wui_tk_str word = WUI_TK_LIT("alpha beta");
     assert(wui_tk_utf8_break_before(word, 0u, 6u) == 6u);
@@ -392,6 +420,7 @@ int main(void) {
     test_word_breaks();
     test_invalid_utf8_and_early_stop();
     test_cluster_next_and_fit();
+    test_grapheme_runs();
     test_break_before();
     test_offset_at_x();
     test_unit_range();

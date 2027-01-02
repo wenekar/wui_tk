@@ -1097,26 +1097,20 @@ static size_t uax29_utf8_prev(wui_tk_str s, size_t pos, uint32_t *cp) {
     return pos - 1u;
 }
 
-static bool uax29_is_plain_gcb(wui_tk_uax29_prop p) {
-    return p.gcb == WUI_TK_GCB_OTHER &&
-           p.incb == WUI_TK_INCB_NONE &&
-           (p.flags & WUI_TK_UAX29_PROP_EXT_PICT) == 0u;
-}
-
 static bool uax29_grapheme_guaranteed_break(wui_tk_uax29_prop left, wui_tk_uax29_prop right) {
-    if (left.gcb == WUI_TK_GCB_CONTROL || left.gcb == WUI_TK_GCB_LF) {
+    if (left.gcb == WUI_TK_GCB_OTHER && right.gcb == WUI_TK_GCB_OTHER &&
+        right.incb != WUI_TK_INCB_CONSONANT) {
         return true;
     }
-    if (left.gcb == WUI_TK_GCB_CR && right.gcb != WUI_TK_GCB_LF) {
-        return true;
-    }
-    if (right.gcb == WUI_TK_GCB_CONTROL || right.gcb == WUI_TK_GCB_CR) {
-        return true;
-    }
-    if (right.gcb == WUI_TK_GCB_LF && left.gcb != WUI_TK_GCB_CR) {
-        return true;
-    }
-    return uax29_is_plain_gcb(left) && uax29_is_plain_gcb(right);
+    /* GB9c, GB11, and GB12/13 can suppress a break based on earlier code points.
+     * Assume each possible joining context until the forward scan can resolve it. */
+    wui_tk_uax29_grapheme_state possible = {
+        .prev_gcb = left.gcb,
+        .incb_state = left.incb == WUI_TK_INCB_EXTEND || left.incb == WUI_TK_INCB_LINKER ? 2u : 0u,
+        .ep_state = left.gcb == WUI_TK_GCB_ZWJ ? 2u : 0u,
+        .ri_odd = left.gcb == WUI_TK_GCB_RI,
+    };
+    return wui_tk_uax29_grapheme_should_break(&possible, right);
 }
 
 static size_t uax29_grapheme_anchor(wui_tk_str s, size_t pos, bool want_before) {
@@ -1124,6 +1118,9 @@ static size_t uax29_grapheme_anchor(wui_tk_str s, size_t pos, bool want_before) 
     if (want_before && cur == pos) {
         uint32_t dummy = 0u;
         cur = uax29_utf8_prev(s, cur, &dummy);
+    }
+    if (cur == 0u) {
+        return 0u;
     }
     uint32_t right_cp = 0u;
     uax29_decode_next(s, cur, &right_cp);
@@ -1134,6 +1131,21 @@ static size_t uax29_grapheme_anchor(wui_tk_str s, size_t pos, bool want_before) 
         wui_tk_uax29_prop left = wui_tk_uax29_prop_for(left_cp);
         if (uax29_grapheme_guaranteed_break(left, right)) {
             break;
+        }
+        if (left.gcb == WUI_TK_GCB_RI && right.gcb == WUI_TK_GCB_RI) {
+            /* Pair indicators from the start of the run. A preceding Prepend
+             * joins the first pair, so keep walking for that pair. */
+            size_t start = prev;
+            bool odd = true;
+            while (start > 0u) {
+                size_t p = uax29_utf8_prev(s, start, &left_cp);
+                if (!wui_tk_grapheme_regional_indicator(left_cp)) break;
+                odd = !odd;
+                start = p;
+            }
+            if (start < prev) {
+                return odd ? prev : cur;
+            }
         }
         cur = prev;
         right = left;
@@ -1772,6 +1784,12 @@ size_t wui_tk_utf8_cluster_next(wui_tk_str s, size_t pos, int *out_cells) {
     return end;
 }
 
+/* A known cluster boundary resets all grapheme state. Starting there avoids
+ * rereading a growing prefix, even in a long run of regional indicators. */
+static size_t uax29_cluster_from_boundary(wui_tk_str s, size_t off, int *cells) {
+    return off + wui_tk_utf8_cluster_next(wui_tk_str_from(s.data + off, s.len - off), 0u, cells);
+}
+
 size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells);
 
 size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells) {
@@ -1811,7 +1829,7 @@ size_t wui_tk_utf8_fit_cells_ex(wui_tk_str s, int cap_cells, int32_t *out_cells)
     }
     while (off < s.len) {
         int cells = 0;
-        size_t next = wui_tk_utf8_cluster_next(s, off, &cells);
+        size_t next = uax29_cluster_from_boundary(s, off, &cells);
         if (cells > cap_cells - used) {
             break;
         }
@@ -1836,7 +1854,7 @@ size_t wui_tk_utf8_offset_at_x(wui_tk_str s, int32_t rel_x, int32_t cell_advance
     int64_t left = 0;
     while (off < s.len) {
         int cells = 0;
-        size_t next = wui_tk_utf8_cluster_next(s, off, &cells);
+        size_t next = uax29_cluster_from_boundary(s, off, &cells);
         int64_t width = (int64_t)cells * (int64_t)cell_advance;
         if ((int64_t)rel_x < left + (width + 1) / 2) {
             break;
