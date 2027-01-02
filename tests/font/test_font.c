@@ -1097,6 +1097,44 @@ static void test_atlas_grow_epoch_and_uv_rescale(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+#ifdef __linux__
+static void test_font_file_versions(void) {
+    uint8_t first[FIXTURE_FONT_MAX_BYTES], second[FIXTURE_FONT_MAX_BYTES];
+    size_t len = fixture_font_build("First", first, sizeof first);
+    assert(len && fixture_font_build("Other", second, sizeof second) == len);
+    char path[] = "./wui-font-version-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(write(fd, first, len) == (ssize_t)len);
+
+    wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *a = wui_tk_font_system_create(&desc);
+    wui_tk_font_system *b = wui_tk_font_system_create(&desc);
+    assert(a && b);
+    wui_tk_font_face old, other;
+    assert(wui_tk_font_add_file(a, WUI_TK_FONT_REGULAR, wui_tk_cstr(path), NULL, &old) == WUI_TK_OK);
+    assert(wui_tk_font_add_file(b, WUI_TK_FONT_REGULAR, wui_tk_cstr(path), NULL, &other) == WUI_TK_OK);
+    const wui_tk_font_blob *original = a->sources[old.index - 1u].blob;
+    assert(original->len == len);
+
+    /* Change the bytes without changing the path, inode, or length. Set an
+     * explicit modification time so the test also works on coarse clocks. */
+    assert(pwrite(fd, second, len, 0) == (ssize_t)len);
+    const struct timespec times[2] = {{0, UTIME_OMIT}, {1234567890, 0}};
+    assert(futimens(fd, times) == 0);
+    assert(close(fd) == 0);
+    assert(memcmp(original->bytes, first, len) == 0);
+    assert(original->bytes == b->sources[other.index - 1u].blob->bytes);
+    assert(wui_tk_font_add_file(b, WUI_TK_FONT_REGULAR, wui_tk_cstr(path), NULL, &other) == WUI_TK_OK);
+    assert(unlink(path) == 0);
+    const wui_tk_font_blob *replacement = b->sources[other.index - 1u].blob;
+    assert(replacement->len == len && memcmp(replacement->bytes, second, len) == 0);
+    wui_tk_font_system_destroy(b);
+    assert(memcmp(original->bytes, first, len) == 0);
+    wui_tk_font_system_destroy(a);
+}
+#endif
+
 static void test_mmap_and_face_deduplication(void) {
     const char *reg_path = inter_regular_path(NULL);
     const char *bold_path = inter_bold_path(NULL);
@@ -1770,6 +1808,9 @@ int main(void) {
     test_merged_face_serves_excluded_range();
     test_lazy_rgba8_and_per_plane_dirty();
     test_atlas_grow_epoch_and_uv_rescale();
+#ifdef __linux__
+    test_font_file_versions();
+#endif
     test_mmap_and_face_deduplication();
     test_measure_text_does_not_pack_atlas();
     test_word_shape_cache_hit_invalidation_and_filter();

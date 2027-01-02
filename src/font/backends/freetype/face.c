@@ -1,14 +1,14 @@
-/* FreeType face table management, 4-slot worker TLS, mmap font blob sharing, and
+/* FreeType face table management, 4-slot worker TLS, shared font files, and
  * per-session dlopen Fontconfig resolution. */
 
 #define _GNU_SOURCE
 #include "font/internal/freetype.h"
+#include "font/internal.h"
 
 #include <wui_tk/platform.h>
 
 #include <hb-ft.h>
 
-#include <fcntl.h>
 #include <limits.h>
 #ifdef __GLIBC__
 #  include <malloc.h>
@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
-#  include "font/internal.h"
 #  include "font/internal/shared.h"
 #  include <io.h>
 #  include <sys/stat.h>
@@ -24,7 +23,6 @@
 #else
 #  include <pthread.h>
 #  include <strings.h>
-#  include <sys/mman.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #endif
@@ -328,191 +326,20 @@ static bool app_font_add_dir_once(const wui_tk_fc_api *fc, FcConfig *cfg, const 
 }
 #endif
 
-#ifdef _WIN32
-/* Reuse the UTF-16 file loader of the proportional font backend. Separate
- * read-only views of an installed face share physical pages on Windows. */
-struct wui_tk_ft_font_blob {
-    wui_tk_font_blob *file;
-    const FT_Byte *data;
-    size_t size;
-};
-
-void wui_tk_ft_blob_release(struct wui_tk_ft_font_blob *b) {
-    if (b) {
-        wui_tk_font_blob_free_storage(b->file);
-        free(b);
-    }
-}
-
-static struct wui_tk_ft_font_blob *ft_blob_acquire(const char *path) {
-    struct wui_tk_ft_font_blob *b = calloc(1, sizeof(*b));
-    if (!b) return NULL;
-    if (wui_tk_font_blob_open_file(path, &b->file) != WUI_TK_OK ||
-        !b->file->len || b->file->len > LONG_MAX) {
-        wui_tk_ft_blob_release(b);
-        return NULL;
-    }
-    b->data = b->file->bytes;
-    b->size = b->file->len;
-    return b;
-}
-#else
-/* Process-wide immutable mmap cache of font file bytes, refcounted per live FT_Face. */
-struct wui_tk_ft_font_blob {
-    struct wui_tk_ft_font_blob *next;
-    char *path;
-    const FT_Byte *data;
-    size_t size;
-    dev_t dev;
-    ino_t ino;
-    struct timespec mtime;
-    unsigned refcount;
-    bool active;
-};
-
-static pthread_mutex_t blob_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct wui_tk_ft_font_blob *blob_head;
-
-static struct timespec stat_mtime(const struct stat *st) {
-#ifdef __APPLE__
-    return st->st_mtimespec;
-#else
-    return st->st_mtim;
-#endif
-}
-
-static bool ft_blob_matches(const struct wui_tk_ft_font_blob *b, const char *path,
-                            const struct stat *st) {
-    struct timespec mt = stat_mtime(st);
-    return b->size == (size_t)st->st_size && b->dev == st->st_dev &&
-           b->ino == st->st_ino && b->mtime.tv_sec == mt.tv_sec &&
-           b->mtime.tv_nsec == mt.tv_nsec && strcmp(b->path, path) == 0;
-}
-
-static bool valid_font_stat(const struct stat *st) {
-    return S_ISREG(st->st_mode) && st->st_size > 0 &&
-           (uintmax_t)st->st_size <= (uintmax_t)LONG_MAX;
-}
-
-static void blob_unlink_locked(struct wui_tk_ft_font_blob *b) {
-    if (!b->active) {
-        return;
-    }
-    struct wui_tk_ft_font_blob **pp = &blob_head;
-    while (*pp && *pp != b) {
-        pp = &(*pp)->next;
-    }
-    if (*pp == b) {
-        *pp = b->next;
-    }
-    b->active = false;
-}
-
-static struct wui_tk_ft_font_blob *ft_blob_acquire(const char *path) {
-    struct stat st;
-    if (!path || stat(path, &st) != 0 || !valid_font_stat(&st)) {
-        return NULL;
-    }
-
-    pthread_mutex_lock(&blob_mu);
-    for (struct wui_tk_ft_font_blob *b = blob_head; b; b = b->next) {
-        if (ft_blob_matches(b, path, &st)) {
-            b->refcount++;
-            pthread_mutex_unlock(&blob_mu);
-            return b;
-        }
-    }
-    pthread_mutex_unlock(&blob_mu);
-
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return NULL;
-    }
-    if (fstat(fd, &st) != 0 || !valid_font_stat(&st)) {
-        close(fd);
-        return NULL;
-    }
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) {
-        return NULL;
-    }
-
-    struct wui_tk_ft_font_blob *b = (struct wui_tk_ft_font_blob *)calloc(1u, sizeof(*b));
-    char *copy = b ? strdup(path) : NULL;
-    if (!b || !copy) {
-        free(b);
-        free(copy);
-        munmap(map, (size_t)st.st_size);
-        return NULL;
-    }
-    *b = (struct wui_tk_ft_font_blob){
-        .path = copy,
-        .data = (const FT_Byte *)map,
-        .size = (size_t)st.st_size,
-        .dev = st.st_dev,
-        .ino = st.st_ino,
-        .mtime = stat_mtime(&st),
-        .refcount = 1u,
-        .active = true
-    };
-
-    pthread_mutex_lock(&blob_mu);
-    for (struct wui_tk_ft_font_blob *cur = blob_head; cur; cur = cur->next) {
-        if (ft_blob_matches(cur, path, &st)) {
-            cur->refcount++;
-            pthread_mutex_unlock(&blob_mu);
-            munmap(map, b->size);
-            free(copy);
-            free(b);
-            return cur;
-        }
-    }
-    for (struct wui_tk_ft_font_blob *cur = blob_head; cur; cur = cur->next) {
-        if (strcmp(cur->path, path) == 0) {
-            blob_unlink_locked(cur);
-            break;
-        }
-    }
-    b->next = blob_head;
-    blob_head = b;
-    pthread_mutex_unlock(&blob_mu);
-    return b;
-}
-
-void wui_tk_ft_blob_release(struct wui_tk_ft_font_blob *b) {
-    if (!b) {
-        return;
-    }
-    pthread_mutex_lock(&blob_mu);
-    unsigned left = --b->refcount;
-    if (left == 0u) {
-        blob_unlink_locked(b);
-    }
-    pthread_mutex_unlock(&blob_mu);
-    if (left == 0u) {
-        munmap((void *)b->data, b->size);
-        free(b->path);
-        free(b);
-    }
-}
-
-#endif
-
 bool wui_tk_ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int index,
-                               FT_Face *out_face, struct wui_tk_ft_font_blob **out_blob) {
+                               FT_Face *out_face, struct wui_tk_font_blob **out_blob) {
     *out_face = NULL;
     *out_blob = NULL;
     if (!ts || !ts->ft_lib) {
         return false;
     }
-    struct wui_tk_ft_font_blob *blob = ft_blob_acquire(path);
-    if (!blob) {
+    struct wui_tk_font_blob *blob = NULL;
+    if (!path || wui_tk_font_blob_open_file(path, false, &blob) != WUI_TK_OK) {
         return false;
     }
     FT_Face face = NULL;
-    if (FT_New_Memory_Face(ts->ft_lib, blob->data, (FT_Long)blob->size, index, &face) != 0) {
-        wui_tk_ft_blob_release(blob);
+    if (FT_New_Memory_Face(ts->ft_lib, blob->bytes, (FT_Long)blob->len, index, &face) != 0) {
+        wui_tk_font_blob_free_storage(blob);
         return false;
     }
     *out_face = face;
@@ -893,9 +720,9 @@ static bool fc_file_weight_matches(wui_tk_font_session *session, const char *pat
 
 static FT_Face load_verified_style_face(wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
                                         const char *path, int index, int slant, int weight,
-                                        struct wui_tk_ft_font_blob **out_blob) {
+                                        struct wui_tk_font_blob **out_blob) {
     FT_Face styled = NULL;
-    struct wui_tk_ft_font_blob *blob = NULL;
+    struct wui_tk_font_blob *blob = NULL;
     if (!wui_tk_ft_new_face_cached(ts, path, index, &styled, &blob)) {
         return NULL;
     }
@@ -903,7 +730,7 @@ static FT_Face load_verified_style_face(wui_tk_font_session *session, wui_tk_ft_
     if ((slant != WUI_TK_FC_SLANT_ROMAN && !(styled->style_flags & FT_STYLE_FLAG_ITALIC)) ||
         !fc_file_weight_matches(session, path, index, weight)) {
         FT_Done_Face(styled);
-        wui_tk_ft_blob_release(blob);
+        wui_tk_font_blob_free_storage(blob);
         return NULL;
     }
 #else
@@ -989,7 +816,7 @@ static void style_probe_id_add_file(wui_tk_font_session *session, struct style_p
 
 static FT_Face probe_style_face(wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
                                 const struct style_probe_id *id, int slant,
-                                struct wui_tk_ft_font_blob **out_blob,
+                                struct wui_tk_font_blob **out_blob,
                                 char **out_path, int *out_index) {
     *out_blob = NULL;
     *out_path = NULL;
@@ -1061,7 +888,7 @@ static FT_Face probe_style_face(wui_tk_font_session *session, wui_tk_ft_tls_slot
 static FT_Face probe_slot_style_face(wui_tk_font_session *session, wui_tk_ft_tls_slot *ts,
                                      const wui_tk_ft_face_slot *f, FT_Face regular,
                                      wui_tk_font_variant variant, int slant, int weight,
-                                     struct wui_tk_ft_font_blob **out_blob,
+                                     struct wui_tk_font_blob **out_blob,
                                      char **out_path, int *out_index) {
 #ifndef WUI_TK_HAVE_FC_DLOPEN
     (void)f;
@@ -1092,7 +919,7 @@ static FT_Face load_style_face(wui_tk_font_session *session, struct wui_tk_ft_se
                                wui_tk_ft_tls_slot *ts, int slot_idx,
                                const wui_tk_ft_face_slot *f, wui_tk_font_variant variant,
                                FT_Face regular, int slant, int weight,
-                               struct wui_tk_ft_font_blob **out_blob) {
+                               struct wui_tk_font_blob **out_blob) {
     *out_blob = NULL;
     if (!regular || !regular->family_name) {
         return NULL;
@@ -1194,13 +1021,13 @@ void wui_tk_ft_ensure_primary_face(wui_tk_ft_tls_slot *ts, int i) {
         return;
     }
     FT_Face face = NULL;
-    struct wui_tk_ft_font_blob *blob = NULL;
+    struct wui_tk_font_blob *blob = NULL;
     if (!wui_tk_ft_new_face_cached(ts, f->path, f->index, &face, &blob)) {
         return;
     }
     if (!slot_size_face(f, face)) {
         FT_Done_Face(face);
-        wui_tk_ft_blob_release(blob);
+        wui_tk_font_blob_free_storage(blob);
         return;
     }
     f->styles[0] = face;
@@ -1234,7 +1061,7 @@ void wui_tk_ft_ensure_styled_face(wui_tk_font_session *session, struct wui_tk_ft
                                          slant, weight, &f->blobs[variant]);
     if (f->styles[variant] && !slot_size_face(f, f->styles[variant])) {
         FT_Done_Face(f->styles[variant]);
-        wui_tk_ft_blob_release(f->blobs[variant]);
+        wui_tk_font_blob_free_storage(f->blobs[variant]);
         f->styles[variant] = NULL;
         f->blobs[variant] = NULL;
     }
@@ -1449,7 +1276,7 @@ static void release_face(wui_tk_ft_tls_slot *ts, int i) {
         if (ts->faces[i].styles[s]) {
             FT_Done_Face(ts->faces[i].styles[s]);
         }
-        wui_tk_ft_blob_release(ts->faces[i].blobs[s]);
+        wui_tk_font_blob_free_storage(ts->faces[i].blobs[s]);
     }
     free(ts->faces[i].path);
     ts->faces[i] = (wui_tk_ft_face_slot){0};
@@ -1474,7 +1301,7 @@ static void ft_tls_slot_clear(wui_tk_ft_tls_slot *ts) {
 }
 
 static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *ts,
-                       FT_Face face, struct wui_tk_ft_font_blob *blob, const char *path,
+                       FT_Face face, struct wui_tk_font_blob *blob, const char *path,
                        int index, bool is_emoji) {
     bool evict = ts->num_faces == WUI_TK_MAX_FACES;
     int slot = ts->num_faces;
@@ -1483,7 +1310,7 @@ static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *t
         int cfg = wui_tk_ft_configured_faces_count(ft);
         if (cfg >= WUI_TK_MAX_FACES) {
             FT_Done_Face(face);
-            wui_tk_ft_blob_release(blob);
+            wui_tk_font_blob_free_storage(blob);
             return -1;
         }
         slot = cfg;
@@ -1495,7 +1322,7 @@ static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *t
         px = ts->faces[slot].applied_px;
     } else if (!faces_ensure(ts, ts->num_faces + 1)) {
         FT_Done_Face(face);
-        wui_tk_ft_blob_release(blob);
+        wui_tk_font_blob_free_storage(blob);
         return -1;
     }
 
@@ -1504,7 +1331,7 @@ static int insert_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *t
     if (!path_copy || !slot_size_face(&probe, face)) {
         free(path_copy);
         FT_Done_Face(face);
-        wui_tk_ft_blob_release(blob);
+        wui_tk_font_blob_free_storage(blob);
         return -1;
     }
 
@@ -1533,7 +1360,7 @@ int wui_tk_ft_load_face(const struct wui_tk_ft_session *ft, wui_tk_ft_tls_slot *
         return -1;
     }
     FT_Face face = NULL;
-    struct wui_tk_ft_font_blob *blob = NULL;
+    struct wui_tk_font_blob *blob = NULL;
     if (!wui_tk_ft_new_face_cached(ts, path, index, &face, &blob)) {
         return -1;
     }

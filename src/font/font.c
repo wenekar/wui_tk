@@ -11,7 +11,7 @@
 #ifndef _WIN32
 #  include <errno.h>
 #  include <fcntl.h>
-#  include <sys/mman.h>
+#  include "font/internal/mapping.h"
 #  include <sys/stat.h>
 #  include <unistd.h>
 #endif
@@ -764,11 +764,12 @@ void wui_tk_font_blob_free_storage(wui_tk_font_blob *b) {
     if (!b) {
         return;
     }
-    if (b->kind == WUI_TK_FONT_BLOB_MMAP && b->bytes) {
 #ifdef _WIN32
+    if (b->kind == WUI_TK_FONT_BLOB_MMAP && b->bytes) {
         UnmapViewOfFile((LPCVOID)b->bytes);
 #else
-        munmap((void *)(uintptr_t)b->bytes, b->len);
+    if (b->mapping) {
+        wui_tk_font_mapping_release(b->mapping);
 #endif
     } else if (b->kind == WUI_TK_FONT_BLOB_HEAP && b->bytes) {
         free((void *)(uintptr_t)b->bytes);
@@ -844,50 +845,11 @@ static bool font_blob_matches_file_id(const wui_tk_font_blob *a, const wui_tk_fo
            a->file_index_lo == b->file_index_lo &&
            a->write_time == b->write_time;
 #else
-    return a->dev == b->dev &&
-           a->ino == b->ino &&
-           a->mtime_sec == b->mtime_sec &&
-           a->mtime_nsec == b->mtime_nsec;
+    return a->mapping == b->mapping;
 #endif
 }
 
 #ifndef _WIN32
-static void font_stat_mtime(const struct stat *st, int64_t *out_sec, int64_t *out_nsec) {
-#  ifdef __APPLE__
-    *out_sec = (int64_t)st->st_mtimespec.tv_sec;
-    *out_nsec = (int64_t)st->st_mtimespec.tv_nsec;
-#  else
-    *out_sec = (int64_t)st->st_mtim.tv_sec;
-    *out_nsec = (int64_t)st->st_mtim.tv_nsec;
-#  endif
-}
-
-static wui_tk_status font_read_fd_exact(int fd, size_t sz, uint8_t **out_buf) {
-    *out_buf = NULL;
-    uint8_t *buf = (uint8_t *)malloc(sz);
-    if (!buf) {
-        return WUI_TK_ERR_OUT_OF_MEMORY;
-    }
-    size_t total = 0u;
-    while (total < sz) {
-        ssize_t n = read(fd, buf + total, sz - total);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            free(buf);
-            return WUI_TK_ERR_IO;
-        }
-        if (n == 0) {
-            free(buf);
-            return WUI_TK_ERR_IO;
-        }
-        total += (size_t)n;
-    }
-    *out_buf = buf;
-    return WUI_TK_OK;
-}
-
 static wui_tk_status font_read_fd_bounded(int fd, uint8_t **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0u;
@@ -936,9 +898,9 @@ static wui_tk_status font_read_fd_bounded(int fd, uint8_t **out_buf, size_t *out
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_font_blob_open_file(const char *cpath, wui_tk_font_blob **out_blob) {
+wui_tk_status wui_tk_font_blob_open_file(const char *cpath, bool allow_stream, wui_tk_font_blob **out_blob) {
     *out_blob = NULL;
-    int open_flags = O_RDONLY;
+    int open_flags = O_RDONLY | (allow_stream ? 0 : O_NONBLOCK);
 #  ifdef O_CLOEXEC
     open_flags |= O_CLOEXEC;
 #  endif
@@ -948,7 +910,7 @@ wui_tk_status wui_tk_font_blob_open_file(const char *cpath, wui_tk_font_blob **o
     }
 
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    if (fstat(fd, &st) != 0 || (!allow_stream && !S_ISREG(st.st_mode))) {
         close(fd);
         return WUI_TK_ERR_IO;
     }
@@ -965,39 +927,21 @@ wui_tk_status wui_tk_font_blob_open_file(const char *cpath, wui_tk_font_blob **o
             free(b);
             return WUI_TK_ERR_IO;
         }
-        size_t sz = (size_t)st.st_size;
-        char *path_copy = font_dup_cstr(cpath);
-        if (!path_copy) {
+        b->path = font_dup_cstr(cpath);
+        if (!b->path) {
             close(fd);
             free(b);
             return WUI_TK_ERR_OUT_OF_MEMORY;
         }
-
-        void *map = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (map != MAP_FAILED) {
-            close(fd);
-            b->kind = WUI_TK_FONT_BLOB_MMAP;
-            b->bytes = (const uint8_t *)map;
-            b->len = sz;
-        } else {
-            uint8_t *heap_buf = NULL;
-            wui_tk_status rst = font_read_fd_exact(fd, sz, &heap_buf);
-            close(fd);
-            if (rst != WUI_TK_OK) {
-                free(path_copy);
-                free(b);
-                return rst;
-            }
-            b->kind = WUI_TK_FONT_BLOB_HEAP;
-            b->bytes = heap_buf;
-            b->len = sz;
+        wui_tk_status status = wui_tk_font_mapping_acquire(fd, &st, b);
+        close(fd);
+        if (status != WUI_TK_OK) {
+            free(b->path);
+            free(b);
+            return status;
         }
         b->refcount = 1u;
         b->has_file_id = true;
-        b->path = path_copy;
-        b->dev = (uint64_t)st.st_dev;
-        b->ino = (uint64_t)st.st_ino;
-        font_stat_mtime(&st, &b->mtime_sec, &b->mtime_nsec);
         *out_blob = b;
         return WUI_TK_OK;
     }
@@ -1092,7 +1036,7 @@ static wui_tk_status font_read_handle_bounded(HANDLE hfile, uint8_t **out_buf, s
     return WUI_TK_OK;
 }
 
-wui_tk_status wui_tk_font_blob_open_file(const char *cpath, wui_tk_font_blob **out_blob) {
+wui_tk_status wui_tk_font_blob_open_file(const char *cpath, bool allow_stream, wui_tk_font_blob **out_blob) {
     *out_blob = NULL;
     int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cpath, -1, NULL, 0);
     if (wlen <= 0) {
@@ -1174,6 +1118,11 @@ wui_tk_status wui_tk_font_blob_open_file(const char *cpath, wui_tk_font_blob **o
         return WUI_TK_OK;
     }
 
+    if (!allow_stream) {
+        CloseHandle(hfile);
+        free(b);
+        return WUI_TK_ERR_IO;
+    }
     uint8_t *heap_buf = NULL;
     size_t got = 0u;
     wui_tk_status rst = font_read_handle_bounded(hfile, &heap_buf, &got);
@@ -1200,18 +1149,10 @@ static wui_tk_status font_acquire_file_blob_locked(
     }
 
 #ifndef _WIN32
-    /* Check stat identity first to avoid an extra open()/mmap() when already mapped. */
     struct stat st;
-    if (stat(cpath, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-        (uint64_t)st.st_size <= (uint64_t)WUI_TK_FONT_MAX_FILE_BYTES) {
-        int64_t mt_sec = 0;
-        int64_t mt_nsec = 0;
-        font_stat_mtime(&st, &mt_sec, &mt_nsec);
+    if (stat(cpath, &st) == 0) {
         for (wui_tk_font_blob *cur = sys->blobs_head; cur; cur = cur->next) {
-            if (cur->has_file_id && cur->len == (size_t)st.st_size &&
-                cur->dev == (uint64_t)st.st_dev && cur->ino == (uint64_t)st.st_ino &&
-                cur->mtime_sec == mt_sec && cur->mtime_nsec == mt_nsec &&
-                cur->path && strcmp(cur->path, cpath) == 0) {
+            if (wui_tk_font_mapping_matches(cur, &st) && strcmp(cur->path, cpath) == 0) {
                 cur->refcount++;
                 *out_blob = cur;
                 return WUI_TK_OK;
@@ -1221,7 +1162,7 @@ static wui_tk_status font_acquire_file_blob_locked(
 #endif
 
     wui_tk_font_blob *fresh = NULL;
-    wui_tk_status st_open = wui_tk_font_blob_open_file(cpath, &fresh);
+    wui_tk_status st_open = wui_tk_font_blob_open_file(cpath, true, &fresh);
     if (st_open != WUI_TK_OK) {
         return st_open;
     }

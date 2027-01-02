@@ -18,6 +18,10 @@ font_sources = files(
     'text_api.c',
 )
 
+if system != 'windows'
+    font_sources += files('file/posix.c')
+endif
+
 if font_backend == 'coretext'
     font_sources += files('backend_coretext.m', 'backends/coretext.m', 'backends/coretext/fit.c')
 else

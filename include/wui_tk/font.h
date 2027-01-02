@@ -241,10 +241,11 @@ WUI_TK_EXPORT void wui_tk_font_done_family_list(wui_tk_font_family_list *list);
 /* Registers the OpenType or TrueType file at UTF-8 path for scene text of args->role in
  * session until wui_tk_font_done_session(session). NULL args applies the defaults of a
  * zero-initialized wui_tk_font_attach_args. Without WUI_TK_FONT_ATTACH_MERGE, the face
- * replaces every face previously attached to the role in session. The file's families also
- * become available to the settings family list of session where the platform resolver
- * supports single-file registration (Fontconfig and Core Text). Call from the main thread
- * between frames.
+ * replaces every face previously attached to the role in session. On Linux, the attached
+ * scene face retains its bytes if the file changes. Attach the file again to load a new
+ * version. If the platform resolver supports single-file registration (Fontconfig
+ * or Core Text), the session also lists the file's families in the font settings.
+ * Call from the main thread between frames.
  * Errors: WUI_TK_ERR_INVALID_ARG when session is NULL, path is NULL or empty, or args fails
  * validation (role out of range, negative face_index, unknown flags, or exclude ranges
  * without an array); WUI_TK_ERR_IO when the file cannot be read; WUI_TK_ERR_VALIDATION when

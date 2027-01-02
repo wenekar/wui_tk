@@ -109,16 +109,15 @@ typedef struct wui_tk_font_blob {
     uint32_t file_index_lo;
     uint64_t write_time;
 #else
-    uint64_t dev;
-    uint64_t ino;
-    int64_t mtime_sec;
-    int64_t mtime_nsec;
+    struct wui_tk_font_mapping *mapping;
 #endif
     struct wui_tk_font_blob *next;
 } wui_tk_font_blob;
 
-/* Opens immutable font bytes from a UTF-8 path. The caller owns the blob. */
-wui_tk_status wui_tk_font_blob_open_file(const char *path, wui_tk_font_blob **out);
+/* Opens a UTF-8 path, reading nonregular files only if allow_stream is true.
+ * Returns WUI_TK_ERR_IO for unusable files and WUI_TK_ERR_OUT_OF_MEMORY on allocation
+ * failure. The caller owns *out on success. On failure *out is NULL. */
+wui_tk_status wui_tk_font_blob_open_file(const char *path, bool allow_stream, wui_tk_font_blob **out);
 /* Releases the sole remaining reference to a private font blob. */
 void wui_tk_font_blob_free_storage(wui_tk_font_blob *blob);
 

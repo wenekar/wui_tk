@@ -23,12 +23,12 @@
 #define WUI_TK_FT_FALLBACK_PAGES (WUI_TK_UNICODE_LIMIT >> 8)
 #define WUI_TK_FT_TLS_SLOTS 4
 
-struct wui_tk_ft_font_blob;
+struct wui_tk_font_blob;
 
 typedef struct wui_tk_ft_face_slot {
     FT_Face styles[WUI_TK_FONT_VARIANT_COUNT];
     hb_font_t *hb[WUI_TK_FONT_VARIANT_COUNT];
-    struct wui_tk_ft_font_blob *blobs[WUI_TK_FONT_VARIANT_COUNT];
+    struct wui_tk_font_blob *blobs[WUI_TK_FONT_VARIANT_COUNT];
     char *path;
     uint64_t last_used;
     /* Pixel size of the faces of this slot. Zero means not sized yet. */
@@ -333,10 +333,9 @@ typedef struct wui_tk_font_face_query {
 
 hb_unicode_funcs_t *wui_tk_ft_hb_ufuncs(void);
 /* Opens face index of the font file at path for the thread of ts. Release the face with
- * FT_Done_Face() before its data with wui_tk_ft_blob_release(). */
+ * FT_Done_Face() before its data with wui_tk_font_blob_free_storage(). */
 bool wui_tk_ft_new_face_cached(wui_tk_ft_tls_slot *ts, const char *path, int index,
-                               FT_Face *out_face, struct wui_tk_ft_font_blob **out_blob);
-void wui_tk_ft_blob_release(struct wui_tk_ft_font_blob *blob);
+                               FT_Face *out_face, struct wui_tk_font_blob **out_blob);
 bool wui_tk_ft_fallback_coverage_exempt(uint32_t cp);
 bool wui_tk_ft_fallback_ready(const struct wui_tk_ft_session *ft);
 bool wui_tk_ft_fallback_init(wui_tk_font_session *session, struct wui_tk_ft_session *ft,

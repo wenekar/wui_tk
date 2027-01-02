@@ -71,6 +71,20 @@ macOS rounds the heights of letters at some sizes but does not align their cross
 
 `wui_tk_gpu_set_font_session(ctx, fonts)` attaches a borrowed font session to a GPU context and enables shaping of pixel-space text operations (`WUI_TK_OP_TEXT_RUN` and `WUI_TK_OP_GRID_TEXT`) during `wui_tk_gpu_target_present()`, `wui_tk_gpu_target_capture()`, `wui_tk_gpu_render_offscreen()`, and `wui_tk_gpu_render_offscreen_at()`. Passing `NULL` for `fonts` detaches the session. The caller keeps `fonts` alive while it remains attached to `ctx`. The function ignores a `NULL` context.
 
+### Font file lifetime
+
+On Linux, each open face retains the font bytes it loaded. Replacing, overwriting, or truncating the file leaves that face usable for new text. To load an updated scene face, call `wui_tk_font_attach_file()` again without `WUI_TK_FONT_ATTACH_MERGE`. An unreadable replacement returns `WUI_TK_ERR_IO` and preserves the attached face. A cell face that opens later reads the file available at that time.
+
+Scene text and cell grids share a read-only snapshot of each live file version across sessions and workers. The toolkit compares device, inode, length, modification time, and change time. It rejects a short read or a detected change during the copy. To publish a complete update, write a new file and rename it over the old path.
+
+| Linux font source | Storage |
+|---|---|
+| Regular file smaller than 2 MiB | A copy in memory |
+| Regular file from 2 MiB through 256 MiB | A private, unnamed file in `$XDG_CACHE_HOME` or the default `$HOME/.cache`. If the toolkit cannot create the copy there, it uses memory. |
+| Buffer passed to `wui_tk_font_attach_memory()` | The caller owns the bytes and must keep them unchanged until the session closes. |
+
+The first open reads the full file, even for a single glyph. The toolkit releases the snapshot when the last face using it closes. An unnamed file occupies temporary storage for the entire copy and has no directory entry. On disk, Linux can reclaim clean pages outside the active set. On `tmpfs`, the entire copy consumes RAM or swap.
+
 ### Role-based font system
 
 Each `wui_tk_font_session` lazily owns at most one role-based font system for rendering scene text (`WUI_TK_OP_TEXT_RUN`). `wui_tk_font_attach_file()`, `wui_tk_font_attach_memory()`, and `wui_tk_font_begin_frame()` (called by `wui_tk_app_run()` and by the YASL host before each UI frame) create the session's role-based font system on first use, with system fallback enabled for the regular (weight 400), bold (700), monospace (400), and bold monospace (700) roles. Creation does not start a background system-font scan automatically; fallback glyphs resolve lazily on the calling thread on first miss, avoiding platform font-resolver startup and extra thread memory when attached fonts cover all rendered glyphs. There is no public opt-in scan function in `include/wui_tk/font.h`: system-font discovery is internal-only (`src/font/internal/font_system.h`), and applications cannot start it. When an internal scan finishes, the scan worker calls the wake function registered for that session, and the next `wui_tk_font_begin_frame()` call discards cached fallback placeholders and applies the current device pixel ratio.
@@ -81,7 +95,7 @@ A role without attached faces takes its line metrics (ascender, descender, and c
 
 | Component | Steady-state behavior |
 |---|---|
-| Memory-mapped font files | `wui_tk_font_attach_file()` and system fallback lookups map regular font files read-only via `mmap()` on POSIX or `MapViewOfFile()` on Windows, falling back to a bounded heap read for non-regular files or failed mappings; mapped blobs deduplicate by file identity and share reference-counted backend face handles |
+| Font files | Regular files use [read-only snapshots on Linux](#font-file-lifetime), `MapViewOfFile()` on Windows, and `mmap()` on other POSIX systems. Roles that use the same file and face index share a backend face within the session. |
 | Glyph atlas | `wui_tk_atlas_init()` allocates a `512x512` R8 coverage atlas (growing up to `4096x4096`) and defers allocating the RGBA8 plane until a color or subpixel glyph requires it; atlas growth rescales cached glyph UVs in place and increments the role system epoch, and per-plane dirty rectangles drive sub-region GPU uploads. Measurement never packs glyphs: it calibrates a new size's cap metrics from an `H` rasterized into scratch memory, so measuring new families and sizes never consumes atlas space; shaping for drawing packs glyphs ([Full glyph atlas](#full-glyph-atlas)) |
 | Per-session Fontconfig (`src/font/fc_dl.c`, `backends/freetype/face.c`, `backend_ft.c`) | On FreeType builds, `src/font/fc_dl.c` manages a single process-level reference-counted `dlopen()` handle for `libfontconfig.so.1` (`libfontconfig.1.dylib` on macOS) while each session loads an isolated `FcConfig *` via `FcInitLoadConfigAndFonts()` and destroys it via `FcConfigDestroy()`; `backend_ft.c` acquires `FcConfig *` transiently for family, fallback, and OS-preference queries (batching multi-family CSS lists); the background system-font scan is internal-only and does not expose a public opt-in function, and `wui_tk_fc_release_ref()` calls `FcFini()` and `dlclose()` (plus `malloc_trim(0)` on glibc) when the last Fontconfig reference across all sessions drops to zero |
 | Word-shaping cache | A lazily allocated `20.4 KiB` (20,848-byte) two-way set-associative cache per role font system, gated by a two-hit admission filter and invalidated on `shape_epoch` changes, caches shaped short words, keyed by role or family chain, so repeated UI labels bypass HarfBuzz shaping |

@@ -8,7 +8,7 @@
 |---|---|---|---|
 | `base` | `version.h`, `types.h`, `str.h`, `color.h`, `geom.h`, `arena.h`, `handle.h`, `damage.h`, `png.h`, `unicode.h`, `platform.h`, `file_dialog.h`, `input.h` | — | Slices, sRGB math, arenas, generational handles, damage tracking, PNG encoding, UTF-8 and UAX #29, built-in JSON, input queues, keybindings, and native file dialogs |
 | `scene` | `palette.h`, `anim.h`, `scene.h` | `base` | Theme palettes, easing, analytical Gaussian shadows, retained slices, and 64-byte GPU primitive instances |
-| `font` | `font.h`, `cell_font.h`, `icons.h` | `scene`, `base` | Per-session shaping, cell-font metrics, `5x7` fallback bitmaps, glyph atlases, and memory-mapped font files |
+| `font` | `font.h`, `cell_font.h`, `icons.h` | `scene`, `base` | Per-session shaping, cell-font metrics, `5x7` fallback bitmaps, glyph atlases, and [font file storage](font-api.md#font-file-lifetime) |
 | `render` | `gpu.h`, `render.h`, `grid.h` | `font`, `scene`, `base` | Vulkan 1.3 and Metal GPU compositors, SIMD CPU rasterizers, and cell-grid damage planners |
 | `ui` | `ui.h`, `css.h`, `look.h`, `view.h`, `custom.h`, `dpi.h`, `widget_text.h`, `widgets.h`, `accessibility.h`, `chrome.h`, `audit.h`, `script.h` | `font`, `scene`, `base` | Retained widgets, CSS stylesheets, theme catalogs with JSON export, accessibility trees, window chrome detection, UI audits, and input replay scripts |
 | `host` | `host_spi.h` | `ui`, `render`, `font`, `scene`, `base` | Host adapter operations table (`wui_tk_app_window_ops`), shared frame pacer (`wui_tk_host_common`), and Metal presentation observer bridge |
@@ -18,7 +18,7 @@
 
 Include `wui_tk/wui_tk.h` for the umbrella C header covering `base`, `scene`, `ui`, and (when built) `font` and `render`. Include `wui_tk/cxx.hpp` for the optional C++20 header facade, which wraps `cxx/base.hpp`, `cxx/scene.hpp`, `cxx/render.hpp`, `cxx/ui.hpp`, and (when `host_sdl3` is enabled) `cxx/sdl3.hpp`.
 
-The `font` module isolates state per `wui_tk_font_session`, runs FreeType, HarfBuzz, or Core Text shaping, caches monospace subpixel phases, interns cell graphemes, and manages `512x512` R8 and lazy RGBA8 glyph atlases over read-only memory-mapped font files. The `base` JSON writer implements RFC 8259 without external dependencies.
+The `font` module isolates state per `wui_tk_font_session`, runs FreeType, HarfBuzz, or Core Text shaping, caches monospace subpixel phases, interns cell graphemes, and manages `512x512` R8 and lazy RGBA8 glyph atlases. On Linux, scene and cell faces share read-only snapshots of open font files. The `base` JSON writer implements RFC 8259 without external dependencies.
 
 ## Memory, handle, and GPU lifetime guarantees
 

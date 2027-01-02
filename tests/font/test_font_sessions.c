@@ -1,7 +1,15 @@
 /* Multi-session isolation, TLS eviction, concurrency, and NULL-session degradation tests
  * exercising the public wui_tk_font_session API end-to-end. */
 
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "../common/proc_maps.h"
+#ifdef __linux__
+#  include "fixture_font.h"
+#  include <unistd.h>
+#endif
 #include "font_test_helpers.h"
 #include "wui_tk/audit.h"
 #include "wui_tk/cell_font.h"
@@ -291,6 +299,62 @@ static void test_cell_lcd_mode_change(void) {
         wui_tk_font_done_session(s);
     }
     assert(memcmp(pixels[0], pixels[1], sizeof pixels[0]) == 0);
+}
+#endif
+
+#ifdef __linux__
+static void test_truncated_font_file(off_t padded_size) {
+    char path[] = "./wui-font-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    uint8_t data[FIXTURE_FONT_MAX_BYTES];
+    size_t len = fixture_font_build("Wui Snapshot", data, sizeof data);
+    assert(len && write(fd, data, len) == (ssize_t)len);
+    if (padded_size) {
+        assert(ftruncate(fd, padded_size) == 0);
+    }
+
+    wui_tk_font_session *live, *control;
+    assert(wui_tk_font_new_session(&live) == WUI_TK_OK);
+    assert(wui_tk_font_new_session(&control) == WUI_TK_OK);
+    const wui_tk_font_settings settings = { .cell_family = path, .cell_size_pt = 12 };
+    assert(wui_tk_font_set_settings(live, &settings) == WUI_TK_OK);
+    assert(wui_tk_font_set_settings(control, &settings) == WUI_TK_OK);
+    assert(wui_tk_font_attach_file(live, path, NULL) == WUI_TK_OK);
+    assert(wui_tk_font_attach_file(control, path, NULL) == WUI_TK_OK);
+
+    const wui_tk_font_text_style style = { .size_px = 20 };
+    wui_tk_font_text_extent expected, actual;
+    assert(wui_tk_font_measure_text_px(control, &style, WUI_TK_LIT("Hello"), 0, &expected) == WUI_TK_OK);
+    assert(expected.width_px > 0);
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    enum { W = 128, H = 48 };
+    uint32_t before[W * H], after[W * H];
+    wui_tk_grid_cell_metrics m;
+    assert(wui_tk_grid_get_cell_metrics(control, (wui_tk_grid_font){0}, &m) == WUI_TK_OK);
+    render_session_text_sample(control, &m, before, W, H);
+    bool ink = false;
+    for (size_t i = 0; i < W * H; i++) {
+        ink |= before[i] != 0xFF101820u;
+    }
+    assert(ink);
+    assert(wui_tk_grid_get_cell_metrics(live, (wui_tk_grid_font){0}, &m) == WUI_TK_OK);
+#endif
+    wui_tk_font_done_session(control);
+
+    /* Only the control session has shaped and rasterized the sample. The other
+     * session must still read its open faces after the original file shrinks. */
+    assert(ftruncate(fd, 0) == 0);
+    assert(close(fd) == 0);
+    assert(wui_tk_font_attach_file(live, path, NULL) == WUI_TK_ERR_IO);
+    assert(unlink(path) == 0);
+    assert(wui_tk_font_measure_text_px(live, &style, WUI_TK_LIT("Hello"), 0, &actual) == WUI_TK_OK);
+    assert(actual.width_px == expected.width_px);
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    render_session_text_sample(live, &m, after, W, H);
+    assert(memcmp(before, after, sizeof before) == 0);
+#endif
+    wui_tk_font_done_session(live);
 }
 #endif
 
@@ -695,6 +759,10 @@ int main(void) {
     test_grapheme_table_isolation();
 #ifdef WUI_TK_ENABLE_CPU_RENDER
     test_cell_lcd_mode_change();
+#endif
+#ifdef __linux__
+    test_truncated_font_file(0);
+    test_truncated_font_file(4 * 1024 * 1024);
 #endif
     test_six_session_tls_eviction();
 #if defined(WUI_TK_ENABLE_CELL_GRID) && defined(WUI_TK_ENABLE_CPU_RENDER)

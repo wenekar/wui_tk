@@ -320,6 +320,9 @@ set(WUI_TK_FONT_SOURCES
     src/font/hinting.c
     src/font/text_api.c
 )
+if(NOT WIN32)
+    list(APPEND WUI_TK_FONT_SOURCES src/font/file/posix.c)
+endif()
 set(WUI_TK_FONT_DEPS Threads::Threads ${WUI_TK_MATH_LIB})
 set(WUI_TK_FONT_DEFINES "")
 

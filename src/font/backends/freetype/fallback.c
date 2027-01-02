@@ -856,7 +856,7 @@ fail:
         uint32_t index = 0u;
         bool is_emoji = false;
         FT_Face face = NULL;
-        struct wui_tk_ft_font_blob *blob = NULL;
+        struct wui_tk_font_blob *blob = NULL;
         wui_tk_font_mutex_lock(&sys->mutex);
         bool found = wui_tk_font_dw_fallback_face(sys, (size_t)(i - 1), path, sizeof(path),
                                                   &index, &is_emoji);
@@ -870,7 +870,7 @@ fail:
         ok = intern_path(&b, path, &path_offs[i]) &&
              collect_face_charset(&b, face, &slice_offs[i], &cands[i].n_leaves);
         FT_Done_Face(face);
-        wui_tk_ft_blob_release(blob);
+        wui_tk_font_blob_free_storage(blob);
     }
     ok = ok && publish_candidates(ft, &b, cands, slice_offs, path_offs, total);
     free(slice_offs);
