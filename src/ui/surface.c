@@ -895,7 +895,8 @@ void wui_tk_surface_forget(wui_tk_surface *surface, wui_tk_widget *subtree) {
         &surface->impl.hovered, &surface->impl.modal,
         &surface->impl.default_focus,
         &surface->impl.context_target,
-        &surface->impl.last_press_widget
+        &surface->impl.last_press_widget,
+        &surface->impl.reveal
     };
     for (size_t i = 0u; i < sizeof(refs) / sizeof(refs[0]); i++) {
         if (*refs[i] && wui_tk_widget_is_ancestor(subtree, *refs[i])) {

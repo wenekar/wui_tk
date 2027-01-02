@@ -432,6 +432,45 @@ static void focus_change_in_focus_out_test(void) {
     wui_tk_surface_destroy(&context);
 }
 
+static bool reveal_on_focus_out(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    (void)widget;
+    if (event->kind == WUI_TK_EVENT_FOCUS_OUT) {
+        (void)wui_tk_widget_scroll_into_view((wui_tk_widget *)userdata);
+    }
+    return false;
+}
+
+/* A request to scroll a widget into view waits for the next layout. Destroying the widget before
+ * that layout has to drop the request, even when a focus handler makes it during the removal. */
+static void destroy_drops_pending_reveal_test(void) {
+    focus_probe a = {0}, b = {0};
+    wui_tk_widget root = {0}, panel = {0}, wa = {0}, wb = {0};
+    wui_tk_widget_init(&root, NULL, NULL);
+    wui_tk_widget_init(&panel, NULL, NULL);
+    wui_tk_widget_init(&wa, &OPS, &a);
+    wui_tk_widget_init(&wb, &OPS, &b);
+    assert(wui_tk_widget_add_child(&root, &panel));
+    assert(wui_tk_widget_add_child(&panel, &wa));
+    assert(wui_tk_widget_add_child(&panel, &wb));
+
+    wui_tk_surface context = {0};
+    assert(wui_tk_surface_set_root(&context, &root));
+    wui_tk_surface_resize(&context, wui_tk_vec2i_make(200, 100));
+    wui_tk_surface_prepare(&context);
+    wui_tk_surface_focus(&context, &wa);
+    wui_tk_surface_prepare(&context);
+
+    wui_tk_widget_invalidate_flags(&panel, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    wui_tk_widget_set_event_handler(&wa, reveal_on_focus_out, &wb);
+    wui_tk_widget_destroy(&panel);
+    assert(a.focus_out == 1);
+    assert(!context.impl.reveal);
+    wui_tk_surface_prepare(&context);
+
+    wui_tk_widget_destroy(&root);
+    wui_tk_surface_destroy(&context);
+}
+
 static void set_root_in_detach_focus_out_test(void) {
     focus_probe leaf_probe = {0};
     wui_tk_widget root_a = {0}, root_b = {0}, root_x = {0}, leaf = {0};
@@ -569,6 +608,7 @@ int main(void) {
     remove_captured_clears_capture_test();
     set_root_replaces_live_root_test();
     focus_change_in_focus_out_test();
+    destroy_drops_pending_reveal_test();
     set_root_in_detach_focus_out_test();
     invalid_targets_rejected_test();
     wui_tk_ui_shutdown();
