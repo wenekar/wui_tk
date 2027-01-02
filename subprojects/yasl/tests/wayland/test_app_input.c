@@ -125,8 +125,34 @@ static void test_fifo_and_destroy(void)
     assert(YASL_EVENT_KEY != YASL_EVENT_TEXT);
 }
 
+static void test_pending_focus_on_destroy(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc && mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *surface = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "pending focus", .width = 320, .height = 240, .type = YASL_SURFACE_CPU,
+    });
+    assert(surface && mc_wait_seat(mc, 0, MC_SEAT_HAS_KEYBOARD, MC_DEFAULT_TIMEOUT_MS, NULL));
+    struct yasl_native native = {0};
+    assert(yasl_surface_get_native(surface, &native) == 0);
+    assert(mc_send_keyboard_keymap_rmlvo(mc, 0, NULL, NULL, "us", NULL, NULL));
+    assert(mc_send_keyboard_enter(mc, 0, mc_next_serial(mc), mc_surface_id(surface), NULL, 0));
+
+    /* A GPU driver can read focus events while waiting on its own Wayland
+     * queue. The default queue still references the window when it closes. */
+    struct wl_event_queue *queue = wl_display_create_queue(native.wl_display);
+    assert(queue && wl_display_roundtrip_queue(native.wl_display, queue) >= 0);
+    wl_event_queue_destroy(queue);
+    assert(yasl_surface_destroy(surface) == 0);
+    yasl_event event;
+    assert(yasl_wait_event(&event, 0) == 0);
+    assert(yasl_shutdown() == 0);
+    mc_stop(mc);
+}
+
 int main(void)
 {
     test_fifo_and_destroy();
+    test_pending_focus_on_destroy();
     return 0;
 }

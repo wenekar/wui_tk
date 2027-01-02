@@ -392,6 +392,11 @@ void wayland_surface_destroy(struct yasl_surface *s)
     struct wayland_display *c = w->conn;
     for (struct wayland_surface *o = c ? c->surfaces : NULL; o; o = o->conn_next)
         assert(o->parent != w && "destroy a popup before its parent");
+    /* A graphics driver can queue input on the default queue while reading
+     * its own events. Let Wayland release each event's surface reference
+     * before destroying the proxy. A prepared read has an empty queue. */
+    if (c && c->wl && w->surface && !c->lost && !c->reading)
+        (void)wl_display_dispatch_pending(c->wl);
     surface_release_native(w);
     input_queue_clear(&w->input);
     free(w->ime_preedit); free(w->ime_commit); free(w->ime_shown); free(w->title);
