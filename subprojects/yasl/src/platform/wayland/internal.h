@@ -255,6 +255,9 @@ struct seat {
     int32_t repeat_rate, repeat_delay;
     uint32_t repeat_key;
     uint32_t input_serial;
+    /* Serial of the last key press, or of the press that began the current or last implicit
+     * grab. Compositors accept no other serial for a popup grab. */
+    uint32_t grab_serial;
     /* Text ownership of the last press of each key, reported on its release. */
     enum yasl_key_text key_text_input[KEY_CNT];
     uint32_t key_consumed_mods[KEY_CNT];
@@ -719,6 +722,9 @@ void seat_bind(struct wayland_display *c, struct wl_registry *registry,
 bool seat_remove(struct wayland_display *c, uint32_t name);
 void seat_destroy(struct seat *s);
 void seat_note_input(struct seat *s, uint32_t serial);
+/* Records serial for popup grabs unless another button or contact already holds the implicit
+ * grab. Call before registering the press. */
+void seat_note_press(struct seat *s, uint32_t serial);
 uint64_t seat_time_ms_to_ns(struct seat *s, uint32_t time_ms);
 uint64_t seat_time_us_to_ns(struct seat *s, uint64_t time_us);
 uint32_t seat_held_press_serial(const struct seat *s);

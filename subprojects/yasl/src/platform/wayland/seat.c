@@ -79,6 +79,11 @@ static bool seat_has_held_press(const struct seat *s)
     return false;
 }
 
+void seat_note_press(struct seat *s, uint32_t serial)
+{
+    if (!seat_has_held_press(s)) s->grab_serial = serial;
+}
+
 uint32_t seat_held_press_serial(const struct seat *s)
 {
     return seat_has_held_press(s) ? s->press_serial : 0;

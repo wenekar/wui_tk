@@ -430,7 +430,9 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
         keyboard_dispatch_key(s, w, key, YASL_KEY_RELEASE, time_ns);
         return;
     }
-    if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !s->xkb_keymap) return;
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    s->grab_serial = serial;
+    if (!s->xkb_keymap) return;
     bool repeatable = xkb_keymap_key_repeats(s->xkb_keymap, key + XKB_EVDEV_OFFSET);
     if (repeatable) keyboard_repeat_stop(s);
     if (keyboard_dispatch_key(s, w, key, YASL_KEY_PRESS, time_ns) && repeatable) {

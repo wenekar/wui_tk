@@ -158,7 +158,10 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
     if (unlikely(b < 0)) return;
     seat_note_input(s, serial);
     bool release = (state == WL_POINTER_BUTTON_STATE_RELEASED);
-    if (!release) { s->press_serial = serial; s->press_surface = w; }
+    if (!release) {
+        seat_note_press(s, serial);
+        s->press_serial = serial; s->press_surface = w;
+    }
     struct pending_press ev = {
         .surface = w, .pos = s->pointer_pos, .precise = s->pointer_precise,
         .time_ns = s->event_time_ns, .button = b, .release = release,

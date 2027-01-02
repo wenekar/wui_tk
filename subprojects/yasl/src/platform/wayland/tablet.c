@@ -136,6 +136,7 @@ static void tablet_tool_down(void *data, struct zwp_tablet_tool_v2 *tool, uint32
     struct wayland_surface *w = s->tablet_focus;
     if (!w) return;
     seat_note_input(s, serial);
+    seat_note_press(s, serial);
     s->press_serial = serial; s->press_surface = w;
     tool_queue_press(s, w, 0, false);
     t->in_contact = true;

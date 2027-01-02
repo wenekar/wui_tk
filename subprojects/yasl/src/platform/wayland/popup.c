@@ -144,7 +144,9 @@ struct yasl_surface *wayland_surface_create_popup(struct yasl_surface *parent_s,
         return NULL;
     }
     if (c->lost) { errno = ENOTCONN; return NULL; }
-    if (!seat || !seat->input_serial) { errno = ESTALE; return NULL; }
+    /* Without a press, the serial of the keyboard focus satisfies compositors that do not check. */
+    uint32_t serial = !seat ? 0 : seat->grab_serial ? seat->grab_serial : seat->input_serial;
+    if (!serial) { errno = ESTALE; return NULL; }
 
     struct wayland_surface *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
@@ -178,7 +180,7 @@ struct yasl_surface *wayland_surface_create_popup(struct yasl_surface *parent_s,
     if (!w->popup) goto err;
     xdg_popup_add_listener(w->popup, &popup_listener, w);
     popup_set_geometry(w);
-    xdg_popup_grab(w->popup, seat->proxy, seat->input_serial);
+    xdg_popup_grab(w->popup, seat->proxy, serial);
     w->want_draw = true;
     wl_surface_commit(w->surface);
     return &w->base;

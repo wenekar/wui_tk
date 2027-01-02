@@ -43,6 +43,7 @@ static void touch_down(void *data, struct wl_touch *touch, uint32_t serial, uint
             p = &s->touch_points[i];
     if (!p) return;
     seat_note_input(s, serial);
+    seat_note_press(s, serial);
     s->press_serial = serial;
     s->press_surface = w;
     *p = (struct touch_point){

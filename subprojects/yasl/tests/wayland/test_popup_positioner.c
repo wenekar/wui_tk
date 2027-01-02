@@ -45,6 +45,45 @@ static void trigger_pointer_press(struct mc *mc, yasl_surface *surface, uint32_t
     sync_and_drain(surface, NULL, NULL, NULL, NULL);
 }
 
+/* A popup opened after the button release, or after the compositor moved the keyboard focus, still
+ * has to name the press. Mutter and Weston dismiss a popup that grabs with any other serial. */
+static void test_popup_grabs_with_press_serial(void)
+{
+    struct mc *mc = mc_start(NULL);
+    assert(mc != NULL);
+    assert(mc_init_yasl(mc, NULL) == 0);
+    yasl_surface *parent = yasl_surface_create(&(struct yasl_surface_options){
+        .title = "popup-grab", .width = 400, .height = 300, .type = YASL_SURFACE_CPU});
+    assert(parent != NULL);
+    assert(mc_wait_toplevel(mc, 0, 0, NULL));
+    sync_and_drain(parent, NULL, NULL, NULL, NULL);
+
+    trigger_pointer_press(mc, parent, 777);
+    assert(mc_send_pointer_button(mc, 0, 778, 110, BTN_RIGHT, WL_POINTER_BUTTON_STATE_PRESSED));
+    assert(mc_send_pointer_frame(mc, 0));
+    sync_and_drain(parent, NULL, NULL, NULL, NULL);
+    assert(mc_send_pointer_button(mc, 0, 779, 120, BTN_RIGHT, WL_POINTER_BUTTON_STATE_RELEASED));
+    assert(mc_send_pointer_button(mc, 0, 780, 120, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED));
+    assert(mc_send_pointer_frame(mc, 0));
+    assert(mc_send_keyboard_enter(mc, 0, 781, mc_surface_id(parent), NULL, 0));
+    sync_and_drain(parent, NULL, NULL, NULL, NULL);
+
+    const struct yasl_popup_options opts = {.width = 64, .height = 48, .x = 10, .y = 10};
+    yasl_surface *popup = yasl_popup_create(parent, &opts);
+    assert(popup != NULL);
+    mc_display_flush(popup);
+    struct mc_surface_info info = {0};
+    assert(mc_wait_popup(mc, 0, 0, &info));
+    sync_and_drain(popup, NULL, NULL, NULL, NULL);
+    assert(mc_get_surface(mc, mc_surface_id(popup), &info));
+    assert(info.grab_serial == 777);
+
+    yasl_surface_destroy(popup);
+    yasl_surface_destroy(parent);
+    yasl_shutdown();
+    mc_stop(mc);
+}
+
 static void test_popup_positioner_and_validation(void)
 {
     struct mc *mc = mc_start(NULL);
@@ -431,6 +470,7 @@ static void test_popup_reposition_coalescing_scaling_and_done(void)
 
 int main(void)
 {
+    test_popup_grabs_with_press_serial();
     test_popup_positioner_and_validation();
     test_popup_reposition_coalescing_scaling_and_done();
     return 0;
