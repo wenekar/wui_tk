@@ -40,7 +40,9 @@ static void *vk_dlopen(const char **out_soname) {
         *out_soname = NULL;
     }
 #ifdef _WIN32
-    return (void *)LoadLibraryA("vulkan-1.dll");
+    /* The default search also covers the current directory, which can hold a planted DLL. YASL
+     * looks for the loader in the same place. */
+    return (void *)LoadLibraryExW(L"vulkan-1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 #else
     int flags = RTLD_LAZY | RTLD_LOCAL;
 #if defined(WUI_TK_VK_ASAN_ACTIVE) && defined(RTLD_NODELETE)

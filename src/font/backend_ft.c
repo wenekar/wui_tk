@@ -179,7 +179,7 @@ static void *dw_collection(wui_tk_ft_state *st) {
         return st->dw_collection;
     }
     st->dw_tried = true;
-    st->dw_dll = LoadLibraryW(L"dwrite.dll");
+    st->dw_dll = LoadLibraryExW(L"dwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!st->dw_dll) {
         return NULL;
     }
