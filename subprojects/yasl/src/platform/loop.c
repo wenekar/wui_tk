@@ -919,7 +919,17 @@ static int step(struct yasl_loop *l, int timeout_ms)
     }
     /* The driver's check closes what prepare opened, whatever the wait
      * returned. */
-    if (d) d->check(d->ud);
+    if (d) {
+#ifdef _WIN32
+        /* DispatchMessage can enter a move or resize loop. Its timer may
+         * service the loop here, before the application callbacks below. */
+        l->waiting = r >= 0;
+#endif
+        d->check(d->ud);
+#ifdef _WIN32
+        l->waiting = false;
+#endif
+    }
     if (r < 0) return r;
     int handled = run_ready(l);
     if (handled < 0) return handled;

@@ -59,8 +59,8 @@ bool yasl_private_loop_owned(const yasl_loop *l);
 /** True while a step runs. */
 bool yasl_private_loop_stepping(const yasl_loop *l);
 /**
- * Runs the loop from inside the wait of its driver, while the platform blocks
- * that wait in an event loop of its own. Delivers events, then runs descriptor
+ * Runs the loop from a platform event loop that interrupts a driver wait
+ * or Win32 message dispatch. Delivers events, then runs descriptor
  * callbacks and due timers, without waiting.
  *
  * Posted functions and signal callbacks stay queued for the step that waits. A
@@ -70,9 +70,9 @@ bool yasl_private_loop_stepping(const yasl_loop *l);
  * @param l Loop. The caller must be on its owning thread.
  * @param timeout_ms Receives the delay in milliseconds until the next call is
  *   due, or -1 when only a descriptor or the platform can cause more work.
- * @return False, without running a callback, when no driver wait is in progress
- *   or when a callback of this function is running. Also false on a failure to
- *   read or dispatch descriptors; the caller can try again later.
+ * @return False without running callbacks outside a driver wait or Win32
+ *   dispatch, or during a callback of this function. Also false on a failure to
+ *   read or dispatch descriptors. The caller can try again later.
  */
 bool yasl_private_loop_service(yasl_loop *l, int *timeout_ms);
 /** The revents the last wait reported for watch id, until its callback runs. */

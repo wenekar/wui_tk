@@ -11,6 +11,7 @@ static const WCHAR class_name[] = L"YASL.Window.0.2";
 struct win32_display {
     struct yasl_private_display base;
     bool owns_loop;
+    HWND moving;
     DPI_AWARENESS_CONTEXT old_dpi;
 };
 
@@ -63,6 +64,14 @@ static LRESULT hit_test(struct win32_surface *w, LPARAM lp)
     return left ? HTLEFT : right ? HTRIGHT : HTCLIENT;
 }
 
+static void end_move(struct win32_display *d, HWND hwnd)
+{
+    if (d->moving != hwnd) return;
+    KillTimer(hwnd, (UINT_PTR)d);
+    d->moving = NULL;
+    d->base.modal = false;
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
 {
     struct win32_surface *w = (struct win32_surface *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -73,6 +82,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
     }
     if (!w) return DefWindowProcW(hwnd, message, wp, lp);
     struct yasl_surface *s = &w->base;
+    struct win32_display *d = (struct win32_display *)s->display;
     switch (message) {
     case WM_NCCALCSIZE:
         if (s->state & YASL_PRIVATE_STATE_CSD) {
@@ -111,10 +121,26 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
     case WM_ERASEBKGND:
         return 1;
     case WM_ENTERSIZEMOVE:
-        s->display->modal = true;
+        /* The system pumps messages but does not wait on our handles. A
+         * window timer keeps terminal output live even with no pointer motion. */
+        if (d->moving) end_move(d, d->moving);
+        d->moving = hwnd;
+        d->base.modal = true;
+        SetTimer(hwnd, (UINT_PTR)d, 16, NULL);
+        return 0;
+    case WM_TIMER:
+        if (wp != (UINT_PTR)d) break;
+        if (d->moving == hwnd && !yasl_private_surface_refreshing()) {
+            /* A callback can close the moving window. The display stays
+             * alive until the outer step returns. */
+            int timeout_ms;
+            d->base.modal = false;
+            yasl_private_loop_service(d->base.loop, &timeout_ms);
+            d->base.modal = d->moving != NULL;
+        }
         return 0;
     case WM_EXITSIZEMOVE:
-        s->display->modal = false;
+        end_move(d, hwnd);
         configure(w);
         if (s->id) yasl_private_surface_notify_refresh(s);
         return 0;
@@ -231,6 +257,7 @@ static void destroy_surface(struct yasl_surface *s)
 {
     struct win32_surface *w = (struct win32_surface *)s;
     if (w->hwnd) {
+        end_move((struct win32_display *)s->display, w->hwnd);
         SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, 0);
         DestroyWindow(w->hwnd);
     }

@@ -532,10 +532,11 @@ YASL_API yasl_loop *yasl_loop_create(void);
 YASL_API int yasl_loop_destroy(yasl_loop *loop);
 /** Waits at most timeout_ms (0 polls, -1 waits) and runs what is ready:
  * display events, then descriptors, then due timers, then signals. Returns
- * how many descriptor and timer callbacks ran. EBUSY inside a step; EPERM off
- * the loop's thread. On macOS, a live resize or an open menu blocks the step.
- * Display events, descriptors, and timers then run during the step, and posted
- * callbacks and signals run at its end. */
+ * the number of descriptor and timer callbacks run after platform dispatch.
+ * Returns -EBUSY inside a step and -EPERM off the loop's thread. Moving or
+ * resizing a window on Windows and resizing a window or opening a menu on
+ * macOS can block the step. Display events, descriptors, and timers still
+ * run during tracking. Posted callbacks and signals wait until its end. */
 YASL_API int yasl_loop_step(yasl_loop *loop, int timeout_ms);
 /** Steps until yasl_loop_quit. A quit made before the run ends it at once. */
 YASL_API int yasl_loop_run(yasl_loop *loop);
