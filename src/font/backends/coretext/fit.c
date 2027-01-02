@@ -242,17 +242,24 @@ static double fit_columns(ct_edges *edges, const wui_tk_ct_metrics *m, double ph
         stems++;
         solid += fit_thickness(m, edges->items[e->mate].at - e->at);
     }
+    ct_edge *left = NULL, *right = NULL; /* The outermost strokes, which can be shorter than a stem. */
     for (int i = 0; i < edges->count; i++) {
         ct_edge *e = &edges->items[i];
-        if (stems ? !e->stem : !is_end(e)) continue;
-        if (e->side < 0 && !first) first = e;
-        if (e->side > 0) last = e;
+        bool stroke = e->mate >= 0 || is_end(e);
+        if (e->side < 0 && !left && stroke) left = e;
+        if (e->side > 0 && stroke) right = e;
+        if (e->side < 0 && !first && e->stem) first = e;
+        if (e->side > 0 && e->stem) last = e;
     }
+    /* A single stem at one side of a letter, as in e, leaves the other side to a shorter stroke. A
+     * stem in the middle, as in t, decides alone. */
+    if (stems == 0 || (stems == 1 && last == right)) first = left;
+    if (stems == 0 || (stems == 1 && first == left)) last = right;
     if (!first || !last || last->at <= first->at) return phase;
 
     double size = last->at - first->at, width = fmax(1.0, round(size));
     double least = fmax(solid + stems - 1, size - 1.0);
-    if (stems == 1) width = solid;
+    if (first->stem && &edges->items[first->mate] == last) width = solid;
     /* The two spaces of an m get the same whole width. */
     if (stems == 3) width = solid + 2.0 * round((size - solid) * 0.5);
     for (int tries = 0; tries < 2 && width >= least; tries++, width -= 1.0) {

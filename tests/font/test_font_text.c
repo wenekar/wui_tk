@@ -1889,8 +1889,8 @@ static void test_core_text_rows(void) {
     printf("test_font_text: Core Text rows OK\n");
 }
 
-/* At 1x, the outermost columns of letters with straight sides are solid at every subpixel phase, so
- * their stems and bars leave no gray fringe. */
+/* At 1x, the outermost columns of letters with stems or bars are solid at every subpixel phase, so
+ * they leave no gray fringe, and no letter loses a whole column. */
 static void test_core_text_columns(void) {
     static const char *const paths[] = { "/System/Library/Fonts/Menlo.ttc" };
     const char *path = wui_tk_test_first_existing(paths, 1u);
@@ -1908,8 +1908,12 @@ static void test_core_text_columns(void) {
     sys->hint_style = WUI_TK_FONT_HINT_AUTO;
     for (float size_px = 12.0f; size_px <= 15.0f; size_px += 1.0f) {
         float scale = size_px / (float)WUI_TK_FONT_REF_SIZE_PX;
-        for (const char *p = "[]=-HEFLnu"; *p; p++) {
+        for (const char *p = "[]=-HEFLnue"; *p; p++) {
             uint32_t glyph = sys->backend->nominal_glyph(face, (uint32_t)*p), width = 0u;
+            wui_tk_raster_bitmap large;
+            (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 16.0f, WUI_TK_FONT_HINT_AUTO, &large);
+            float outline_width = (float)large.width / 16.0f;
+            wui_tk_raster_bitmap_destroy(&large);
             for (uint8_t phase = 0u; phase < 4u; phase++) {
                 wui_tk_raster_bitmap bm = {0};
                 assert(sys->backend->rasterize_glyph(sys, face, glyph, scale, scale, 1.0f, phase, 0u, &bm));
@@ -1919,10 +1923,13 @@ static void test_core_text_columns(void) {
                     if (row[0] > first) first = row[0];
                     if (row[bm.width - 1u] > last) last = row[bm.width - 1u];
                 }
-                assert(first == 255u && last == 255u);
+                /* The sides of an e curve within the row. */
+                uint8_t solid = *p == 'e' ? 200u : 255u;
+                assert(first >= solid && last >= solid);
                 /* A letter does not change its width with its position. */
                 if (phase == 0u) width = bm.width;
                 assert(bm.width == width);
+                assert(fabsf((float)width - outline_width) < 1.0f);
                 wui_tk_raster_bitmap_destroy(&bm);
             }
         }
