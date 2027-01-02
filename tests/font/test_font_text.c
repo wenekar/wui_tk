@@ -578,6 +578,124 @@ static void test_fallback_miss_cache(void) {
     printf("test_font_text: fallback miss cache OK\n");
 }
 
+static wui_tk_font_text_metrics role_metrics(wui_tk_font_session *s, uint32_t role) {
+    const wui_tk_font_text_style style = { .role = role, .size_px = 20.0f };
+    wui_tk_font_text_metrics m;
+    assert(wui_tk_font_get_text_metrics(s, &style, &m) == WUI_TK_OK);
+    return m;
+}
+
+static bool same_metrics(const wui_tk_font_text_metrics *a, const wui_tk_font_text_metrics *b) {
+    return a->ascent_px == b->ascent_px && a->descent_px == b->descent_px &&
+           a->line_height_px == b->line_height_px && a->baseline_px == b->baseline_px &&
+           a->cap_center_px == b->cap_center_px;
+}
+
+/* The first system face of a role sets the metrics of that role. It has to be the face for Latin
+ * text, whichever character another family first sends to the role. */
+static void test_first_character_keeps_role_metrics(void) {
+    static const char *const first[] = { NULL, "\xE2\x9C\x93", "\xE6\xBC\xA2\xE5\xAD\x97" };
+    static const uint32_t roles[] = { WUI_TK_FONT_REGULAR, WUI_TK_FONT_BOLD };
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    for (size_t r = 0u; r < 2u; r++) {
+        wui_tk_font_text_metrics want = {0};
+        for (size_t i = 0u; i < sizeof(first) / sizeof(first[0]); i++) {
+            wui_tk_font_session *s = NULL;
+            assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+            wui_tk_font_begin_frame(s, 1.0f);
+            const wui_tk_font_attach_args args = { .role = WUI_TK_FONT_ICON };
+            assert(wui_tk_font_attach_memory(s, bytes, len, &args) == WUI_TK_OK);
+            if (first[i]) {
+                (void)desc_width(wui_tk_font_shared_system(s), FIXTURE_FAMILY, roles[r], 0u, false,
+                                 20.0f, first[i]);
+            }
+            wui_tk_font_text_metrics m = role_metrics(s, roles[r]);
+            if (i == 0u) {
+                want = m;
+            }
+            assert(same_metrics(&m, &want));
+            wui_tk_font_done_session(s);
+        }
+    }
+    printf("test_font_text: role metrics ignore the first character OK\n");
+}
+
+/* Attaching a regular face gives the bold role, which has no faces of its own here, the metrics
+ * of that face at once. */
+static void test_attach_updates_dependent_roles(void) {
+    uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+    size_t len = build_fixture(FIXTURE_FAMILY, bytes);
+    wui_tk_font_text_metrics got[2];
+    for (int measured_before = 0; measured_before < 2; measured_before++) {
+        wui_tk_font_session *s = NULL;
+        assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+        wui_tk_font_begin_frame(s, 1.0f);
+        if (measured_before) {
+            (void)role_metrics(s, WUI_TK_FONT_BOLD);
+        }
+        const wui_tk_font_attach_args args = { .role = WUI_TK_FONT_REGULAR };
+        assert(wui_tk_font_attach_memory(s, bytes, len, &args) == WUI_TK_OK);
+        got[measured_before] = role_metrics(s, WUI_TK_FONT_BOLD);
+        wui_tk_font_done_session(s);
+    }
+    assert(same_metrics(&got[0], &got[1]));
+    printf("test_font_text: attaching updates dependent roles OK\n");
+}
+
+static char g_fallback_path[4096];
+static uint32_t g_fallback_face;
+
+/* Claims that one real face serves every character, as a platform with wrong coverage data does. */
+static bool claiming_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_t weight,
+                                      bool italic, char *out_path, size_t out_path_cap,
+                                      uint32_t *out_face_index) {
+    (void)sys;
+    (void)cp;
+    (void)weight;
+    (void)italic;
+    g_find_system_calls++;
+    size_t len = strlen(g_fallback_path);
+    if (len == 0u || len >= out_path_cap) {
+        return false;
+    }
+    memcpy(out_path, g_fallback_path, len + 1u);
+    *out_face_index = g_fallback_face;
+    return true;
+}
+
+/* A system face that lacks the character it was found for counts as a miss. It must not join the
+ * role again on every lookup. */
+static void test_fallback_face_without_character(void) {
+    wui_tk_font_system_desc desc = {0};
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys != NULL);
+    g_fallback_path[0] = '\0';
+    if (!sys->backend->find_system_font(sys, (uint32_t)'H', 400u, false, g_fallback_path,
+                                        sizeof(g_fallback_path), &g_fallback_face)) {
+        printf("test_font_text: no system face serves 'H'; skipping the wrong coverage test\n");
+        wui_tk_font_system_destroy(sys);
+        return;
+    }
+    static wui_tk_font_backend claiming;
+    claiming = *sys->backend;
+    claiming.find_system_font = claiming_find_system_font;
+    sys->backend = &claiming;
+    assert(wui_tk_font_enable_system_fallback(sys, WUI_TK_FONT_REGULAR, 400u) == WUI_TK_OK);
+    (void)role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, "Hamburg");
+    assert(sys->roles[WUI_TK_FONT_REGULAR].sys_count == 1u);
+    /* U+10FFFD is private use and has no glyph in any text face. */
+    (void)role_width(sys, WUI_TK_FONT_REGULAR, 13.0f, "\xF4\x8F\xBF\xBD");
+    uint32_t calls = g_find_system_calls;
+    for (int i = 0; i < 4; i++) {
+        (void)role_width(sys, WUI_TK_FONT_REGULAR, 14.0f + (float)i, "\xF4\x8F\xBF\xBD");
+    }
+    assert(sys->roles[WUI_TK_FONT_REGULAR].sys_count == 1u);
+    assert(g_find_system_calls == calls);
+    wui_tk_font_system_destroy(sys);
+    printf("test_font_text: fallback face without the character OK\n");
+}
+
 static size_t session_family_count(wui_tk_font_session *session) {
     wui_tk_font_family_list *list = NULL;
     assert(wui_tk_font_new_family_list(session, &list) == WUI_TK_OK);
@@ -1723,6 +1841,9 @@ int main(void) {
     test_family_key_quoting();
     test_slot_recycling_with_fixtures();
     test_fallback_miss_cache();
+    test_fallback_face_without_character();
+    test_first_character_keeps_role_metrics();
+    test_attach_updates_dependent_roles();
     test_dpr_conversion();
     test_measurement_ignores_session_ratio();
 #ifndef WUI_TK_USE_CORETEXT

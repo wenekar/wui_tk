@@ -295,6 +295,10 @@ static bool atlas_grow(wui_tk_font_system *sys, uint32_t required_w, uint32_t re
     return true;
 }
 
+bool wui_tk_atlas_can_hold(const wui_tk_atlas_storage *atlas, uint32_t width, uint32_t height) {
+    return atlas->max_size >= 3u && width <= atlas->max_size - 3u && height <= atlas->max_size - 3u;
+}
+
 bool wui_tk_atlas_pack(wui_tk_font_system *sys, const wui_tk_raster_bitmap *bm,
                        int16_t *out_x, int16_t *out_y) {
     if (!sys || !bm || !out_x || !out_y) {
@@ -307,9 +311,7 @@ bool wui_tk_atlas_pack(wui_tk_font_system *sys, const wui_tk_raster_bitmap *bm,
     }
 
     wui_tk_atlas_storage *atlas = &sys->atlas;
-    if (atlas->max_size < 3u ||
-        bm->width > atlas->max_size - 3u ||
-        bm->height > atlas->max_size - 3u) {
+    if (!wui_tk_atlas_can_hold(atlas, bm->width, bm->height)) {
         return false;
     }
     uint32_t padded_w = bm->width + 2u;

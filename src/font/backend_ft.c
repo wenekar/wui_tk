@@ -9,9 +9,11 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_COLOR_H
 #include FT_GLYPH_H
 #include FT_LCD_FILTER_H
 #include FT_MODULE_H
+#include FT_MULTIPLE_MASTERS_H
 #include FT_OUTLINE_H
 #include FT_SYNTHESIS_H
 #include FT_TRUETYPE_TABLES_H
@@ -515,6 +517,29 @@ static bool ft_load_sfnt_table(FT_Face face, uint32_t tag, uint8_t *buf, size_t 
     return true;
 }
 
+/* The OS/2 table describes the default instance of a variable font. Takes the weight and slant
+ * of the named instance from its design coordinates instead. */
+static void ft_read_instance_style(FT_Library lib, FT_Face ft_face, uint32_t instance,
+                                   wui_tk_font_source *meta) {
+    FT_MM_Var *mm = NULL;
+    if (instance == 0u || FT_Get_MM_Var(ft_face, &mm) != 0) {
+        return;
+    }
+    if (instance <= mm->num_namedstyles) {
+        const FT_Fixed *coords = mm->namedstyle[instance - 1u].coords;
+        for (FT_UInt i = 0u; i < mm->num_axis; i++) {
+            long value = coords[i] / 65536;
+            if (mm->axis[i].tag == FT_MAKE_TAG('w', 'g', 'h', 't') && value >= 1 && value <= 1000) {
+                meta->weight = (uint32_t)value;
+            } else if (mm->axis[i].tag == FT_MAKE_TAG('i', 't', 'a', 'l') ||
+                       mm->axis[i].tag == FT_MAKE_TAG('s', 'l', 'n', 't')) {
+                meta->is_italic |= coords[i] != 0;
+            }
+        }
+    }
+    FT_Done_MM_Var(lib, mm);
+}
+
 static void ft_read_table_metrics(FT_Face ft_face, wui_tk_font_source *meta) {
     uint8_t head_buf[64];
     size_t head_len = 0u;
@@ -704,6 +729,9 @@ static void *ft_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
 
     if (out_meta) {
         ft_read_table_metrics(ft_face, out_meta);
+        ft_read_instance_style(st->ft_lib, ft_face, face_index >> 16, out_meta);
+        out_meta->has_color = FT_HAS_COLOR(ft_face) != 0;
+        out_meta->is_sfnt = FT_IS_SFNT(ft_face) != 0;
         if (ft_face->family_name) {
             out_meta->family_hash = wui_tk_font_family_hash(
                 ft_face->family_name, strlen(ft_face->family_name));
@@ -1117,6 +1145,14 @@ static bool ft_copy_strike(FT_Face face, double px, double py, float advance,
     return true;
 }
 
+static bool ft_glyph_has_color_layers(FT_Face face, uint32_t glyph_index) {
+    FT_LayerIterator layers = { .p = NULL };
+    FT_UInt layer_glyph = 0u;
+    FT_UInt color_index = 0u;
+    return FT_HAS_COLOR(face) &&
+           FT_Get_Color_Glyph_Layer(face, glyph_index, &layer_glyph, &color_index, &layers) != 0;
+}
+
 static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32_t glyph_index,
                                   float scale_x, float scale_y, float dpr, uint8_t phase,
                                   uint32_t style_flags, wui_tk_raster_bitmap *out_bm) {
@@ -1185,7 +1221,9 @@ static bool ft_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
             break;
         }
 
-        if (FT_Load_Glyph(ft_face, glyph_index, load_flags) == 0 &&
+        /* FT_LOAD_COLOR below draws the layers of a color glyph. Its base outline is often empty. */
+        if (!ft_glyph_has_color_layers(ft_face, glyph_index) &&
+            FT_Load_Glyph(ft_face, glyph_index, load_flags) == 0 &&
             ft_face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
             if (ft_face->glyph->outline.n_points == 0) {
                 wui_tk_raster_bitmap_alloc(out_bm, 0u, 0u, false);
@@ -1292,6 +1330,9 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     }
     fc->FcCharSetAddChar(cs, (FcChar32)cp);
     fc->FcPatternAddCharSet(pat, "charset", cs);
+    if (wui_tk_unicode_emoji_presentation(cp)) {
+        fc->FcPatternAddString(pat, "family", (const FcChar8 *)"emoji");
+    }
     fc->FcPatternAddInteger(
         pat, "weight", weight >= 600u ? WUI_TK_FC_WEIGHT_BOLD : WUI_TK_FC_WEIGHT_REGULAR);
     fc->FcPatternAddInteger(
@@ -1333,6 +1374,11 @@ static bool ft_be_find_system_font(wui_tk_font_system *sys, uint32_t cp, uint32_
     void *collection = dw_collection((wui_tk_ft_state *)sys->backend_state);
     if (!collection) {
         return false;
+    }
+    if (wui_tk_unicode_emoji_presentation(cp) &&
+        dw_find_family_face(collection, L"Segoe UI Emoji", weight, italic, cp,
+                            out_path, out_path_cap, out_face_index)) {
+        return true;
     }
     for (size_t i = 0u; i < sizeof(k_fallback_families) / sizeof(k_fallback_families[0]); i++) {
         if (dw_find_family_face(collection, k_fallback_families[i], weight, italic, cp,

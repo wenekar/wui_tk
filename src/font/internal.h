@@ -134,6 +134,7 @@ typedef struct wui_tk_font_shared_face {
     float cap_height_units;
     uint64_t family_hash;
     bool is_italic;
+    bool has_color;
     uint32_t refcount;
     struct wui_tk_font_shared_face *next;
 } wui_tk_font_shared_face;
@@ -164,6 +165,8 @@ typedef struct wui_tk_font_source {
     uint64_t family_hash;
     uint32_t dyn_refs;
     bool is_italic;
+    bool has_color; /* The face has color glyphs. */
+    bool is_sfnt;   /* The face is OpenType or TrueType, the formats that HarfBuzz shapes. */
     bool is_system_fallback;
     bool is_dynamic;
     bool live;
@@ -509,6 +512,8 @@ struct wui_tk_font_system {
 bool wui_tk_atlas_init(wui_tk_atlas_storage *atlas, uint32_t initial_size, uint32_t max_size, bool enable_rgba8);
 void wui_tk_atlas_destroy(wui_tk_atlas_storage *atlas);
 bool wui_tk_atlas_reset(wui_tk_atlas_storage *atlas);
+/* Returns true when an atlas at its maximum size can hold a bitmap of this size with padding. */
+bool wui_tk_atlas_can_hold(const wui_tk_atlas_storage *atlas, uint32_t width, uint32_t height);
 bool wui_tk_atlas_pack(wui_tk_font_system *sys, const wui_tk_raster_bitmap *bm,
                        int16_t *out_x, int16_t *out_y);
 void wui_tk_atlas_fill_uv(const wui_tk_atlas_storage *atlas, int16_t x, int16_t y,

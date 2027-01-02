@@ -19,6 +19,7 @@
 #  include "font/internal.h"
 #  include "font/internal/shared.h"
 #  include <io.h>
+#  include <sys/stat.h>
 #  define strcasecmp _stricmp
 #else
 #  include <pthread.h>
@@ -1326,6 +1327,20 @@ static void pattern_face_attrs(FcPattern *p, int *index, bool *is_emoji) {
 }
 #endif
 
+/* A family name can match a file or directory in the working directory, so only a name with a
+ * separator counts as a path. */
+static bool names_font_file(const char *name) {
+#ifdef _WIN32
+    struct _stat64 st;
+    return strpbrk(name, "/\\") && _access(name, 4) == 0 && _stat64(name, &st) == 0 &&
+           (st.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    struct stat st;
+    return strchr(name, '/') && access(name, R_OK) == 0 && stat(name, &st) == 0 &&
+           S_ISREG(st.st_mode);
+#endif
+}
+
 static char *resolve_font_path(wui_tk_font_session *session, const char *name_or_pattern,
                                int *index, bool *is_emoji) {
     *index = 0;
@@ -1333,11 +1348,7 @@ static char *resolve_font_path(wui_tk_font_session *session, const char *name_or
     if (!name_or_pattern || !name_or_pattern[0]) {
         return NULL;
     }
-#ifdef _WIN32
-    if (_access(name_or_pattern, 4) == 0) {
-#else
-    if (access(name_or_pattern, R_OK) == 0) {
-#endif
+    if (names_font_file(name_or_pattern)) {
 #ifdef WUI_TK_HAVE_FC_DLOPEN
         if (wui_tk_ft_fc_pin(session)) {
             const wui_tk_fc_api *fc = wui_tk_fc_get();

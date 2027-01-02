@@ -329,6 +329,8 @@ static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *byte
             out_meta->weight = ct_font_css_weight(ct_font);
         }
         out_meta->family_hash = ct_family_hash(ct_font);
+        out_meta->has_color = (CTFontGetSymbolicTraits(ct_font) & kCTFontTraitColorGlyphs) != 0;
+        out_meta->is_sfnt = true;
     }
 
     wui_tk_ct_face *bf = (wui_tk_ct_face *)calloc(1u, sizeof(*bf));

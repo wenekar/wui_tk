@@ -69,7 +69,9 @@ typedef struct wui_tk_codepoint_range {
  * the default point size, automatic hinting, automatic antialiasing, and disabled smoothing. */
 typedef struct wui_tk_font_settings {
     /* Comma-separated family list for cell-font text. NULL or an empty string selects
-     * the built-in monospace family list of the platform. */
+     * the built-in monospace family list of the platform. On FreeType builds, an entry that
+     * contains a path separator can name a font file; an entry without one is always a
+     * family name, even when the working directory has a file with that name. */
     const char *cell_family;
     /* Default point size for cell-font text. 0 or less selects WUI_TK_FONT_DEFAULT_SIZE_PT. */
     int cell_size_pt;

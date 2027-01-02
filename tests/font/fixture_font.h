@@ -2,7 +2,8 @@
  * family name the caller chooses, so a test can attach a face of a family that no platform
  * installs and know that only the attachment can resolve that family. The face maps
  * U+0020-U+007E at 1000 units per em: the space to an empty glyph FIXTURE_FONT_SPACE_ADVANCE
- * units wide and every other code point to a box FIXTURE_FONT_GLYPH_ADVANCE units wide. */
+ * units wide and every other code point to a box FIXTURE_FONT_GLYPH_ADVANCE units wide.
+ * fixture_font_build_features() adds tables for color glyphs and variable weights. */
 
 #ifndef WUI_TK_TESTS_FONT_FIXTURE_FONT_H
 #define WUI_TK_TESTS_FONT_FIXTURE_FONT_H
@@ -96,13 +97,19 @@ static inline void fixture_font_name_string(fixture_font_buf *b, const char *s, 
     }
 }
 
+enum {
+    FIXTURE_FONT_COLOR = 1u,    /* Draws the box glyph as one red layer (COLR and CPAL). */
+    FIXTURE_FONT_VARIABLE = 2u, /* Adds a weight axis with named instances at 400 and 900. */
+};
+
 /* Builds the font of family (printable ASCII, at most 63 bytes) into out and returns its byte
  * length, or 0 when family fails validation or the font does not fit out_cap bytes. When
  * extra_lo > 0x007E and extra_lo <= extra_hi < 0xFFFF (at most 64 code points), also maps
- * [extra_lo, extra_hi] to the box glyph. */
-static inline size_t fixture_font_build_extra_range(const char *family, uint32_t extra_lo,
-                                                    uint32_t extra_hi, uint8_t *out,
-                                                    size_t out_cap) {
+ * [extra_lo, extra_hi] to the box glyph. features combines FIXTURE_FONT_COLOR and
+ * FIXTURE_FONT_VARIABLE. */
+static inline size_t fixture_font_build_features(const char *family, uint32_t extra_lo,
+                                                 uint32_t extra_hi, uint32_t features,
+                                                 uint8_t *out, size_t out_cap) {
     bool has_extra = extra_lo > 0x007Eu && extra_lo <= extra_hi && extra_hi < 0xFFFFu;
     uint32_t extra_count = has_extra ? (extra_hi - extra_lo + 1u) : 0u;
     if (extra_count > 64u) {
@@ -124,13 +131,13 @@ static inline size_t fixture_font_build_extra_range(const char *family, uint32_t
     }
     ps_name[ps_len] = '\0';
 
-    enum { T_OS2, T_CMAP, T_GLYF, T_HEAD, T_HHEA, T_HMTX, T_LOCA, T_MAXP, T_NAME, T_POST, T_COUNT };
+    enum { T_COLR, T_CPAL, T_OS2, T_CMAP, T_FVAR, T_GLYF, T_HEAD, T_HHEA, T_HMTX, T_LOCA, T_MAXP, T_NAME, T_POST, T_COUNT };
     /* The table directory lists tags in ascending byte order. */
     static const char *const tags[T_COUNT] = {
-        "OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post"
+        "COLR", "CPAL", "OS/2", "cmap", "fvar", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post"
     };
     uint8_t tables[T_COUNT][512];
-    size_t lens[T_COUNT];
+    size_t lens[T_COUNT] = { 0 };
     fixture_font_buf t;
 
     t = (fixture_font_buf){ tables[T_OS2], 0u, sizeof(tables[0]), true };
@@ -341,14 +348,69 @@ static inline size_t fixture_font_build_extra_range(const char *family, uint32_t
         return 0u;
     }
 
+    if ((features & FIXTURE_FONT_COLOR) != 0u) {
+        t = (fixture_font_buf){ tables[T_COLR], 0u, sizeof(tables[0]), true };
+        fixture_font_u16(&t, 0u);
+        fixture_font_u16(&t, 1u);
+        fixture_font_u32(&t, 14u);
+        fixture_font_u32(&t, 20u);
+        fixture_font_u16(&t, 1u);
+        fixture_font_u16(&t, 2u);
+        fixture_font_u16(&t, 0u);
+        fixture_font_u16(&t, 1u);
+        fixture_font_u16(&t, 2u);
+        fixture_font_u16(&t, 0u);
+        lens[T_COLR] = t.len;
+
+        t = (fixture_font_buf){ tables[T_CPAL], 0u, sizeof(tables[0]), true };
+        fixture_font_u16(&t, 0u);
+        fixture_font_u16(&t, 1u);
+        fixture_font_u16(&t, 1u);
+        fixture_font_u16(&t, 1u);
+        fixture_font_u32(&t, 14u);
+        fixture_font_u16(&t, 0u);
+        fixture_font_u32(&t, 0x0000FFFFu); /* Blue, green, red, and alpha. */
+        lens[T_CPAL] = t.len;
+    }
+    if ((features & FIXTURE_FONT_VARIABLE) != 0u) {
+        t = (fixture_font_buf){ tables[T_FVAR], 0u, sizeof(tables[0]), true };
+        fixture_font_u32(&t, 0x00010000u);
+        fixture_font_u16(&t, 16u);
+        fixture_font_u16(&t, 2u);
+        fixture_font_u16(&t, 1u);
+        fixture_font_u16(&t, 20u);
+        fixture_font_u16(&t, 2u);
+        fixture_font_u16(&t, 8u);
+        fixture_font_name_string(&t, "wght", false);
+        fixture_font_u32(&t, 400u << 16);
+        fixture_font_u32(&t, 400u << 16);
+        fixture_font_u32(&t, 900u << 16);
+        fixture_font_u16(&t, 0u);
+        fixture_font_u16(&t, 2u);
+        for (uint32_t weight = 400u; weight <= 900u; weight += 500u) {
+            fixture_font_u16(&t, 2u);
+            fixture_font_u16(&t, 0u);
+            fixture_font_u32(&t, weight << 16);
+        }
+        lens[T_FVAR] = t.len;
+    }
+
+    uint32_t table_count = 0u;
+    for (int i = 0; i < T_COUNT; i++) {
+        table_count += lens[i] != 0u ? 1u : 0u;
+    }
+    /* 10 to 13 tables, so the binary search range stays at 8 entries. */
     fixture_font_buf f = { out, 0u, out_cap, true };
     fixture_font_u32(&f, 0x00010000u);
-    fixture_font_u16(&f, (uint32_t)T_COUNT);
+    fixture_font_u16(&f, table_count);
     fixture_font_u16(&f, 128u);
     fixture_font_u16(&f, 3u);
-    fixture_font_u16(&f, (uint32_t)T_COUNT * 16u - 128u);
-    uint32_t offset = 12u + 16u * (uint32_t)T_COUNT;
+    fixture_font_u16(&f, table_count * 16u - 128u);
+    uint32_t offset = 12u + 16u * table_count;
     for (int i = 0; i < T_COUNT; i++) {
+        if (lens[i] == 0u) {
+            continue;
+        }
         for (int k = 0; k < 4; k++) {
             fixture_font_u8(&f, (uint8_t)tags[i][k]);
         }
@@ -376,6 +438,12 @@ static inline size_t fixture_font_build_extra_range(const char *family, uint32_t
     out[head_offset + 10u] = (uint8_t)(adjust >> 8);
     out[head_offset + 11u] = (uint8_t)adjust;
     return f.len;
+}
+
+static inline size_t fixture_font_build_extra_range(const char *family, uint32_t extra_lo,
+                                                    uint32_t extra_hi, uint8_t *out,
+                                                    size_t out_cap) {
+    return fixture_font_build_features(family, extra_lo, extra_hi, 0u, out, out_cap);
 }
 
 static inline size_t fixture_font_build(const char *family, uint8_t *out, size_t out_cap) {

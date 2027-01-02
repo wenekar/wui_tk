@@ -1,9 +1,12 @@
 /* Unit tests for wui_tk font, icon, shaping, grid cache, and atlas layers under ASan/UBSan. */
 
+#define _GNU_SOURCE
+
 #include "wui_tk/arena.h"
 #include "font/internal.h"
 #include "font/internal/cell_font.h"
 #include "fc_pin.h"
+#include "fixture_font.h"
 #include "font_test_helpers.h"
 #include "wui_tk/icons.h"
 #include "wui_tk/unicode.h"
@@ -16,6 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
+#if !defined(_WIN32)
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
 
 static const char *resolve_system_ttf(bool bold) {
     return wui_tk_test_system_ttf(bold);
@@ -1635,10 +1642,92 @@ static void test_fixed_strike_size(void) {
     wui_tk_font_system_destroy(sys);
 }
 
+/* A named instance reports its own weight, not the one of the default instance in the OS/2 table.
+ * Otherwise a bold instance would get synthetic bold on top. */
+static void test_named_instance_weight(void) {
+    wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys);
+    if (sys->backend && strcmp(sys->backend->name, "freetype") == 0) {
+        uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+        size_t len = fixture_font_build_features("Wui Tk Variable", 0u, 0u, FIXTURE_FONT_VARIABLE,
+                                                 bytes, sizeof(bytes));
+        assert(len > 0u);
+        static const uint32_t want[] = { 400u, 400u, 900u };
+        for (uint32_t instance = 0u; instance < 3u; instance++) {
+            wui_tk_font_source meta = {0};
+            void *face = sys->backend->open_memory_face(sys, bytes, len, instance << 16, &meta);
+            assert(face);
+            assert(meta.weight == want[instance] && !meta.is_italic);
+            sys->backend->close_face(sys, face);
+        }
+    }
+    wui_tk_font_system_destroy(sys);
+}
+
+/* A scalable glyph with color layers rasterizes in color, although it also has an outline. */
+static void test_layered_color_glyph(void) {
+    wui_tk_font_system_desc desc = { .flags = WUI_TK_FONT_SYS_DISABLE_SYSTEM_FONTS };
+    wui_tk_font_system *sys = wui_tk_font_system_create(&desc);
+    assert(sys);
+    if (sys->backend && strcmp(sys->backend->name, "freetype") == 0) {
+        uint8_t bytes[FIXTURE_FONT_MAX_BYTES];
+        size_t len = fixture_font_build_features("Wui Tk Color", 0u, 0u, FIXTURE_FONT_COLOR, bytes,
+                                                 sizeof(bytes));
+        assert(len > 0u);
+        wui_tk_font_source meta = {0};
+        void *face = sys->backend->open_memory_face(sys, bytes, len, 0u, &meta);
+        assert(face && meta.has_color);
+        wui_tk_raster_bitmap bm = {0};
+        const float scale = 20.0f / WUI_TK_FONT_REF_SIZE_PX;
+        assert(sys->backend->rasterize_glyph(sys, face, sys->backend->nominal_glyph(face, 'A'), scale,
+                                             scale, 1.0f, 0u, 0u, &bm));
+        assert(bm.is_color && bm.width > 0u && bm.height > 0u);
+        const uint8_t *c = &bm.rgba8[4u * (bm.height / 2u * bm.width + bm.width / 2u)];
+        assert(c[0] == 255u && c[1] == 0u && c[2] == 0u && c[3] == 255u);
+        wui_tk_raster_bitmap_destroy(&bm);
+        sys->backend->close_face(sys, face);
+    }
+    wui_tk_font_system_destroy(sys);
+}
+
+#if !defined(_WIN32) && !defined(WUI_TK_USE_CORETEXT)
+static wui_tk_cell_metrics family_metrics(const char *family) {
+    wui_tk_font_session *session = NULL;
+    assert(wui_tk_font_new_session(&session) == WUI_TK_OK);
+    wui_tk_font_set_family(session, family);
+    wui_tk_cell_metrics m = {0};
+    if (wui_tk_cell_font_init(session)) {
+        m = *wui_tk_font_instance_metrics(wui_tk_font_instance_default(session));
+    }
+    wui_tk_font_done_session(session);
+    return m;
+}
+
+/* A file or directory in the working directory must not shadow a family of the same name. */
+static void test_family_name_is_not_a_path(void) {
+    wui_tk_cell_metrics want = family_metrics("monospace");
+    char old[PATH_MAX];
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s/wui-tk-font-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    assert(n > 0 && (size_t)n < sizeof(dir) && getcwd(old, sizeof(old)));
+    assert(mkdtemp(dir) && chdir(dir) == 0 && mkdir("monospace", 0700) == 0);
+    wui_tk_cell_metrics got = family_metrics("monospace");
+    assert(rmdir("monospace") == 0 && chdir(old) == 0 && rmdir(dir) == 0);
+    assert(got.cell_w == want.cell_w && got.cell_h == want.cell_h && got.baseline == want.baseline);
+}
+#endif
+
 int main(void) {
     bool fc_retained = wui_tk_test_fc_retain();
     test_font5x7_zero_ttf_fallback();
     test_fixed_strike_size();
+    test_named_instance_weight();
+    test_layered_color_glyph();
+#if !defined(_WIN32) && !defined(WUI_TK_USE_CORETEXT)
+    test_family_name_is_not_a_path();
+#endif
     test_poisoned_empty_slices();
     test_inter_and_lucide_shaping_and_metrics();
     test_grid_shaping_phases_and_parallel_cache();

@@ -414,11 +414,6 @@ static wui_tk_baked_glyph *bucket_insert_glyph(wui_tk_size_bucket *bucket,
     return &bucket->glyphs[idx];
 }
 
-/* Returns true when an atlas at its maximum size can hold bm with its one-pixel padding. */
-static bool font_bitmap_fits_atlas(const wui_tk_font_system *sys, const wui_tk_raster_bitmap *bm) {
-    return bm->width + 2u <= sys->atlas.max_size && bm->height + 2u <= sys->atlas.max_size;
-}
-
 /* Copies the nonempty bitmap in sys->scratch_bm into the atlas and records its rectangle in
  * entry. A bitmap that does not fit marks entry WUI_TK_GLYPH_DROPPED; when the bitmap fits
  * the maximum atlas size but the full atlas had no space, also sets *out_no_space and
@@ -431,7 +426,7 @@ static bool font_pack_entry_locked(wui_tk_font_system *sys, wui_tk_baked_glyph *
     int16_t ay = 0;
     if (!wui_tk_atlas_pack(sys, bm, &ax, &ay)) {
         entry->shaped.flags |= WUI_TK_GLYPH_DROPPED;
-        if (font_bitmap_fits_atlas(sys, bm)) {
+        if (wui_tk_atlas_can_hold(&sys->atlas, bm->width, bm->height)) {
             sys->atlas.overflowed = true;
             *out_no_space = true;
         }
@@ -1311,6 +1306,13 @@ static wui_tk_status font_acquire_shared_face_locked(
     if (!be_face) {
         return WUI_TK_ERR_VALIDATION;
     }
+    if (!meta.is_sfnt) {
+        /* Text in this face would measure and draw as empty. */
+        if (sys->backend->close_face) {
+            sys->backend->close_face(sys, be_face);
+        }
+        return WUI_TK_ERR_VALIDATION;
+    }
 
     wui_tk_font_shared_face *sf = (wui_tk_font_shared_face *)calloc(1u, sizeof(*sf));
     if (!sf) {
@@ -1330,6 +1332,7 @@ static wui_tk_status font_acquire_shared_face_locked(
     sf->cap_height_units = meta.cap_height_units;
     sf->family_hash = meta.family_hash;
     sf->is_italic = meta.is_italic;
+    sf->has_color = meta.has_color;
     sf->refcount = 1u;
     sf->next = sys->shared_faces_head;
     sys->shared_faces_head = sf;
@@ -1352,6 +1355,7 @@ static void font_source_bind_face(wui_tk_font_source *src, wui_tk_font_blob *blo
     src->cap_height_units = sf->cap_height_units;
     src->family_hash = sf->family_hash;
     src->is_italic = sf->is_italic;
+    src->has_color = sf->has_color;
 }
 
 static bool add_source_to_chain(wui_tk_role_chain *chain, uint32_t source_idx, bool is_sys) {
@@ -1406,11 +1410,11 @@ static void font_clear_fallback_misses_locked(wui_tk_font_system *sys) {
 }
 
 /* Opens a face that a platform lookup found and appends it to the system fallback faces of
- * role. Returns its source index, or 0 on failure, recording a miss under miss_key when the
- * face itself is unusable. */
+ * role, unless role already has it. Returns its source index, or 0 on failure. Records a miss
+ * under miss_key when the face is unusable or does not map cp. A cp of 0 accepts every face. */
 static uint32_t add_system_fallback_face_locked(wui_tk_font_system *sys, uint32_t role,
                                                 const char *path_buf, uint32_t face_index,
-                                                uint64_t miss_key) {
+                                                uint32_t cp, uint64_t miss_key) {
     wui_tk_font_blob *blob = NULL;
     wui_tk_status st = font_acquire_file_blob_locked(sys, path_buf, &blob);
     if (st != WUI_TK_OK) {
@@ -1424,6 +1428,28 @@ static uint32_t add_system_fallback_face_locked(wui_tk_font_system *sys, uint32_
         font_blob_release_locked(sys, blob);
         font_record_fallback_miss_locked(sys, miss_key, st);
         return 0u;
+    }
+
+    /* The platform can claim a character that the face does not map. Without this check every
+     * later lookup of that character would append the face once more. */
+    const wui_tk_role_chain *chain = &sys->roles[role];
+    uint32_t known = 0u;
+    bool usable = cp == 0u || !sys->backend->nominal_glyph ||
+                  sys->backend->nominal_glyph(sf->be_face, cp) != 0u;
+    for (uint32_t i = 0u; usable && i < chain->sys_count && known == 0u; i++) {
+        uint32_t idx = chain->sys_indices[i];
+        if (idx != 0u && idx <= sys->source_count && sys->sources[idx - 1u].live &&
+            sys->sources[idx - 1u].shared_face == sf) {
+            known = idx;
+        }
+    }
+    if (!usable || known != 0u) {
+        font_shared_face_release_locked(sys, sf);
+        font_blob_release_locked(sys, blob);
+        if (!usable) {
+            font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
+        }
+        return known;
     }
 
     if (!WUI_TK_GROW(sys->sources, sys->source_cap, sys->source_count + 1u)) {
@@ -1475,7 +1501,12 @@ static uint32_t open_system_fallback_source_locked(wui_tk_font_system *sys, uint
         font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
         return 0u;
     }
-    return add_system_fallback_face_locked(sys, role, path_buf, face_index, miss_key);
+    uint32_t idx = add_system_fallback_face_locked(sys, role, path_buf, face_index, cp, miss_key);
+    if (idx != 0u && wui_tk_unicode_emoji_presentation(cp) && !sys->sources[idx - 1u].has_color) {
+        /* The platform has no color face for this emoji, so later lookups accept any face. */
+        font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
+    }
+    return idx;
 }
 
 /* Makes the platform's monospace family the first system fallback face of a monospace role.
@@ -1499,17 +1530,23 @@ static void open_monospace_fallback_source_locked(wui_tk_font_system *sys, uint3
         font_record_fallback_miss_locked(sys, miss_key, WUI_TK_ERR_NOT_FOUND);
         return;
     }
-    (void)add_system_fallback_face_locked(sys, role, path_buf, face_index, miss_key);
+    (void)add_system_fallback_face_locked(sys, role, path_buf, face_index, 0u, miss_key);
 }
 
+enum chain_faces {
+    CHAIN_EXPLICIT,     /* Attached faces and the faces of a family chain. */
+    CHAIN_SYSTEM,       /* System fallback faces. */
+    CHAIN_SYSTEM_COLOR, /* System fallback faces with color glyphs. */
+};
+
 static uint32_t check_chain_for_cp(const wui_tk_font_system *sys, uint32_t role, uint32_t cp,
-                                   bool check_sys) {
+                                   enum chain_faces faces) {
     const wui_tk_role_chain *chain = font_chain_at_const(sys, role);
     if (!chain || !sys->backend || !sys->backend->nominal_glyph) {
         return 0u;
     }
-    const uint32_t *list = check_sys ? chain->sys_indices : chain->source_indices;
-    uint32_t count = check_sys ? chain->sys_count : chain->source_count;
+    const uint32_t *list = faces == CHAIN_EXPLICIT ? chain->source_indices : chain->sys_indices;
+    uint32_t count = faces == CHAIN_EXPLICIT ? chain->source_count : chain->sys_count;
 
     for (uint32_t i = 0u; i < count; i++) {
         uint32_t idx = list[i];
@@ -1517,7 +1554,7 @@ static uint32_t check_chain_for_cp(const wui_tk_font_system *sys, uint32_t role,
             continue;
         }
         const wui_tk_font_source *src = &sys->sources[idx - 1u];
-        if (!src->live || !src->be_face) {
+        if (!src->live || !src->be_face || (faces == CHAIN_SYSTEM_COLOR && !src->has_color)) {
             continue;
         }
         if (codepoint_is_excluded(src, cp)) {
@@ -1541,12 +1578,12 @@ uint32_t wui_tk_font_resolve_source_locked(wui_tk_font_system *sys, uint32_t rol
             return 0u;
         }
         if (wui_tk_icon_is_pua(cp)) {
-            uint32_t icon_found = check_chain_for_cp(sys, WUI_TK_FONT_ICON, cp, false);
+            uint32_t icon_found = check_chain_for_cp(sys, WUI_TK_FONT_ICON, cp, CHAIN_EXPLICIT);
             if (icon_found != 0u) {
                 return icon_found;
             }
         }
-        uint32_t family_found = check_chain_for_cp(sys, role, cp, false);
+        uint32_t family_found = check_chain_for_cp(sys, role, cp, CHAIN_EXPLICIT);
         if (family_found != 0u) {
             return family_found;
         }
@@ -1556,34 +1593,34 @@ uint32_t wui_tk_font_resolve_source_locked(wui_tk_font_system *sys, uint32_t rol
     /* Route Private Use Area icon code points to WUI_TK_FONT_ICON first so primary UI fonts
      * with overlapping PUA slots (such as Inter) never shadow Lucide icons. */
     if (wui_tk_icon_is_pua(cp)) {
-        uint32_t icon_found = check_chain_for_cp(sys, WUI_TK_FONT_ICON, cp, false);
+        uint32_t icon_found = check_chain_for_cp(sys, WUI_TK_FONT_ICON, cp, CHAIN_EXPLICIT);
         if (icon_found != 0u) {
             return icon_found;
         }
     }
 
-    uint32_t found = check_chain_for_cp(sys, role, cp, false);
+    uint32_t found = check_chain_for_cp(sys, role, cp, CHAIN_EXPLICIT);
     if (found != 0u) {
         return found;
     }
 
     /* Cross-role fallback chain for bold/mono roles without dedicated faces. */
     if (role == WUI_TK_FONT_BOLD) {
-        found = check_chain_for_cp(sys, WUI_TK_FONT_REGULAR, cp, false);
+        found = check_chain_for_cp(sys, WUI_TK_FONT_REGULAR, cp, CHAIN_EXPLICIT);
         if (found != 0u) {
             return found;
         }
     } else if (role == WUI_TK_FONT_MONO_BOLD) {
-        found = check_chain_for_cp(sys, WUI_TK_FONT_MONO, cp, false);
+        found = check_chain_for_cp(sys, WUI_TK_FONT_MONO, cp, CHAIN_EXPLICIT);
         if (found != 0u) {
             return found;
         }
-        found = check_chain_for_cp(sys, WUI_TK_FONT_REGULAR, cp, false);
+        found = check_chain_for_cp(sys, WUI_TK_FONT_REGULAR, cp, CHAIN_EXPLICIT);
         if (found != 0u) {
             return found;
         }
     } else if (role == WUI_TK_FONT_MONO) {
-        found = check_chain_for_cp(sys, WUI_TK_FONT_REGULAR, cp, false);
+        found = check_chain_for_cp(sys, WUI_TK_FONT_REGULAR, cp, CHAIN_EXPLICIT);
         if (found != 0u) {
             return found;
         }
@@ -1599,12 +1636,28 @@ uint32_t wui_tk_font_resolve_source_locked(wui_tk_font_system *sys, uint32_t rol
         if ((role == WUI_TK_FONT_MONO || role == WUI_TK_FONT_MONO_BOLD) &&
             sys->roles[role].sys_count == 0u) {
             open_monospace_fallback_source_locked(sys, role, weight);
+        } else if ((role == WUI_TK_FONT_REGULAR || role == WUI_TK_FONT_BOLD) &&
+                   sys->roles[role].sys_count == 0u && cp != (uint32_t)'H' &&
+                   check_chain_for_cp(sys, role, (uint32_t)'H', CHAIN_EXPLICIT) == 0u &&
+                   check_chain_for_cp(sys, WUI_TK_FONT_REGULAR, (uint32_t)'H', CHAIN_EXPLICIT) == 0u) {
+            /* The first system face sets the metrics of a role without faces of its own. Take the
+             * one for Latin text, so that they do not depend on which character came first. */
+            (void)open_system_fallback_source_locked(sys, role, (uint32_t)'H', weight, false);
         }
-        found = check_chain_for_cp(sys, role, cp, true);
+        bool italic = (style_flags & WUI_TK_GRID_ITALIC) != 0u;
+        if (wui_tk_unicode_emoji_presentation(cp)) {
+            found = check_chain_for_cp(sys, role, cp, CHAIN_SYSTEM_COLOR);
+            if (found == 0u) {
+                found = open_system_fallback_source_locked(sys, role, cp, weight, italic);
+            }
+            if (found != 0u) {
+                return found;
+            }
+        }
+        found = check_chain_for_cp(sys, role, cp, CHAIN_SYSTEM);
         if (found != 0u) {
             return found;
         }
-        bool italic = (style_flags & WUI_TK_GRID_ITALIC) != 0u;
         found = open_system_fallback_source_locked(sys, role, cp, weight, italic);
         if (found != 0u) {
             return found;
@@ -2822,7 +2875,8 @@ static wui_tk_status font_register_blob_locked(
 
     chain->source_indices[chain->source_count++] = slot_idx;
     sys->source_count++;
-    role_chain_clear_buckets(chain);
+    /* Other roles fall back to this one for their primary face and its metrics. */
+    font_clear_all_buckets_locked(sys);
     wui_tk_grid_cache_clear(sys);
     /* A new face can satisfy a family that a cached family chain resolved elsewhere, and a
      * replaced role face can serve as a family chain's fallback, so family chains resolve
