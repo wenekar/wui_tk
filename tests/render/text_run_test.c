@@ -695,13 +695,14 @@ static int case_color_lcd(void) {
     wui_tk_scene_destroy(&scene);
     wui_tk_font_done_session(s);
 
-    /* Real subpixel glyphs from the rasterizer reach the GPU staging with red and blue
-     * reordered and blend per channel on the CPU. */
+    /* At 20 px both edges of the fixture align to whole pixels, so an unfiltered
+     * LCD rasterizer produces equal channels. At 19 px the right edge is at 10.45 px. */
+    const wui_tk_scene_text_style lcd_style = run_style(19.0f);
     s = new_session(1.0f, WUI_TK_FONT_AA_RGB);
     assert(wui_tk_scene_add_text_run_px(&scene, wui_tk_rect2i_make(10, 20, 100, 30),
-                                        WUI_TK_LIT("H"), &st) == WUI_TK_OK);
+                                        WUI_TK_LIT("H"), &lcd_style) == WUI_TK_OK);
     wui_tk_font_text_run_layout layout;
-    const wui_tk_font_text_run_desc desc = { .size_px = 20.0f };
+    const wui_tk_font_text_run_desc desc = { .size_px = lcd_style.size_px };
     assert(wui_tk_font_shape_text_run_px(s, &desc, WUI_TK_LIT("H"), &layout) == WUI_TK_OK);
     if (layout.glyph_count == 1u && (layout.glyphs[0].flags & WUI_TK_GLYPH_SUBPX) != 0u) {
         const wui_tk_font_run_glyph g = layout.glyphs[0];
