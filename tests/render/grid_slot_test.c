@@ -223,9 +223,15 @@ static void test_zorder_and_clip(
     wui_tk_scene clipped = {0};
     assert(wui_tk_scene_reset(&clipped, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
     assert(wui_tk_scene_add_rect_px(&clipped, wui_tk_rect2i_make(0, 0, W, H), wui_tk_color_from_argb32(BG)) == WUI_TK_OK);
-    assert(wui_tk_scene_push_clip_px(&clipped, clip) == WUI_TK_OK);
+    enum { DEPTH = 41 };
+    for (int i = 0; i < DEPTH; i++) {
+        wui_tk_rect2i q = i == DEPTH - 1 ? clip : wui_tk_rect2i_make(0, 0, W, H);
+        assert(wui_tk_scene_push_clip_px(&clipped, q) == WUI_TK_OK);
+    }
     assert(wui_tk_scene_add_grid_slot_px(&clipped, scrolled_grid, 0u) == WUI_TK_OK);
-    assert(wui_tk_scene_pop_clip_px(&clipped) == WUI_TK_OK);
+    for (int i = 0; i < DEPTH; i++) {
+        assert(wui_tk_scene_pop_clip_px(&clipped) == WUI_TK_OK);
+    }
 
     gv = make_view(&g, scrolled_grid);
     frame.ui = &clipped;
@@ -236,6 +242,20 @@ static void test_zorder_and_clip(
     assert_rect_eq(px, W, wui_tk_rect2i_make(0, 0, clip.x, H), BG);
     assert_rect_eq(px, W, wui_tk_rect2i_make(clip.x + clip.width, 0, W - (clip.x + clip.width), H), BG);
     assert(rect_has_not_color(px, W, clip, GRID_BG));
+
+    /* A row-only update must still obey the innermost clip. */
+    const wui_tk_damage empty = {0};
+    frame.ui_damage = &empty;
+    frame.repaint = false;
+    test_grid_set_row(&g, 2, ' ', 552u);
+    (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+    int32_t y = scrolled_grid.y + 2 * ch;
+    assert_rect_eq(px, W, wui_tk_rect2i_make(clip.x, y, clip.width, ch), GRID_BG);
+    assert_rect_eq(px, W, wui_tk_rect2i_make(0, y, clip.x, ch), BG);
+    int32_t end = clip.x + clip.width;
+    assert_rect_eq(px, W, wui_tk_rect2i_make(end, y, W - end, ch), BG);
+    frame.repaint = true;
+    frame.ui_damage = NULL;
 
     /* Rounded clip preserves outer corner pixels behind the grid. */
     wui_tk_rect2i rbox = wui_tk_rect2i_make(40, 40, 14 * cw, 6 * ch);

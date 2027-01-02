@@ -1375,7 +1375,7 @@ struct slot_entry {
     uint32_t op_index;
     uint32_t slot;
     wui_tk_rect2i slot_clip;
-    bool has_rclip;
+    bool needs_scene_clip;
     bool overlaps;
     bool covered_by_ui;
     bool duplicate;
@@ -1831,11 +1831,11 @@ static wui_tk_grid_result grid_draw_exec_slots(
     uint32_t entry_count = 0u;
     uint32_t entry_cap = (uint32_t)(sizeof(inline_entries) / sizeof(inline_entries[0]));
 
-    wui_tk_rect2i clip_stack[32];
-    int32_t clip_depth = 0;
-    uint32_t rclip_depths[16];
-    uint32_t rclip_count = 0u;
-    wui_tk_rect2i active = canvas_rect;
+    /* Pixel operation ink already includes every enclosing clip rectangle.
+     * Rounded corners still require the scene painter's mask. */
+    const wui_tk_scene_op_key *keys = scene->op_key_count == scene->op_count ? scene->op_keys : NULL;
+    uint32_t clip_depth = 0u;
+    uint32_t rounded_depth = 0u;
 
     for (uint32_t i = 0u; gh && i < scene->op_count; i++) {
         const wui_tk_scene_op *op = &scene->ops[i];
@@ -1843,26 +1843,20 @@ static wui_tk_grid_result grid_draw_exec_slots(
             continue;
         }
         if (op->kind == WUI_TK_OP_PUSH_CLIP) {
-            if (clip_depth < 32) {
-                clip_stack[clip_depth] = active;
-                active = wui_tk_rect2i_intersect(active, op->bounds_px);
-            }
             clip_depth++;
-            bool any_r = op->corner_radii[0] > 0.0f || op->corner_radii[1] > 0.0f ||
-                         op->corner_radii[2] > 0.0f || op->corner_radii[3] > 0.0f;
-            if (any_r && rclip_count < 16u) {
-                rclip_depths[rclip_count++] = (uint32_t)clip_depth;
+            if (!rounded_depth &&
+                (op->corner_radii[0] > 0.0f || op->corner_radii[1] > 0.0f ||
+                 op->corner_radii[2] > 0.0f || op->corner_radii[3] > 0.0f)) {
+                rounded_depth = clip_depth;
             }
             continue;
         }
         if (op->kind == WUI_TK_OP_POP_CLIP) {
-            if (clip_depth > 0) {
-                while (rclip_count > 0u && rclip_depths[rclip_count - 1u] >= (uint32_t)clip_depth) {
-                    rclip_count--;
-                }
-                if (--clip_depth < 32) {
-                    active = clip_stack[clip_depth];
-                }
+            if (clip_depth == rounded_depth) {
+                rounded_depth = 0u;
+            }
+            if (clip_depth) {
+                clip_depth--;
             }
             continue;
         }
@@ -1884,7 +1878,8 @@ static wui_tk_grid_result grid_draw_exec_slots(
             wui_tk_grid_surface_invalidate(&sh->surface);
             sh->has_meta = false;
         }
-        wui_tk_rect2i slot_clip = wui_tk_rect2i_intersect(active, op->bounds_px);
+        wui_tk_rect2i slot_clip = wui_tk_rect2i_intersect(
+            canvas_rect, keys ? keys[i].ink : op->bounds_px);
         if (!populated || !wui_tk_rect2i_overlaps(slot_clip, gv->rect)) {
             continue;
         }
@@ -1917,7 +1912,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
             .op_index = i,
             .slot = op->data_offset,
             .slot_clip = slot_clip,
-            .has_rclip = rclip_count > 0u,
+            .needs_scene_clip = rounded_depth || (!keys && clip_depth),
             .overlaps = overlaps,
             .duplicate = dup,
         };
@@ -1946,8 +1941,8 @@ static wui_tk_grid_result grid_draw_exec_slots(
                 e->touched_by_ui = true;
             }
         }
-        /* Rounded-clip slots delegate dirty redraws to Phase 2 so rclip_save masks corners. */
-        if ((e->has_rclip || e->overlaps) && !e->covered_by_ui && gh) {
+        /* Replay changed slots in scene order when clipping or overlap requires it. */
+        if ((e->needs_scene_clip || e->overlaps) && !e->covered_by_ui && gh) {
             struct slot_history *sh = &gh->slots[e->slot];
             const wui_tk_grid_view *gv = &frame->grid_slots[e->slot];
             wui_tk_font_instance *gfont = NULL;
@@ -1991,7 +1986,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
 
     for (uint32_t k = 0u; gh && k < entry_count; k++) {
         const struct slot_entry *e = &entries[k];
-        if (e->covered_by_ui || e->has_rclip || e->overlaps) {
+        if (e->covered_by_ui || e->needs_scene_clip || e->overlaps) {
             continue;
         }
         struct slot_history *sh = &gh->slots[e->slot];
