@@ -1659,7 +1659,7 @@ static void test_fixed_strike_size(void) {
         return;
     }
     wui_tk_raster_bitmap bm = {0};
-    void *face = be->open_memory_face(sys, (const uint8_t *)test_bdf, sizeof(test_bdf) - 1u, 0, NULL);
+    void *face = be->open_memory_face(sys, (const uint8_t *)test_bdf, sizeof(test_bdf) - 1u, NULL, 0, NULL);
     /* FreeType can be built without the BDF driver. */
     if (face) {
 #ifndef _WIN32
@@ -1687,7 +1687,7 @@ static void test_fixed_strike_size(void) {
         size_t len;
         uint8_t *bytes = read_entire_file(path, &len);
         assert(bytes);
-        face = be->open_memory_face(sys, bytes, len, 0, NULL);
+        face = be->open_memory_face(sys, bytes, len, NULL, 0, NULL);
         assert(face);
         uint32_t glyph = be->nominal_glyph(face, 0x1F355u);
         assert(glyph);
@@ -1727,7 +1727,7 @@ static void test_named_instance_weight(void) {
         static const uint32_t want[] = { 400u, 400u, 900u };
         for (uint32_t instance = 0u; instance < 3u; instance++) {
             wui_tk_font_source meta = {0};
-            void *face = sys->backend->open_memory_face(sys, bytes, len, instance << 16, &meta);
+            void *face = sys->backend->open_memory_face(sys, bytes, len, NULL, instance << 16, &meta);
             assert(face);
             assert(meta.weight == want[instance] && !meta.is_italic);
             sys->backend->close_face(sys, face);
@@ -1747,7 +1747,7 @@ static void test_layered_color_glyph(void) {
                                                  sizeof(bytes));
         assert(len > 0u);
         wui_tk_font_source meta = {0};
-        void *face = sys->backend->open_memory_face(sys, bytes, len, 0u, &meta);
+        void *face = sys->backend->open_memory_face(sys, bytes, len, NULL, 0u, &meta);
         assert(face && meta.has_color);
         wui_tk_raster_bitmap bm = {0};
         const float scale = 20.0f / WUI_TK_FONT_REF_SIZE_PX;

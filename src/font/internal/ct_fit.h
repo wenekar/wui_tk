@@ -12,6 +12,7 @@ typedef struct wui_tk_ct_metrics {
         int side;           /* 1 for the top of letters, -1 for their bottom, 0 if unknown. */
     } heights[6];
     double stem; /* Thickness of a vertical stem, or 0 if the font has no Latin letters. */
+    bool east_asian; /* The font has Chinese characters, kana, or Hangul. */
     bool measured;
 } wui_tk_ct_metrics;
 

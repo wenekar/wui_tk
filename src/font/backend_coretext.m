@@ -208,43 +208,70 @@ static uint64_t ct_family_hash(CTFontRef font) {
     return hash;
 }
 
-/* CGFontCreateWithDataProvider() opens the first face of a font collection, so a later
- * collection face opens through the descriptors that Core Text enumerates in collection
- * order. */
-static CTFontRef ct_font_from_data(const uint8_t *bytes, size_t len, uint32_t collection_index) {
+/* Reads the PostScript name of face, or returns false. */
+static bool ct_postscript_name(hb_face_t *face, char *out, size_t cap) {
+    unsigned int len = (unsigned int)cap;
+    return hb_ot_name_get_utf8(face, HB_OT_NAME_ID_POSTSCRIPT_NAME, HB_LANGUAGE_INVALID, &len, out) > 0u;
+}
+
+/* Returns the descriptor of collection face index, or NULL. Core Text lists every named instance of
+ * a variable face, so the position in descs matches the index only without such faces. */
+static CTFontDescriptorRef ct_find_descriptor(CFArrayRef descs, hb_face_t *face, uint32_t index) {
+    CFIndex count = descs ? CFArrayGetCount(descs) : 0;
+    char want[256];
+    if (ct_postscript_name(face, want, sizeof(want))) {
+        for (CFIndex i = 0; i < count; i++) {
+            CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, i);
+            CFStringRef ps = (CFStringRef)CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute);
+            char name[256];
+            bool same = ps && CFStringGetCString(ps, name, (CFIndex)sizeof(name), kCFStringEncodingUTF8) &&
+                        strcmp(name, want) == 0;
+            if (ps) CFRelease(ps);
+            if (same) {
+                return desc;
+            }
+        }
+    }
+    return (CFIndex)index < count ? (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, (CFIndex)index) : NULL;
+}
+
+/* Opens collection face index of the font in bytes, which face already reads. path is the file of
+ * bytes, or NULL. */
+static CTFontRef ct_open_font(const uint8_t *bytes, size_t len, const char *path, hb_face_t *face,
+                              uint32_t index) {
     CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
     if (!data) {
         return NULL;
     }
-    CTFontRef ct_font = NULL;
-    if (collection_index > 0u) {
-        if (@available(macOS 10.13, *)) {
-            CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(data);
-            if (descs) {
-                if ((CFIndex)collection_index < CFArrayGetCount(descs)) {
-                    CTFontDescriptorRef desc =
-                        (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, (CFIndex)collection_index);
-                    ct_font = CTFontCreateWithFontDescriptor(desc, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL);
-                }
-                CFRelease(descs);
-            }
+    CTFontRef font = NULL;
+    /* CGFontCreateWithDataProvider() opens the first face of a collection. */
+    CGDataProviderRef provider = index == 0u ? CGDataProviderCreateWithCFData(data) : NULL;
+    CGFontRef cg_font = provider ? CGFontCreateWithDataProvider(provider) : NULL;
+    if (cg_font) {
+        font = CTFontCreateWithGraphicsFont(cg_font, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL, NULL);
+        CGFontRelease(cg_font);
+    }
+    if (provider) {
+        CGDataProviderRelease(provider);
+    }
+    if (!font) {
+        CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(data);
+        if ((!descs || CFArrayGetCount(descs) == 0) && path) {
+            /* Core Text opens fonts with hvgl outlines, such as PingFang, only from their file. */
+            if (descs) CFRelease(descs);
+            CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8 *)path,
+                                                                   (CFIndex)strlen(path), false);
+            descs = url ? CTFontManagerCreateFontDescriptorsFromURL(url) : NULL;
+            if (url) CFRelease(url);
         }
-        CFRelease(data);
-        return ct_font;
+        CTFontDescriptorRef desc = ct_find_descriptor(descs, face, index);
+        if (desc) {
+            font = CTFontCreateWithFontDescriptor(desc, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL);
+        }
+        if (descs) CFRelease(descs);
     }
-    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
     CFRelease(data);
-    if (!provider) {
-        return NULL;
-    }
-    CGFontRef cg_font = CGFontCreateWithDataProvider(provider);
-    CGDataProviderRelease(provider);
-    if (!cg_font) {
-        return NULL;
-    }
-    ct_font = CTFontCreateWithGraphicsFont(cg_font, (CGFloat)WUI_TK_FONT_REF_SIZE_PX, NULL, NULL);
-    CGFontRelease(cg_font);
-    return ct_font;
+    return font;
 }
 
 enum { WUI_TK_CT_MAX_AXES = 16 };
@@ -288,28 +315,24 @@ static CTFontRef ct_font_at_instance(CTFontRef font, hb_face_t *face, unsigned i
 }
 
 static void *ct_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *bytes, size_t len,
-                                    uint32_t face_index, wui_tk_font_source *out_meta) {
+                                    const char *path, uint32_t face_index,
+                                    wui_tk_font_source *out_meta) {
     (void)sys;
     if (!bytes || len == 0u) {
         return NULL;
     }
     uint32_t collection_index = face_index & 0xFFFFu;
-    CTFontRef ct_font = ct_font_from_data(bytes, len, collection_index);
-    if (!ct_font) {
-        return NULL;
-    }
-
     hb_blob_t *blob = hb_blob_create((const char *)bytes, (unsigned int)len, HB_MEMORY_MODE_READONLY, NULL, NULL);
     hb_face_t *hb_face = blob ? hb_face_create(blob, (unsigned int)collection_index) : NULL;
     hb_font_t *hb_font = hb_face ? hb_font_create(hb_face) : NULL;
     if (hb_font) {
         hb_ot_font_set_funcs(hb_font);
     }
-    if (!blob || !hb_face || !hb_font) {
+    CTFontRef ct_font = hb_font ? ct_open_font(bytes, len, path, hb_face, collection_index) : NULL;
+    if (!ct_font) {
         if (hb_font) hb_font_destroy(hb_font);
         if (hb_face) hb_face_destroy(hb_face);
         if (blob) hb_blob_destroy(blob);
-        CFRelease(ct_font);
         return NULL;
     }
     hb_font_set_scale(hb_font, WUI_TK_FONT_REF_SIZE_PX * 64, WUI_TK_FONT_REF_SIZE_PX * 64);
@@ -700,21 +723,28 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
 }
 
 /* Returns the index of the face whose PostScript name is ps_name inside the font collection
- * at path, or 0 for a single-face file or an unmatched name. */
+ * at path, or 0 for a single-face file or an unmatched name. A named instance, such as
+ * Name-Regular, can belong to a face that the file calls Name-Default, so without an exact match
+ * the first face with the same name before the hyphen counts. */
 static uint32_t ct_collection_index(const char *path, const char *ps_name) {
     hb_blob_t *blob = hb_blob_create_from_file(path);
     unsigned int count = blob ? hb_face_count(blob) : 0u;
+    size_t family_len = strcspn(ps_name, "-");
     uint32_t found = 0u;
+    bool same_family = false;
     for (unsigned int i = 0u; count > 1u && i < count; i++) {
         hb_face_t *face = hb_face_create(blob, i);
         char name[256];
-        unsigned int name_len = (unsigned int)sizeof(name);
-        unsigned int full = hb_ot_name_get_utf8(face, HB_OT_NAME_ID_POSTSCRIPT_NAME,
-                                                HB_LANGUAGE_INVALID, &name_len, name);
+        bool named = ct_postscript_name(face, name, sizeof(name));
         hb_face_destroy(face);
-        if (full > 0u && strcmp(name, ps_name) == 0) {
+        if (named && strcmp(name, ps_name) == 0) {
             found = i;
             break;
+        }
+        if (named && !same_family && strcspn(name, "-") == family_len &&
+            strncmp(name, ps_name, family_len) == 0) {
+            found = i;
+            same_family = true;
         }
     }
     hb_blob_destroy(blob);

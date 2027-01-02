@@ -318,6 +318,12 @@ void wui_tk_ct_measure(CTFontRef font, CGFloat scale, wui_tk_ct_metrics *out) {
         out->heights[i].row = fabs(row - flat) < 1.0 ? row : round(flat);
     }
 
+    static const UniChar east_asian[] = { 0x4E00, 0x3042, 0xAC00 };
+    for (size_t i = 0; i < sizeof(east_asian) / sizeof(east_asian[0]); i++) {
+        CGGlyph sample;
+        out->east_asian |= CTFontGetGlyphsForCharacters(font, &east_asian[i], &sample, 1);
+    }
+
     UniChar letter = 'H';
     CGGlyph glyph;
     ct_outline o;
@@ -381,7 +387,10 @@ CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, const wui_tk_ct_metrics *
         double over = fmax(-e->at, e->at - advance);
         joins |= e->flat && e->length >= em * 0.05 && over >= em * -0.005 && over < em * 0.25;
     }
-    if (joins) {
+    /* Chinese characters, kana, and Hangul fill a square instead of sharing heights. Each would
+     * move by a different amount, and a line of them would look uneven. */
+    bool square = metrics->east_asian && advance >= em * 0.8;
+    if (joins || square) {
         CGPathRelease(path);
         return NULL;
     }

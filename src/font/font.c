@@ -1243,7 +1243,7 @@ static wui_tk_status font_acquire_shared_face_locked(
 
     wui_tk_font_source meta;
     memset(&meta, 0, sizeof(meta));
-    void *be_face = sys->backend->open_memory_face(sys, blob->bytes, blob->len, face_index, &meta);
+    void *be_face = sys->backend->open_memory_face(sys, blob->bytes, blob->len, blob->path, face_index, &meta);
     if (!be_face) {
         return WUI_TK_ERR_VALIDATION;
     }

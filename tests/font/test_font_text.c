@@ -1699,10 +1699,9 @@ static void test_run_cache_atlas_updates(void) {
     printf("test_font_text: run cache atlas updates OK\n");
 }
 
-/* Returns the advances of glyph 'W' at size_px from the shaper and from the rasterizer. */
-static void glyph_advances(wui_tk_font_system *sys, const wui_tk_font_source *src, float size_px,
-                           float *shaped, float *rastered) {
-    const uint32_t cp = (uint32_t)'W';
+/* Returns the advances of the glyph of cp at size_px from the shaper and from the rasterizer. */
+static void glyph_advances(wui_tk_font_system *sys, const wui_tk_font_source *src, uint32_t cp,
+                           float size_px, float *shaped, float *rastered) {
     wui_tk_be_shaped_glyph glyph;
     uint32_t count = 0u;
     void *face = src->shared_face->be_face;
@@ -1750,7 +1749,7 @@ static void test_freetype_stems(void) {
         assert(phases_share_ink(sys, src, 10.0f, 2.0f) == (i < 2));
         assert(!phases_share_ink(sys, src, 24.0f, 1.0f));
         float shaped, rastered;
-        glyph_advances(sys, src, 10.0f, &shaped, &rastered);
+        glyph_advances(sys, src, 'W', 10.0f, &shaped, &rastered);
         assert(shaped == rastered);
         sys->hint_style = WUI_TK_FONT_HINT_NONE;
         assert(!phases_share_ink(sys, src, 10.0f, 1.0f));
@@ -1939,6 +1938,43 @@ static void test_core_text_columns(void) {
     printf("test_font_text: Core Text columns OK\n");
 }
 
+/* Core Text finds a face for every script, and its glyphs come from the face that shapes the text.
+ * These scripts use collections of variable faces, and PingFang has hvgl outlines. */
+static void test_core_text_scripts(void) {
+    static const struct { const char *name; uint32_t cp; bool square; } scripts[] = {
+        { "Simplified Chinese", 0x6D4Bu, true }, { "Traditional Chinese", 0x9AD4u, true },
+        { "Kana", 0x304Bu, true }, { "Hangul", 0xD55Cu, true },
+        { "Tamil", 0x0BAEu, false }, { "Thai", 0x0E29u, false },
+    };
+    wui_tk_font_session *s = NULL;
+    assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
+    wui_tk_font_system *sys = wui_tk_font_shared_system(s);
+    assert(sys != NULL);
+    bool core_text = strcmp(sys->backend->name, "coretext") == 0;
+    for (size_t i = 0u; core_text && i < sizeof(scripts) / sizeof(scripts[0]); i++) {
+        for (uint32_t role = WUI_TK_FONT_REGULAR; role <= WUI_TK_FONT_BOLD; role++) {
+            uint32_t idx = wui_tk_font_resolve_source_locked(sys, role, scripts[i].cp, 0u);
+            if (idx == 0u) {
+                fprintf(stderr, "no face for %s\n", scripts[i].name);
+            }
+            assert(idx != 0u);
+            const wui_tk_font_source *src = source_at(sys, idx);
+            float shaped = 0.0f, rastered = 0.0f;
+            /* Core Text adds tracking to its system fonts, up to 0.02 em. */
+            glyph_advances(sys, src, scripts[i].cp, 64.0f, &shaped, &rastered);
+            if (fabsf(shaped - rastered) >= 1.5f) {
+                fprintf(stderr, "%s: shaped %.2f, drawn %.2f\n", scripts[i].name, (double)shaped, (double)rastered);
+            }
+            assert(fabsf(shaped - rastered) < 1.5f);
+            /* Characters that fill a square keep their outlines, so that a line of them is even. */
+            assert(!scripts[i].square ||
+                   !core_text_hint_changes(sys, src->shared_face->be_face, scripts[i].cp, 16.0f, 1.0f));
+        }
+    }
+    wui_tk_font_done_session(s);
+    printf("test_font_text: Core Text scripts OK\n");
+}
+
 /* A session without attached faces draws each role with a system face of that role's style. */
 static void test_role_system_faces(void) {
     static const char *const samples[] = { "iiii", "WWWW", "\xE6\xBC\xA2" };
@@ -1972,7 +2008,7 @@ static void test_role_system_faces(void) {
             for (size_t i = 0u; i < 2u; i++) {
                 const wui_tk_font_source *src = &sys->sources[sys->roles[roles[i]].sys_indices[0] - 1u];
                 float rastered = 0.0f;
-                glyph_advances(sys, src, 64.0f, &advance[i], &rastered);
+                glyph_advances(sys, src, 'W', 64.0f, &advance[i], &rastered);
                 /* Core Text adds tracking to the system font. Two different instances would
                  * differ by several times this tolerance. */
                 assert(fabsf(rastered - advance[i]) < 0.5f);
@@ -2013,6 +2049,7 @@ int main(void) {
     test_core_text_stems();
     test_core_text_rows();
     test_core_text_columns();
+    test_core_text_scripts();
 #ifndef WUI_TK_USE_CORETEXT
     test_freetype_stems();
 #endif

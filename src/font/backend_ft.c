@@ -686,7 +686,9 @@ static void ft_be_destroy(wui_tk_font_system *sys) {
 }
 
 static void *ft_be_open_memory_face(wui_tk_font_system *sys, const uint8_t *bytes, size_t len,
-                                    uint32_t face_index, wui_tk_font_source *out_meta) {
+                                    const char *path, uint32_t face_index,
+                                    wui_tk_font_source *out_meta) {
+    (void)path;
     wui_tk_ft_state *st = (wui_tk_ft_state *)sys->backend_state;
     if (!st || !st->ft_lib || !bytes || len == 0u || len > (size_t)LONG_MAX || len > (size_t)UINT_MAX) {
         return NULL;

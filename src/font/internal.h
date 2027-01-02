@@ -383,8 +383,10 @@ typedef struct wui_tk_font_backend {
     const char *name;
     bool (*init)(wui_tk_font_system *sys);
     void (*destroy)(wui_tk_font_system *sys);
+    /* Opens a face of the font in bytes, which outlive the face. path is the file that bytes
+     * come from, or NULL. */
     void *(*open_memory_face)(wui_tk_font_system *sys, const uint8_t *bytes, size_t len,
-                              uint32_t face_index, wui_tk_font_source *out_meta);
+                              const char *path, uint32_t face_index, wui_tk_font_source *out_meta);
     void (*close_face)(wui_tk_font_system *sys, void *be_face);
     uint32_t (*nominal_glyph)(void *be_face, uint32_t cp);
     bool (*shape_run)(wui_tk_font_system *sys, void *be_face, const uint32_t *cps,
