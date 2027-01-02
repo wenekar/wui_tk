@@ -146,35 +146,25 @@ endif
 
 subdir('src')
 
-# Unit tests call private functions that the Windows DLL does not export.
-dll_args = has_win32 and (get_option('examples') or get_option('default_library') != 'static') ? ['-DYASL_BUILD_DLL=1'] : []
-if get_option('examples') or (has_win32 and get_option('tests') and get_option('default_library') != 'static')
-    yasl_lib = both_libraries(
-        'yasl',
-        sources,
-        c_args: dll_args,
-        version: meson.project_version(),
-        # Until 1.0, every minor release may break the ABI.
-        soversion: '0.2',
-        include_directories: inc,
-        dependencies: deps,
-        gnu_symbol_visibility: 'hidden',
-        install: get_option('install'),
-    )
+# Tests check the shared exports and call private functions through the
+# static library. The examples also exercise both ways of linking YASL.
+build_both = get_option('examples') or get_option('tests')
+build_dll = has_win32 and (build_both or get_option('default_library') != 'static')
+library_args = {
+    'c_args': build_dll ? ['-DYASL_BUILD_DLL=1'] : [],
+    'version': meson.project_version(),
+    # Until 1.0, every minor release may break the ABI.
+    'soversion': '0.2',
+    'include_directories': inc,
+    'dependencies': deps,
+    'gnu_symbol_visibility': 'hidden',
+    'install': get_option('install'),
+}
+if build_both
+    yasl_lib = both_libraries('yasl', sources, kwargs: library_args)
     yasl_dep_lib = yasl_lib.get_static_lib()
 else
-    yasl_lib = library(
-        'yasl',
-        sources,
-        c_args: dll_args,
-        version: meson.project_version(),
-        # Until 1.0, every minor release may break the ABI.
-        soversion: '0.2',
-        include_directories: inc,
-        dependencies: deps,
-        gnu_symbol_visibility: 'hidden',
-        install: get_option('install'),
-    )
+    yasl_lib = library('yasl', sources, kwargs: library_args)
     yasl_dep_lib = yasl_lib
 endif
 
