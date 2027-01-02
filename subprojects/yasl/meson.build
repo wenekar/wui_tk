@@ -146,9 +146,10 @@ endif
 
 subdir('src')
 
-# Tests check the shared exports and call private functions through the
-# static library. The examples also exercise both ways of linking YASL.
-build_both = get_option('examples') or get_option('tests')
+# Private tests link statically. Outside Windows the suite also checks the
+# shared exports. Examples exercise both ways of linking YASL.
+test_both = get_option('tests') and (not has_win32 or get_option('default_library') != 'static')
+build_both = get_option('examples') or test_both
 build_dll = has_win32 and (build_both or get_option('default_library') != 'static')
 library_args = {
     'c_args': build_dll ? ['-DYASL_BUILD_DLL=1'] : [],
@@ -194,20 +195,13 @@ if get_option('install')
 endif
 
 
-if get_option('examples')
+test_examples = system == 'linux' and get_option('tests') and get_option('integration_tests')
+if get_option('examples') or test_examples
     hello_example = executable(
         'yasl-hello',
         'examples/hello.c',
         include_directories: inc,
         link_with: yasl_lib.get_shared_lib(),
-    )
-
-    interactive_example = executable(
-        'yasl-example',
-        'examples/simple_window.c',
-        include_directories: inc,
-        link_with: yasl_lib.get_shared_lib(),
-        dependencies: deps,
     )
 
     tablet_example = executable(
@@ -223,6 +217,16 @@ if get_option('examples')
             dependencies: yasl_dep,
         )
     endif
+endif
+
+if get_option('examples')
+    interactive_example = executable(
+        'yasl-example',
+        'examples/simple_window.c',
+        include_directories: inc,
+        link_with: yasl_lib.get_shared_lib(),
+        dependencies: deps,
+    )
 
     if has_gl_surfaces
         game_example = executable(

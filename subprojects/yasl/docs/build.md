@@ -25,7 +25,7 @@ meson test -C build --print-errorlogs
 | `cocoa_picker_test` | `false` | Native macOS desktop session accent picker integration test with a Turkish Q keyboard layout |
 | `install` | `true` | Library, header, and pkg-config installation |
 
-Tests and examples each use both the static and shared libraries. To build only one library, disable both with `-Dtests=false -Dexamples=false` and set `-Ddefault_library=static` or `-Ddefault_library=shared`.
+The examples and the Linux and macOS test suites use both the static and shared libraries. Linux integration tests build the hello, tablet, and notepad examples even when `examples` is off. To build only one library, disable tests and examples with `-Dtests=false -Dexamples=false` and set `-Ddefault_library=static` or `-Ddefault_library=shared`.
 
 ## Build dependencies
 
