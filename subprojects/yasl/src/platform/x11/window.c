@@ -4652,6 +4652,8 @@ static void dispatch(struct yasl_private_display *base)
             handle_client_message(d, s, &event.xclient);
             break;
         case FocusIn: case FocusOut: {
+            /* A window manager shortcut grabs the keyboard for a moment without moving the focus. */
+            if (event.xfocus.mode == NotifyGrab || event.xfocus.mode == NotifyUngrab) break;
             bool focused = event.type == FocusIn;
             s->focused = focused;
             if (!focused) {

@@ -473,6 +473,36 @@ static void check_keymap_without_geometry(struct yasl_private_display *display,
     (void)next_type(display, YASL_PRIVATE_EVENT_KEY);
 }
 
+/* A window manager shortcut grabs the keyboard and releases it again. The window keeps its focus
+ * throughout, so the application must not see it leave. */
+static void check_keyboard_grab_keeps_focus(struct yasl_private_display *display,
+                                            struct x11_surface *s)
+{
+    struct x11_display *d = (struct x11_display *)display;
+    static const struct { int type, mode; bool reported; } cases[] = {
+        {FocusIn, NotifyNormal, true},
+        {FocusOut, NotifyGrab, false},
+        {FocusIn, NotifyUngrab, false},
+        {FocusOut, NotifyWhileGrabbed, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        drain_display_events(display);
+        XEvent event = {.xfocus = {.type = cases[i].type, .display = d->native,
+            .window = s->window, .mode = cases[i].mode, .detail = NotifyNonlinear}};
+        assert(XSendEvent(d->native, s->window, False, NoEventMask, &event));
+        XSync(d->native, False);
+        dispatch(display);
+        int focus_events = 0;
+        struct yasl_private_event queued;
+        while (yasl_private_display_poll_event(display, &queued)) {
+            if (queued.type != YASL_PRIVATE_EVENT_FOCUS) continue;
+            assert(queued.focus.focused == (cases[i].type == FocusIn));
+            focus_events++;
+        }
+        assert(focus_events == (cases[i].reported ? 1 : 0));
+    }
+}
+
 int main(void)
 {
     struct yasl_private_display_spec ds = {.backend = YASL_PRIVATE_BACKEND_X11};
@@ -528,6 +558,7 @@ int main(void)
     free(symbols);
     XFree(saved);
     check_key_events(base, s);
+    check_keyboard_grab_keeps_focus(base, s);
     check_unaccelerated(base, s);
     check_drop_position(base, s);
     s->ic = saved_ic;
