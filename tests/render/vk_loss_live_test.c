@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define SKIP 77
 
@@ -92,6 +93,7 @@ typedef struct loss_state {
     wui_tk_gpu_native_handles device;
     wui_tk_scene scene;
     unsigned attached; /* Windows that took the device since the last injection. */
+    bool delay_acquire;
     unsigned released;
     unsigned presented[N_WINDOWS];
 } loss_state;
@@ -103,6 +105,10 @@ typedef struct window_state {
 
 static void *acquire_device(void *ud) {
     loss_state *st = ud;
+    if (st->delay_acquire) {
+        st->delay_acquire = false;
+        return NULL;
+    }
     device_result = VK_SUCCESS;
     surface_result = VK_SUCCESS;
     if (!wui_tk_renderer_native_gpu_device(st->renderer, &st->device)) {
@@ -115,6 +121,8 @@ static void *acquire_device(void *ud) {
 
 static void release_device(void *ud) {
     loss_state *st = ud;
+    /* One window can already be drawing with the replacement when another retries. */
+    assert(st->attached == 0u);
     st->released++;
     wui_tk_renderer_drop_gpu(st->renderer);
 }
@@ -155,7 +163,39 @@ static void expect_frames(struct yasl_loop *loop, loss_state *st, wui_tk_yasl_wi
     }
 }
 
+static unsigned lookups;
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL unavailable(VkInstance instance, const char *name) {
+    (void)instance;
+    (void)name;
+    ++lookups;
+    return NULL;
+}
+
+static void test_reacquire_after_failed_restart(void) {
+    PFN_vkGetInstanceProcAddr resolver = unavailable;
+    wui_tk_renderer_desc desc = {0};
+    memcpy(&desc.gpu.vk_get_instance_proc_addr, &resolver, sizeof(resolver));
+    wui_tk_renderer *renderer = wui_tk_renderer_create(&desc);
+    assert(renderer && lookups);
+    unsigned initial = lookups;
+    wui_tk_gpu_native_handles handles;
+    assert(!wui_tk_renderer_native_gpu_device(renderer, &handles));
+    assert(!wui_tk_renderer_start_gpu(renderer));
+    assert(lookups == initial);
+
+    /* A host retries a lost device on a timer. It releases the device once. */
+    wui_tk_renderer_drop_gpu(renderer);
+    assert(!wui_tk_renderer_native_gpu_device(renderer, &handles));
+    assert(lookups > initial);
+    unsigned failed = lookups;
+    assert(!wui_tk_renderer_native_gpu_device(renderer, &handles));
+    assert(lookups > failed);
+    wui_tk_renderer_destroy(renderer);
+}
+
 int main(void) {
+    test_reacquire_after_failed_restart();
     if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) {
         fprintf(stderr, "vk_loss_live: skipped, no display\n");
         return SKIP;
@@ -215,6 +255,7 @@ int main(void) {
 
         for (int i = 0; i < 2; i++) {
             st.attached = st.released = 0u;
+            st.delay_acquire = i == 1;
             device_result = VK_ERROR_DEVICE_LOST;
             expect_frames(loop, &st, windows);
             assert(st.released >= 1u);

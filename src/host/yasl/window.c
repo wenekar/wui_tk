@@ -517,7 +517,17 @@ static uint64_t window_gpu_recover(void *userdata, uint64_t id, uint64_t interva
                 }
             } else if (step == RELEASE && device_lost && x->release_device) {
                 x->release_device(x->device_ud);
-            } else if (step == ATTACH && !x->display_lost) {
+            } else if (step == ATTACH) {
+                if (device_lost && x->release_device) {
+                    /* A later retry must not release a replacement device that another
+                     * window already uses. Only the surface still needs attaching. */
+                    x->gpu_device = (wui_tk_gpu_native_handles){0};
+                    x->has_gpu_device = false;
+                    x->gpu_loss = WUI_TK_GPU_LOSS_SURFACE;
+                }
+                if (x->display_lost) {
+                    continue;
+                }
                 if (window_gpu_attach(x)) {
                     wui_tk_yasl_window_repaint_all(x);
                     wui_tk_yasl_window_native_request_draw(x, x->surface);

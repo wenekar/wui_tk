@@ -66,7 +66,8 @@ WUI_TK_EXPORT wui_tk_gpu_context *wui_tk_renderer_gpu(wui_tk_renderer *r);
  * Returns true if an active GPU context exists on r. */
 WUI_TK_EXPORT bool wui_tk_renderer_start_gpu(wui_tk_renderer *r);
 
-/* Releases the GPU context owned by r and frees GPU resources. Ignores NULL. */
+/* Releases the GPU context and allows the renderer to start it again. Release all
+ * targets and native surfaces that use the context first. Ignores NULL. */
 WUI_TK_EXPORT void wui_tk_renderer_drop_gpu(wui_tk_renderer *r);
 
 /* Releases idle GPU resources when no GPU submissions are in flight.
@@ -74,7 +75,9 @@ WUI_TK_EXPORT void wui_tk_renderer_drop_gpu(wui_tk_renderer *r);
 WUI_TK_EXPORT bool wui_tk_renderer_idle_gpu(wui_tk_renderer *r);
 
 /* Starts the GPU backend if needed and populates out with its native Vulkan/Metal handles.
- * Returns true when a GPU context is active, false on CPU-only or GPU init failure. */
+ * Returns false if the GPU is disabled or initialization failed. After
+ * wui_tk_renderer_drop_gpu(), a host can retry this call after a failed restart.
+ * The handles remain valid until the renderer drops the context or is destroyed. */
 WUI_TK_EXPORT bool wui_tk_renderer_native_gpu_device(
     wui_tk_renderer *r, wui_tk_gpu_native_handles *out);
 

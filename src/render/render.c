@@ -40,7 +40,7 @@ struct wui_tk_renderer {
     bool has_atlas;
     bool atlas_from_font;
     bool disable_gpu;
-    bool gpu_tried;
+    bool gpu_start_failed;
     int isa;
     int cpu_threads;
     ptrdiff_t cache_bytes;
@@ -72,13 +72,11 @@ static wui_tk_image_handle renderer_image_resolve(void *user, wui_tk_image_handl
 }
 
 static void renderer_attach_gpu(wui_tk_renderer *r) {
-    if (r->gpu) {
-        wui_tk_gpu_set_image_resolver(r->gpu, renderer_image_resolve, r);
-        wui_tk_gpu_set_font_session(r->gpu, r->fonts);
-        r->images_need_gpu = wui_tk_slot_pool_count(&r->images) > 0u;
-        if (r->has_atlas && !r->atlas_from_font) {
-            (void)wui_tk_gpu_sync_glyph_atlas(r->gpu, &r->last_atlas);
-        }
+    wui_tk_gpu_set_image_resolver(r->gpu, renderer_image_resolve, r);
+    wui_tk_gpu_set_font_session(r->gpu, r->fonts);
+    r->images_need_gpu = wui_tk_slot_pool_count(&r->images) > 0u;
+    if (r->has_atlas && !r->atlas_from_font) {
+        (void)wui_tk_gpu_sync_glyph_atlas(r->gpu, &r->last_atlas);
     }
 }
 
@@ -283,11 +281,7 @@ wui_tk_renderer *wui_tk_renderer_create(const wui_tk_renderer_desc *desc) {
     (void)cfg.cpu_isa;
     r->isa = WUI_TK_ISA_SCALAR;
 #endif
-    if (!cfg.disable_gpu) {
-        r->gpu_tried = true;
-        r->gpu = wui_tk_gpu_create(&r->gpu_desc);
-        renderer_attach_gpu(r);
-    }
+    (void)wui_tk_renderer_start_gpu(r);
     return r;
 }
 
@@ -312,20 +306,27 @@ wui_tk_gpu_context *wui_tk_renderer_gpu(wui_tk_renderer *r) {
     return r ? r->gpu : NULL;
 }
 
-bool wui_tk_renderer_start_gpu(wui_tk_renderer *r) {
+static bool renderer_start_gpu(wui_tk_renderer *r, bool cache_failure) {
     if (!r || r->disable_gpu) {
         return false;
     }
     if (r->gpu) {
         return true;
     }
-    if (r->gpu_tried) {
+    if (r->gpu_start_failed) {
         return false;
     }
-    r->gpu_tried = true;
     r->gpu = wui_tk_gpu_create(&r->gpu_desc);
+    if (!r->gpu) {
+        r->gpu_start_failed = cache_failure;
+        return false;
+    }
     renderer_attach_gpu(r);
-    return r->gpu != NULL;
+    return true;
+}
+
+bool wui_tk_renderer_start_gpu(wui_tk_renderer *r) {
+    return renderer_start_gpu(r, true);
 }
 
 void wui_tk_renderer_drop_gpu(wui_tk_renderer *r) {
@@ -334,7 +335,7 @@ void wui_tk_renderer_drop_gpu(wui_tk_renderer *r) {
     }
     wui_tk_gpu_destroy(r->gpu);
     r->gpu = NULL;
-    r->gpu_tried = false;
+    r->gpu_start_failed = false;
     for (uint32_t i = 1u; i < r->image_cap; i++) {
         r->image_data[i].gpu = wui_tk_image_handle_nil();
     }
@@ -347,7 +348,7 @@ bool wui_tk_renderer_idle_gpu(wui_tk_renderer *r) {
 
 bool wui_tk_renderer_native_gpu_device(
     wui_tk_renderer *r, wui_tk_gpu_native_handles *out) {
-    if (!r || !wui_tk_renderer_start_gpu(r)) {
+    if (!renderer_start_gpu(r, false)) {
         return false;
     }
     return wui_tk_gpu_get_native_handles(r->gpu, out);
