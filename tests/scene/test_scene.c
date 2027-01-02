@@ -261,6 +261,35 @@ static void test_palette_builder(void) {
     assert(wui_tk_palette_builder_build(&b, &built, &err) == WUI_TK_ERR_VALIDATION);
 }
 
+/* The millisecond clock wraps. A widget that kept its colors, place, and angle for weeks must not
+ * start moving again. */
+static void test_settled_animation_survives_clock_wrap(void) {
+    wui_tk_anim_table table = {0};
+    wui_tk_anim_table_init(&table);
+    const wui_tk_color from = wui_tk_rgb(10, 20, 30);
+    const wui_tk_color to = wui_tk_rgb(200, 100, 50);
+    static const uint32_t times[] = { 1000u, 1100u, 5000u, 1100u + 0x80000000u + 10u };
+    for (size_t i = 0u; i < sizeof(times) / sizeof(times[0]); i++) {
+        const wui_tk_color target = i == 0u ? from : to;
+        const float place = i == 0u ? 0.0f : 40.0f;
+        wui_tk_instance box = {0};
+        wui_tk_instance turn = {0};
+        wui_tk_anim_table_begin_frame(&table, (uint32_t)i + 1u, times[i], WUI_TK_MOTION_SNAPPY);
+        wui_tk_anim_table_apply_box_colors(&table, 7u, target, target, 120u, 200u,
+                                           WUI_TK_EASING_EASE_OUT_CUBIC, 0u, &box);
+        wui_tk_anim_table_apply_spatial_glide(&table, 7u, place, place, 120u, 200u, false, 0u, &box);
+        wui_tk_anim_table_apply_rotation(&table, 7u, place, 120u, 200u, &turn);
+        wui_tk_color text = wui_tk_anim_table_animate_text_color(&table, 7u, target, 120u, 200u);
+        const bool moving = i == 1u;
+        assert((box.anim_duration_ms != 0u) == moving);
+        assert((box.delta_x != 0.0f) == moving);
+        assert((turn.angle_from_deg2 != turn.angle_to_deg2) == moving);
+        assert(wui_tk_color_eq(text, target) == !moving);
+        assert(wui_tk_anim_table_has_active_transitions(&table, times[i]) == moving);
+    }
+    wui_tk_anim_table_destroy(&table);
+}
+
 static void test_anim_table(void) {
     wui_tk_anim_table table = {0};
     wui_tk_anim_table_init(&table);
@@ -585,6 +614,7 @@ int main(void) {
     test_palette_builder();
     test_animations_and_springs();
     test_anim_table();
+    test_settled_animation_survives_clock_wrap();
     test_scene_and_slice_commit_translated();
     test_textured_tracking_fast_commit_and_batch_instances();
     test_image_filter_kinds();

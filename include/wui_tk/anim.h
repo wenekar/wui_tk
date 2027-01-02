@@ -134,7 +134,9 @@ WUI_TK_EXPORT void wui_tk_color_anim_retarget(wui_tk_color_anim *anim,
                                               uint16_t duration_ms,
                                               wui_tk_easing easing);
 
-/* Returns true while anim has remaining transition time past now_ms. */
+/* Returns true while anim has remaining transition time past now_ms. The millisecond clock
+ * wraps, so a settled transition looks active again about 25 days after it started. Set
+ * duration_ms to 0 to retire it. */
 WUI_TK_EXPORT bool wui_tk_color_anim_is_active(const wui_tk_color_anim *anim, uint32_t now_ms);
 
 /* Samples the decaying residual offset at now_ms (0.0f once settled). */
@@ -150,7 +152,8 @@ WUI_TK_EXPORT void wui_tk_scalar_anim_retarget(wui_tk_scalar_anim *anim,
                                                uint16_t duration_ms,
                                                wui_tk_easing easing);
 
-/* Returns true while anim has remaining transition time past now_ms. */
+/* Returns true while anim has remaining transition time past now_ms, with the clock limit of
+ * wui_tk_color_anim_is_active(). */
 WUI_TK_EXPORT bool wui_tk_scalar_anim_is_active(const wui_tk_scalar_anim *anim, uint32_t now_ms);
 
 /* Per-widget transition state stored across slice rebuilds.

@@ -544,6 +544,8 @@ void wui_tk_anim_table_begin_frame(
     table->preset = preset;
     if (preset == WUI_TK_MOTION_OFF) {
         table->latest_end_ms = now_ms;
+    } else if (table->latest_end_ms != 0u && !anim_end_after(table->latest_end_ms, now_ms)) {
+        table->latest_end_ms = 0u;
     }
 }
 
@@ -644,6 +646,9 @@ void wui_tk_anim_table_apply_box_colors(
             table->latest_end_ms = end_ms;
         }
     } else {
+        /* The millisecond clock wraps, so a settled transition would look active again later. */
+        state->fill.duration_ms = 0u;
+        state->border.duration_ms = 0u;
         inst->fill_from = state->fill.to;
         inst->fill_to = state->fill.to;
         inst->border_from = state->border.to;
@@ -722,6 +727,8 @@ void wui_tk_anim_table_apply_spatial_glide(
             table->latest_end_ms = end_ms;
         }
     } else {
+        state->offset_x.duration_ms = 0u;
+        state->offset_y.duration_ms = 0u;
         inst->delta_x = 0.0f;
         inst->delta_y = 0.0f;
     }
@@ -770,6 +777,7 @@ void wui_tk_anim_table_apply_rotation(
             table->latest_end_ms = end_ms;
         }
     } else {
+        state->angle_deg.duration_ms = 0u;
         int8_t deg2 = anim_quantize_angle_deg2(target_angle_deg);
         inst->angle_from_deg2 = deg2;
         inst->angle_to_deg2 = deg2;
@@ -797,6 +805,8 @@ wui_tk_color wui_tk_anim_table_animate_text_color(
         if (table->latest_end_ms == 0u || anim_end_after(end_ms, table->latest_end_ms)) {
             table->latest_end_ms = end_ms;
         }
+    } else {
+        state->text.duration_ms = 0u;
     }
     return wui_tk_color_anim_sample(&state->text, table->now_ms);
 }
