@@ -104,7 +104,16 @@ WUI_TK_EXPORT void wui_tk_app_get_info(const wui_tk_app *app, wui_tk_app_info *a
  * the active run from a retained widget callback. Ignores a NULL title. */
 WUI_TK_EXPORT void wui_tk_app_set_title(wui_tk_app *app, const char *title);
 
-/* Applies a theme and resolves the application CSS against it. An explicit compiled
+/* Uses the Linux desktop colors until the next successful wui_tk_app_set_theme().
+ * Call on the UI thread, usually from start. NULL selects the current run.
+ * A missing palette restores the last explicit theme or the initial preset.
+ * The YASL host watches for updates when available. Other hosts and runs without
+ * a watch can call again to refresh. Returns WUI_TK_OK on success, including
+ * a missing palette, WUI_TK_ERR_INVALID_ARG outside a run, or the load or CSS
+ * error on failure. Invalid updates leave the last good colors in place. */
+WUI_TK_EXPORT wui_tk_status wui_tk_app_follow_desktop_theme(wui_tk_app *app);
+
+/* Stops following the desktop and resolves application CSS against theme. A compiled
  * stylesheet supplies the CSS theme rules when present. Call on the UI thread and pass
  * NULL for app to use the current run. Returns WUI_TK_ERR_INVALID_ARG for an inactive
  * run or invalid theme, WUI_TK_ERR_OUT_OF_MEMORY on allocation failure, or

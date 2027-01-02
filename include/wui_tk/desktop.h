@@ -2,11 +2,14 @@
 #ifndef WUI_TK_DESKTOP_H
 #define WUI_TK_DESKTOP_H
 
-#include "wui_tk/palette.h"
+#include "wui_tk/css.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Published palette relative to the Linux user configuration directory. */
+#define WUI_TK_DESKTOP_PATH "wui_tk/desktop.css"
 
 /* A complete desktop palette, copied by value. The desktop supplies opaque
  * window colors. Light themes use light backgrounds and dark text. */
@@ -17,6 +20,12 @@ typedef struct wui_tk_desktop_theme {
     wui_tk_color selection_bg;
     bool light;
 } wui_tk_desktop_theme;
+
+/* Appends the desktop color variables and resolves existing CSS against them.
+ * Borrows theme for this call. Pass a caller-owned sheet. Returns a CSS error
+ * on failure or WUI_TK_ERR_INVALID_ARG for a NULL argument. */
+WUI_TK_EXPORT wui_tk_status wui_tk_css_append_desktop_theme(
+    wui_tk_css_sheet *sheet, const wui_tk_desktop_theme *theme);
 
 /* Reads the Linux user's published colors into atheme. Returns WUI_TK_ERR_NOT_FOUND
  * before the first publication, WUI_TK_ERR_VALIDATION for an invalid file,

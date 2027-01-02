@@ -1,10 +1,10 @@
 /* Exchange resolved colors across processes without exposing a desktop's
  * theme format, configuration, or widget selectors to applications. */
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "ui/desktop.h"
+#include "wui_tk/desktop.h"
 #include "ui/ui_internal.h"
 #include "wui_tk/platform.h"
 
@@ -91,7 +91,9 @@ static size_t format_css(const wui_tk_desktop_theme *theme, char css[CSS_CAPACIT
     return used + sizeof(roles) - 1u;
 }
 
-wui_tk_status wui_tk_desktop_theme_append(wui_tk_css_sheet *sheet, const wui_tk_desktop_theme *theme) {
+wui_tk_status wui_tk_css_append_desktop_theme(
+    wui_tk_css_sheet *sheet, const wui_tk_desktop_theme *theme) {
+    if (!sheet || !theme) return WUI_TK_ERR_INVALID_ARG;
     char css[CSS_CAPACITY];
     size_t len = format_css(theme, css);
     return len ? wui_tk_css_parse(sheet, wui_tk_str_from(css, len)) : WUI_TK_ERR_OVERFLOW;

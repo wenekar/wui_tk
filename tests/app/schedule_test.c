@@ -17,6 +17,10 @@
 #include "font/internal/shared.h"
 #include "../common/session_trace.h"
 #include "wui_tk/app.h"
+#ifdef __linux__
+#  include "../common/temp_path.h"
+#  include "wui_tk/desktop.h"
+#endif
 #include "wui_tk/damage.h"
 #include "wui_tk/font.h"
 #include "wui_tk/render.h"
@@ -996,6 +1000,64 @@ static void *post_from_worker(void *userdata) {
     return NULL;
 }
 
+#ifdef __linux__
+static void check_root_color(wui_tk_widget *root, wui_tk_color expected) {
+    wui_tk_surface_prepare(wui_tk_widget_surface(root));
+    assert(wui_tk_color_to_argb32(root->style.text_color) == wui_tk_color_to_argb32(expected));
+}
+
+static void start_desktop(wui_tk_app *app, void *userdata) {
+    wui_tk_widget *root = userdata;
+    const wui_tk_palette light = wui_tk_palette_preset(WUI_TK_THEME_LIGHT);
+    assert(wui_tk_app_follow_desktop_theme(NULL) == WUI_TK_OK);
+    check_root_color(root, light.text_primary);
+    wui_tk_desktop_theme theme = {.palette = light, .light = true};
+    theme.palette.text_primary = wui_tk_rgb(42, 15, 12);
+    assert(wui_tk_desktop_theme_publish(&theme) == WUI_TK_OK);
+    assert(wui_tk_app_follow_desktop_theme(app) == WUI_TK_OK);
+    check_root_color(root, theme.palette.text_primary);
+    theme.palette.text_primary = wui_tk_rgb(15, 17, 21);
+    assert(wui_tk_desktop_theme_publish(&theme) == WUI_TK_OK);
+    assert(wui_tk_app_follow_desktop_theme(NULL) == WUI_TK_OK);
+    check_root_color(root, theme.palette.text_primary);
+    assert(wui_tk_app_set_theme(app, WUI_TK_THEME_LIGHT) == WUI_TK_OK);
+    check_root_color(root, light.text_primary);
+    assert(wui_tk_app_follow_desktop_theme(app) == WUI_TK_OK);
+    check_root_color(root, theme.palette.text_primary);
+
+    char path[4160];
+    snprintf(path, sizeof(path), "%s/wui_tk/desktop.css", getenv("XDG_CONFIG_HOME"));
+    FILE *file = fopen(path, "w");
+    assert(file && fputs("invalid", file) >= 0 && fclose(file) == 0);
+    assert(wui_tk_app_follow_desktop_theme(app) == WUI_TK_ERR_VALIDATION);
+    check_root_color(root, theme.palette.text_primary);
+    assert(unlink(path) == 0);
+    assert(wui_tk_app_follow_desktop_theme(app) == WUI_TK_OK);
+    check_root_color(root, light.text_primary);
+    wui_tk_app_request_quit(app);
+}
+
+static void test_desktop_theme(void) {
+    g_host = (fake_host){ .mode = MODE_TASKS, .refresh_ns = FAST_REFRESH_NS };
+    char home[4096], dir[4150];
+    assert(wui_tk_test_temp_dir(home, sizeof(home), "app-desktop-XXXXXX"));
+    char *old = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
+    assert(setenv("XDG_CONFIG_HOME", home, 1) == 0);
+    assert(wui_tk_app_follow_desktop_theme(NULL) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    assert(root && wui_tk_widget_set_class(root, "task-root") == WUI_TK_OK);
+    assert(wui_tk_app_run(&(wui_tk_app_desc){
+        .root = root, .fonts = g_shared_fonts, .renderer = WUI_TK_APP_RENDERER_CPU,
+        .theme = WUI_TK_THEME_LIGHT, .userdata = root, .start = start_desktop,
+        .css = ":root { --label: var(--text); } .task-root { color: var(--label); }",
+    }) == WUI_TK_OK);
+    assert((old ? setenv("XDG_CONFIG_HOME", old, 1) : unsetenv("XDG_CONFIG_HOME")) == 0);
+    free(old);
+    snprintf(dir, sizeof(dir), "%s/wui_tk", home);
+    assert(rmdir(dir) == 0 && rmdir(home) == 0);
+}
+#endif
+
 static void start_tasks(wui_tk_app *app, void *userdata) {
     task_case *test = userdata;
     test->app = app;
@@ -1181,6 +1243,9 @@ int main(void) {
     assert(run_mode(MODE_BLOCKED_PUMP, REFRESH_NS, 0u) == WUI_TK_ERR_OUT_OF_MEMORY &&
            g_host.blocked_done);
     run_tasks_while_suspended();
+#ifdef __linux__
+    test_desktop_theme();
+#endif
     invalid_app_css_test();
     run_idle_hover_and_cursor_test(WUI_TK_APP_RENDERER_CPU, MODE_IDLE_HOVER_AND_CURSOR);
 #ifdef WUI_TK_ENABLE_CELL_GRID

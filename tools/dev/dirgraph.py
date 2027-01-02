@@ -68,6 +68,7 @@ PUBLIC_HEADER_MODULES = {
     "wui_tk/grid.h": "render",
     "wui_tk/ui.h": "ui",
     "wui_tk/css.h": "ui",
+    "wui_tk/desktop.h": "ui",
     "wui_tk/look.h": "ui",
     "wui_tk/custom.h": "ui",
     "wui_tk/dpi.h": "ui",

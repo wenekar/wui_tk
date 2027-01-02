@@ -163,6 +163,10 @@ typedef struct wui_tk_app_window_ops {
  * (Meson) / wui_tk::app (CMake) target when the yasl host backend is enabled. */
 WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_yasl_app_window_ops;
 
+/* Returns the loop borrowed from an open YASL app window until the host closes it.
+ * Available only in the app runner built with the YASL adapter. */
+struct yasl_loop *wui_tk_yasl_app_loop(const wui_tk_app_window *window);
+
 /* Window host adapter operations table backed by SDL3. Compiled only into the wui_tk-app
  * (Meson) / wui_tk::app (CMake) target when the SDL3 host backend is enabled. */
 WUI_TK_EXPORT extern const wui_tk_app_window_ops wui_tk_sdl3_app_window_ops;

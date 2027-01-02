@@ -7,7 +7,7 @@
 #endif
 
 #include "host/yasl/watch_internal.h"
-#include "ui/desktop.h"
+#include "wui_tk/desktop.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -268,7 +268,7 @@ struct wui_tk_fs_watch *wui_tk_yasl_watch_desktop_theme(
      * exclude the publisher's temporary file before coalescing changes. */
     *strrchr(path, '/') = '\0';
     struct wui_tk_fs_watch *watch = wui_tk_fs_watch_add(loop, path, callback, context);
-    if (watch) watch->basename = WUI_TK_DESKTOP_FILE;
+    if (watch) watch->basename = strrchr(WUI_TK_DESKTOP_PATH, '/') + 1;
     return watch;
 #else
     (void)loop;

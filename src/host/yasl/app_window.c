@@ -51,6 +51,11 @@ typedef struct yasl_app_window {
     unsigned frame_ticks;
 } yasl_app_window;
 
+yasl_loop *wui_tk_yasl_app_loop(const wui_tk_app_window *window) {
+    const yasl_app_window *state = window->state;
+    return state->loop;
+}
+
 static void cancel_frame_timer(yasl_app_window *state) {
     if (state->frame_timer) {
         (void)yasl_loop_del_timer(state->loop, state->frame_timer);

@@ -1,6 +1,10 @@
 #include "wui_tk/app.h"
 
 #include "app/testing.h"
+#include "wui_tk/desktop.h"
+#ifdef WUI_TK_APP_HAS_YASL
+#  include "wui_tk/host_yasl.h"
+#endif
 #include "wui_tk/cell_font.h"
 #include "wui_tk/damage.h"
 #include "wui_tk/font.h"
@@ -72,6 +76,10 @@ struct wui_tk_app {
     wui_tk_palette palette;
     wui_tk_theme_preset theme;
     bool changing_theme;
+    bool desktop_active;
+#ifdef WUI_TK_APP_HAS_YASL
+    struct wui_tk_fs_watch *theme_watch;
+#endif
     wui_tk_font_session *fonts;
     bool owns_fonts;
 #ifdef WUI_TK_ENABLE_CELL_GRID
@@ -1394,34 +1402,86 @@ static wui_tk_status build_app_sheet(
     return status == WUI_TK_OK && report.syntax_error ? WUI_TK_ERR_VALIDATION : status;
 }
 
+static wui_tk_status apply_colors(wui_tk_app *app, wui_tk_theme_preset theme,
+                                  const wui_tk_desktop_theme *desktop) {
+    if (!desktop && !app->desktop_active && app->theme == theme) {
+        return WUI_TK_OK;
+    }
+    wui_tk_palette palette = desktop ? desktop->palette : wui_tk_palette_preset(theme);
+    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
+    const wui_tk_css_sheet *sheet = app->desc->sheet;
+    wui_tk_css_sheet next = {0};
+    if (desktop || !sheet || app->desc->css) {
+        app->changing_theme = true;
+        wui_tk_status status = build_app_sheet(app->desc, &palette, &metrics, &next);
+        if (status == WUI_TK_OK && desktop) {
+            status = wui_tk_css_append_desktop_theme(&next, desktop);
+        }
+        app->changing_theme = false;
+        if (status != WUI_TK_OK) {
+            wui_tk_css_sheet_destroy(&next);
+            return status;
+        }
+        sheet = &app->sheet;
+    }
+    wui_tk_css_sheet_destroy(&app->sheet);
+    app->sheet = next;
+    app->theme = theme;
+    app->desktop_active = desktop != NULL;
+    app->palette = palette;
+    wui_tk_surface_set_sheet(app->window.ui, sheet);
+    wui_tk_surface_set_theme(app->window.ui, &app->palette, &metrics);
+    return WUI_TK_OK;
+}
+
+static void stop_theme_watch(wui_tk_app *app) {
+#ifdef WUI_TK_APP_HAS_YASL
+    if (app->theme_watch) {
+        wui_tk_fs_watch_remove(app->theme_watch);
+        app->theme_watch = NULL;
+    }
+#else
+    (void)app;
+#endif
+}
+
+static wui_tk_status refresh_desktop(wui_tk_app *app) {
+    wui_tk_desktop_theme theme;
+    wui_tk_status status = wui_tk_desktop_theme_load(&theme);
+    if (status == WUI_TK_ERR_NOT_FOUND) return apply_colors(app, app->theme, NULL);
+    if (status != WUI_TK_OK) return status;
+    return apply_colors(app, app->theme, &theme);
+}
+
+#ifdef WUI_TK_APP_HAS_YASL
+static void desktop_changed(void *context, const char *path, unsigned events) {
+    (void)path;
+    (void)events;
+    (void)refresh_desktop(context);
+}
+#endif
+
+wui_tk_status wui_tk_app_follow_desktop_theme(wui_tk_app *app) {
+    app = app ? app : g_current_app;
+    if (!app || app != g_current_app || app->changing_theme) return WUI_TK_ERR_INVALID_ARG;
+#ifdef WUI_TK_APP_HAS_YASL
+    if (!app->theme_watch && app->ops == &wui_tk_yasl_app_window_ops) {
+        app->theme_watch = wui_tk_yasl_watch_desktop_theme(
+            wui_tk_yasl_app_loop(&app->window), desktop_changed, app);
+    }
+#endif
+    return refresh_desktop(app);
+}
+
 wui_tk_status wui_tk_app_set_theme(wui_tk_app *app, wui_tk_theme_preset theme) {
     app = app ? app : g_current_app;
     if (!app || app != g_current_app || app->changing_theme ||
         (unsigned)theme > WUI_TK_THEME_LIGHT) {
         return WUI_TK_ERR_INVALID_ARG;
     }
-    if (app->theme == theme) {
-        return WUI_TK_OK;
-    }
-    wui_tk_palette palette = wui_tk_palette_preset(theme);
-    wui_tk_metrics metrics = wui_tk_metrics_default(1.0f);
-    if (!app->desc->sheet || app->desc->css) {
-        wui_tk_css_sheet sheet = {0};
-        app->changing_theme = true;
-        wui_tk_status status = build_app_sheet(app->desc, &palette, &metrics, &sheet);
-        app->changing_theme = false;
-        if (status != WUI_TK_OK) {
-            wui_tk_css_sheet_destroy(&sheet);
-            return status;
-        }
-        wui_tk_css_sheet_destroy(&app->sheet);
-        app->sheet = sheet;
-        wui_tk_surface_set_sheet(app->window.ui, &app->sheet);
-    }
-    app->theme = theme;
-    app->palette = palette;
-    wui_tk_surface_set_theme(app->window.ui, &app->palette, &metrics);
-    return WUI_TK_OK;
+    wui_tk_status status = apply_colors(app, theme, NULL);
+    if (status == WUI_TK_OK) stop_theme_watch(app);
+    return status;
 }
 
 wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
@@ -1504,6 +1564,7 @@ wui_tk_status wui_tk_app_run(const wui_tk_app_desc *desc) {
                 desc->stop(desc->userdata);
             }
         }
+        stop_theme_watch(&app);
         g_current_app = NULL;
     }
 
