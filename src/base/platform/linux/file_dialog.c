@@ -4,6 +4,9 @@
 
 #include "base/file_dialog_internal.h"
 
+#include <wui_tk/str.h>
+#include <wui_tk/unicode.h>
+
 #include <ctype.h>
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -240,6 +243,19 @@ static char *session_bus_address(const dbus_api *dbus) {
     return addr;
 }
 
+/* Appends text without its invalid UTF-8 sequences. libdbus aborts the process for a string that
+ * is not valid UTF-8, and a file name can contain any bytes. */
+static bool append_text(const dbus_api *dbus, dbus_message_iter *iter, const char *text) {
+    char *clean = wui_tk_utf8_sanitize_dup(wui_tk_cstr(text));
+    if (!clean) {
+        return false;
+    }
+    const char *value = clean;
+    bool ok = dbus->message_iter_append_basic(iter, DBUS_TYPE_STRING, &value);
+    free(clean);
+    return ok;
+}
+
 static bool append_dict_string(
     const dbus_api *dbus,
     dbus_message_iter *dict,
@@ -251,7 +267,7 @@ static bool append_dict_string(
     }
     bool ok = dbus->message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
     if (ok && dbus->message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &var)) {
-        ok = dbus->message_iter_append_basic(&var, DBUS_TYPE_STRING, &val);
+        ok = append_text(dbus, &var, val);
         if (!dbus->message_iter_close_container(&entry, &var)) {
             ok = false;
         }
@@ -376,7 +392,7 @@ static bool append_dict_filters(
                     ok = false;
                     break;
                 }
-                ok = dbus->message_iter_append_basic(&fstruct, DBUS_TYPE_STRING, &label);
+                ok = append_text(dbus, &fstruct, label);
                 if (ok && dbus->message_iter_open_container(&fstruct, DBUS_TYPE_ARRAY, "(us)", &parr)) {
                     const char *p = filters[i].patterns;
                     while (ok && *p) {
@@ -408,9 +424,8 @@ static bool append_dict_filters(
                         dbus_message_iter pstruct;
                         if (dbus->message_iter_open_container(&parr, DBUS_TYPE_STRUCT, NULL, &pstruct)) {
                             uint32_t kind = 0u; /* 0 = glob pattern */
-                            const char *glob_ptr = glob;
                             ok = dbus->message_iter_append_basic(&pstruct, DBUS_TYPE_UINT32, &kind) &&
-                                 dbus->message_iter_append_basic(&pstruct, DBUS_TYPE_STRING, &glob_ptr);
+                                 append_text(dbus, &pstruct, glob);
                             if (!dbus->message_iter_close_container(&parr, &pstruct)) {
                                 ok = false;
                             }
@@ -775,7 +790,7 @@ wui_tk_status wui_tk_file_dialog_platform_show(const wui_tk_file_dialog_request 
     dbus_message_iter iter, opts;
     dbus->message_iter_init_append(msg, &iter);
     bool ok = dbus->message_iter_append_basic(&iter, DBUS_TYPE_STRING, &parent_str) &&
-              dbus->message_iter_append_basic(&iter, DBUS_TYPE_STRING, &title);
+              append_text(dbus, &iter, title);
     if (ok && dbus->message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}", &opts)) {
         ok = append_dict_string(dbus, &opts, "handle_token", token) &&
              append_dict_bool(dbus, &opts, "modal", true);

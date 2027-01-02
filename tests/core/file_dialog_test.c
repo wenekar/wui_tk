@@ -605,7 +605,27 @@ static void linux_portal_mock_test(void) {
     assert(strcmp(portal.current_folder, "/tmp") == 0 && portal.current_folder_nul);
     capture_reset(&cap);
 
-    /* 5. Cancel response (code = 1) maps to WUI_TK_ERR_NOT_FOUND. */
+    /* 5. A name with bytes that are not UTF-8 reaches the dialog without them. libdbus would abort
+     * the process for such a string. */
+    static const wui_tk_file_filter latin1_filters[] = { { .name = "B\xfc" "cher", .patterns = "*.\xfc" "b" } };
+    portal_run(&portal, &cap, 0u, "file:///tmp/saved.txt", NULL,
+               (wui_tk_file_dialog_request){
+                   .kind = WUI_TK_FILE_DIALOG_SAVE,
+                   .title = "Save caf\xe9",
+                   .accept_label = "S\xe4ve",
+                   .default_name = "caf\xe9.txt",
+                   .filters = latin1_filters,
+                   .filter_count = 1u,
+               });
+    assert(cap.status == WUI_TK_OK && cap.count == 1u);
+    assert(strcmp(portal.title, "Save caf") == 0);
+    assert(strcmp(portal.accept_label, "Sve") == 0);
+    assert(strcmp(portal.current_name, "caf.txt") == 0);
+    assert(strcmp(portal.first_filter_name, "Bcher") == 0);
+    assert(strcmp(portal.first_pattern, "*.b") == 0);
+    capture_reset(&cap);
+
+    /* 6. Cancel response (code = 1) maps to WUI_TK_ERR_NOT_FOUND. */
     portal_run(&portal, &cap, 1u, NULL, NULL,
                (wui_tk_file_dialog_request){ .kind = WUI_TK_FILE_DIALOG_OPEN });
     assert(cap.status == WUI_TK_ERR_NOT_FOUND && cap.count == 0u);
