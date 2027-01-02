@@ -359,7 +359,6 @@ static void test_two_independent_slots_and_overlay_scroll(
     free(px);
 }
 
-#ifdef WUI_TK_ENABLE_VULKAN
 /* A later slot covers part of an earlier one. Each frame drawn over the previous one has to
  * equal a full repaint when a slot appears, when only the lower slot changes, and when only the
  * upper slot scrolls. */
@@ -427,6 +426,7 @@ static void test_overlapping_slots(wui_tk_renderer *r, int32_t cw, int32_t ch) {
     free(px);
 }
 
+#ifdef WUI_TK_ENABLE_VULKAN
 static void test_slot_damage(
     wui_tk_gpu_context *ctx, wui_tk_gpu_grid_frame frame, wui_tk_vec2i size,
     struct test_grid *g0, struct test_grid *g1, int32_t ch, uint32_t *kept, uint32_t *full) {
@@ -511,10 +511,8 @@ static void test_slot_damage(
     assert(wui_tk_damage_is_all(&d));
     wui_tk_gpu_slot_history_release(&history);
 }
-#endif
 
 static bool test_vulkan_slots(wui_tk_font_session *fonts, int32_t cw, int32_t ch) {
-#ifdef WUI_TK_ENABLE_VULKAN
     wui_tk_gpu_context *ctx = wui_tk_gpu_create(&(wui_tk_gpu_desc){
         .allow_software_vulkan = true,
     });
@@ -625,13 +623,8 @@ static bool test_vulkan_slots(wui_tk_font_session *fonts, int32_t cw, int32_t ch
     wui_tk_scene_destroy(&scene);
     wui_tk_gpu_destroy(ctx);
     return true;
-#else
-    (void)fonts;
-    (void)cw;
-    (void)ch;
-    return false;
-#endif
 }
+#endif
 
 static void build_scoped_ui_scene(
     wui_tk_scene *scene, int32_t W, int32_t H,
@@ -874,13 +867,15 @@ int main(void) {
 
     test_ui_cache_empty_slot(fonts);
     test_ui_cache_hit_and_invalidation(fonts, m->cell_w, m->cell_h);
-    bool vk_ran = test_vulkan_slots(fonts, m->cell_w, m->cell_h);
-
-    wui_tk_font_done_session(fonts);
-    if (!vk_ran) {
-        puts("grid_slot_test: cpu passed (vulkan skipped)");
+    puts("grid_slot_test: cpu passed");
+#ifdef WUI_TK_ENABLE_VULKAN
+    if (!test_vulkan_slots(fonts, m->cell_w, m->cell_h)) {
+        wui_tk_font_done_session(fonts);
+        puts("grid_slot_test: vulkan skipped");
         return SKIP;
     }
-    puts("grid_slot_test: cpu + vulkan passed");
+    puts("grid_slot_test: vulkan passed");
+#endif
+    wui_tk_font_done_session(fonts);
     return 0;
 }

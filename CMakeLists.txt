@@ -1329,6 +1329,13 @@ if(WUI_TK_BUILD_TESTS)
         target_link_libraries(wui_tk_test_render_scene PRIVATE wui_tk::render)
         wui_tk_apply_test_flags(wui_tk_test_render_scene)
         add_test(NAME wui_tk_render_scene COMMAND wui_tk_test_render_scene)
+
+        add_executable(wui_tk_test_render_grid_slot tests/render/grid_slot_test.c)
+        target_include_directories(wui_tk_test_render_grid_slot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_link_libraries(wui_tk_test_render_grid_slot PRIVATE wui_tk::render)
+        wui_tk_apply_test_flags(wui_tk_test_render_grid_slot)
+        add_test(NAME wui_tk_render_grid_slot COMMAND wui_tk_test_render_grid_slot)
+        set_tests_properties(wui_tk_render_grid_slot PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
 
     if(WUI_TK_ENABLE_HOST_SDL3)
