@@ -320,6 +320,18 @@ static void test_break_before(void) {
     wui_tk_str hyphen = WUI_TK_LIT("well-known");
     assert(wui_tk_utf8_break_before(hyphen, 0u, 5u) == 5u);
 
+    wui_tk_str marked = WUI_TK_LIT("a -\xCC\x81" "b");
+    assert(wui_tk_utf8_break_before(marked, 0u, 3u) == 2u);
+    assert(wui_tk_utf8_break_before(marked, 0u, 4u) == 2u);
+    assert(wui_tk_utf8_break_before(marked, 0u, 5u) == 5u);
+    assert(wui_tk_utf8_break_before(marked, 2u, marked.len) == 5u);
+
+    wui_tk_str hangul = WUI_TK_LIT("\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xA8"
+                                  "-\xCC\x81\xCC\xA7\xF3\xA0\x84\x80\xEA\xB0\x80");
+    for (size_t limit = 9; limit <= hangul.len; limit++) {
+        assert(wui_tk_utf8_break_before(hangul, 0, limit) == (limit < 18 ? 0u : 18u));
+    }
+
     wui_tk_str dots = WUI_TK_LIT("foo.bar");
     assert(wui_tk_utf8_break_before(dots, 0u, 3u) == 0u);
 

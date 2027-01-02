@@ -1675,14 +1675,20 @@ size_t wui_tk_utf8_break_before(wui_tk_str s, size_t start, size_t limit) {
     }
     size_t result = start;
     size_t pos = start;
-    wui_tk_str bounded = wui_tk_str_from(s.data, limit);
+    /* One more code point reveals whether a combining mark joins the
+     * separator at the limit, without scanning the rest of the line. */
+    size_t lookahead = s.len - limit < WUI_TK_UTF8_MAX_BYTES ? s.len : limit + WUI_TK_UTF8_MAX_BYTES;
+    wui_tk_str bounded = wui_tk_str_from(s.data, lookahead);
     while (pos < limit) {
         uint32_t cp = 0u;
         size_t step = uax29_decode_next(bounded, pos, &cp);
         if (uax29_is_wrap_space(cp)) {
-            result = pos + step;
+            pos = wui_tk_utf8_cluster_next(bounded, pos, NULL);
+            if (pos > limit) break;
+            result = pos;
+        } else {
+            pos += step;
         }
-        pos += step;
     }
     return result;
 }

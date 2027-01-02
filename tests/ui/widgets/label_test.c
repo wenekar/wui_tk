@@ -306,6 +306,19 @@ static void word_wrap_at_unicode_spaces_test(void) {
     expect_text(&f, 1, "cdef");
     destroy(&f);
 
+    init(&f, "ab-\xCC\x81" "cdef", wui_tk_vec2i_make(32, 64));
+    build(&f);
+    expect_text(&f, 0, "ab-\xCC\x81");
+    expect_text(&f, 1, "cdef");
+    destroy(&f);
+
+    init(&f, "\xED\x95\x9C-\xCC\x81\xCC\xA7\xEA\xB8\x80\xEA\xB0\x80",
+         wui_tk_vec2i_make(32, 64));
+    build(&f);
+    expect_text(&f, 0, "\xED\x95\x9C-\xCC\x81\xCC\xA7");
+    expect_text(&f, 1, "\xEA\xB8\x80\xEA\xB0\x80");
+    destroy(&f);
+
     init(&f, "ab\xC2\xA0" "cdef", wui_tk_vec2i_make(40, 64));
     build(&f);
     expect_text(&f, 0, "ab\xC2\xA0" "cd");

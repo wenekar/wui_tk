@@ -257,8 +257,8 @@ WUI_TK_EXPORT void wui_tk_utf8_line_range(
     size_t *out_start,
     size_t *out_end);
 
-/* Returns the last soft line-wrap boundary (after tab/hyphen/WSegSpace) in (start, limit],
- * or start when no wrap opportunity exists in that range. */
+/* Returns the last soft line-wrap boundary in (start, limit], or start if none exists.
+ * A boundary follows the entire grapheme containing a tab, hyphen, or WSegSpace. */
 WUI_TK_EXPORT size_t wui_tk_utf8_break_before(wui_tk_str s, size_t start, size_t limit);
 
 /* Returns the end byte offset of the grapheme cluster at pos and optionally writes its cell width. */
