@@ -663,6 +663,41 @@ static void menu_empty_null_text_event_test(void) {
     teardown(&f);
 }
 
+static bool destroy_on_focus_in(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    (void)widget;
+    wui_tk_widget **victim = userdata;
+    if (event->kind == WUI_TK_EVENT_FOCUS_IN && *victim) {
+        wui_tk_widget *w = *victim;
+        *victim = NULL;
+        wui_tk_widget_destroy(w);
+    }
+    return false;
+}
+
+/* Closing the menu moves the focus back, and that focus handler destroys the menu layer. */
+static void menu_destroyed_by_focus_while_closing_test(void) {
+    wui_tk_surface *surface = wui_tk_surface_create(NULL);
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    wui_tk_widget *opener = wui_tk_button_widget(wui_tk_button_new(root, "Open"));
+    wui_tk_menu_layer *layer = wui_tk_menu_layer_new(root);
+    wui_tk_widget *victim = NULL;
+    assert(surface && root && opener && layer);
+    wui_tk_widget_set_event_handler(opener, destroy_on_focus_in, &victim);
+    assert(wui_tk_surface_set_root(surface, root));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(600, 300));
+    wui_tk_surface_focus(surface, opener);
+    assert(wui_tk_menu_show(layer, &(wui_tk_menu_desc){
+        .items = ITEMS, .count = N_ITEMS, .pos = { 20, 20 } }));
+    wui_tk_surface_prepare(surface);
+    assert(wui_tk_surface_focused(surface) != opener);
+    victim = wui_tk_menu_layer_widget(layer);
+    wui_tk_menu_close(wui_tk_menu_layer_menu(layer));
+    assert(!victim);
+    assert(wui_tk_surface_focused(surface) == opener);
+    wui_tk_surface_destroy(surface);
+    wui_tk_widget_destroy(root);
+}
+
 int main(void) {
     close_handler_can_close_again_test();
     activate_can_replace_menu_test();
@@ -682,6 +717,7 @@ int main(void) {
     horizontal_escape_test();
     utf8_turkish_mnemonic_test();
     menu_empty_null_text_event_test();
+    menu_destroyed_by_focus_while_closing_test();
     wui_tk_ui_shutdown();
     puts("PASS: menu tests");
     return 0;

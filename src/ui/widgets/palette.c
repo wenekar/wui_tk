@@ -415,12 +415,14 @@ void wui_tk_cmd_palette_close(wui_tk_cmd_palette *p) {
     if (!wui_tk_cmd_palette_is_open(p)) {
         return;
     }
+    wui_tk_widget_storage_enter();
     wui_tk_widget_set_hidden(&p->widget, true);
     wui_tk_action act = {0};
     act.kind = WUI_TK_ACTION_CLOSE;
     act.id = -1;
     act.index = -1;
     wui_tk_widget_notify(&p->widget, act);
+    wui_tk_widget_storage_leave();
 }
 
 bool wui_tk_cmd_palette_is_open(const wui_tk_cmd_palette *p) {

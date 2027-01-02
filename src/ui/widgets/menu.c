@@ -602,6 +602,7 @@ void wui_tk_menu_close(wui_tk_menu *m) {
     if (!wui_tk_menu_is_open(m)) {
         return;
     }
+    wui_tk_widget_storage_enter();
     wui_tk_widget *source = &m->levels[0].widget;
     m->state.open = false;
     m->state.n_levels = 0;
@@ -618,6 +619,7 @@ void wui_tk_menu_close(wui_tk_menu *m) {
         }
     }
     emit(m, source, WUI_TK_ACTION_CLOSE, -1, -1, 0u);
+    wui_tk_widget_storage_leave();
 }
 
 void wui_tk_menu_close_submenus(wui_tk_menu *m) {

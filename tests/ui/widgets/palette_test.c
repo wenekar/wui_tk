@@ -493,6 +493,38 @@ static void palette_destroyed_and_reopen_in_activate_test(void) {
     assert(!wui_tk_cmd_palette_is_open(&dead));
 }
 
+static bool destroy_on_focus_in(wui_tk_widget *widget, const wui_tk_ui_event *event, void *userdata) {
+    (void)widget;
+    wui_tk_widget **victim = userdata;
+    if (event->kind == WUI_TK_EVENT_FOCUS_IN && *victim) {
+        wui_tk_widget *w = *victim;
+        *victim = NULL;
+        wui_tk_widget_destroy(w);
+    }
+    return false;
+}
+
+/* Closing the palette moves the focus back, and that focus handler destroys the palette. */
+static void palette_destroyed_by_focus_while_closing_test(void) {
+    wui_tk_surface *surface = wui_tk_surface_create(NULL);
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    wui_tk_widget *opener = wui_tk_button_widget(wui_tk_button_new(root, "Open"));
+    wui_tk_cmd_palette *palette = wui_tk_cmd_palette_new(root);
+    wui_tk_widget *victim = NULL;
+    assert(surface && root && opener && palette);
+    wui_tk_widget_set_event_handler(opener, destroy_on_focus_in, &victim);
+    assert(wui_tk_surface_set_root(surface, root));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(600, 300));
+    wui_tk_surface_focus(surface, opener);
+    assert(wui_tk_cmd_palette_open(palette, CMDS, N_CMDS));
+    victim = wui_tk_cmd_palette_widget(palette);
+    wui_tk_cmd_palette_close(palette);
+    assert(!victim);
+    assert(wui_tk_surface_focused(surface) == opener);
+    wui_tk_surface_destroy(surface);
+    wui_tk_widget_destroy(root);
+}
+
 int main(void) {
     overlay_open_close_open_test();
     overlay_removed_on_detach_test();
@@ -510,6 +542,7 @@ int main(void) {
     query_lines_up_with_labels_test();
     sheet_colors_follow_opacity_test();
     palette_destroyed_and_reopen_in_activate_test();
+    palette_destroyed_by_focus_while_closing_test();
     wui_tk_ui_shutdown();
     puts("PASS: palette tests");
     return 0;
