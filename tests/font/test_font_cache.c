@@ -206,8 +206,25 @@ static uint64_t partial_coverage(wui_tk_font_instance *fi) {
     return partial;
 }
 
-/* Core Text cells fit their strokes to pixel rows at 1x, except with font smoothing. At 2x they
- * keep their outlines. SLIGHT turns the fit off without other effects. */
+/* Returns the distance from the top edge of cp to the bottom of its cell. The coverage of a flat
+ * top shows how much of the first row it fills. */
+static double cell_ink_top(wui_tk_font_instance *fi, uint32_t cp) {
+    const wui_tk_glyph *g = wui_tk_glyph_cache_fetch(fi, cp, WUI_TK_FONT_STYLE_NONE);
+    assert(g);
+    int rows = wui_tk_glyph_rows(g);
+    for (int y = 0; y < rows; y++) {
+        int peak = 0;
+        for (int x = 0; x < g->width; x++) {
+            if (g->alpha[y][x] > peak) peak = g->alpha[y][x];
+        }
+        if (peak > 8) return rows - y - 1 + peak / 255.0;
+    }
+    return 0.0;
+}
+
+/* Core Text cells fit their strokes to pixel rows at 1x, except with font smoothing, and keep the
+ * height that macOS draws. At 2x they keep their outlines. SLIGHT turns the fit off without other
+ * effects. */
 static void test_core_text_cell_fit(void) {
     wui_tk_font_session *s = NULL;
     assert(wui_tk_font_new_session(&s) == WUI_TK_OK);
@@ -221,15 +238,19 @@ static void test_core_text_cell_fit(void) {
             assert(fi);
             const wui_tk_cell_metrics before = *wui_tk_font_instance_metrics(fi);
             uint64_t partial[3];
+            double tops[3][2];
             for (int pass = 0; pass < 3; pass++) {
                 settings.hinting = pass == 1 ? WUI_TK_FONT_HINT_SLIGHT : WUI_TK_FONT_HINT_AUTO;
                 settings.smoothing = pass == 2;
                 assert(wui_tk_font_set_settings(s, &settings) == WUI_TK_OK);
                 wui_tk_glyph_cache_refresh(fi);
                 partial[pass] = partial_coverage(fi);
+                tops[pass][0] = cell_ink_top(fi, 'E');
+                tops[pass][1] = cell_ink_top(fi, 'z');
             }
             const wui_tk_cell_metrics *after = wui_tk_font_instance_metrics(fi);
             assert(after->cell_w == before.cell_w && after->cell_h == before.cell_h);
+            assert(fabs(tops[0][0] - tops[1][0]) < 0.51 && fabs(tops[0][1] - tops[1][1]) < 0.51);
             if (ratio == 1u) {
                 assert(partial[0] > 0u && partial[0] < partial[1] && partial[0] < partial[2]);
             } else {

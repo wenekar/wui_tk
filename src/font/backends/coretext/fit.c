@@ -1,12 +1,15 @@
-/* Pixel fitting of Core Text outlines. Core Text does not hint, so at a device pixel ratio of
- * 1 the strokes of small text cover parts of two pixel rows or columns and look gray. */
+/* Pixel fitting of Core Text outlines. macOS rounds the heights of letters at some sizes but does
+ * not align their other strokes, so at a device pixel ratio of 1 the strokes of small text cover
+ * parts of two pixel rows or columns and look gray. */
 
 #include "font/internal/ct_fit.h"
 
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
 
-enum { EDGE_MAX = 64, ZONE_MAX = 6 };
+enum { EDGE_MAX = 64 };
 
 /* A horizontal edge of the outline: a flat segment or the extremum of a curve. */
 typedef struct ct_edge {
@@ -29,12 +32,6 @@ typedef struct ct_outline {
     int count;
     bool overflow;
 } ct_outline;
-
-/* A height that many glyphs share. Round letters reach past it to look as tall as flat ones. */
-typedef struct ct_zone {
-    double flat, round;
-    int side;
-} ct_zone;
 
 /* Adds the horizontal edge at y if the outline drifts from it by less than 6% between from and
  * to. An outline that runs clockwise around ink goes right along the top of a stroke. */
@@ -113,28 +110,88 @@ static void collect(void *context, const CGPathElement *element) {
     o->sine += length * sin(angle);
 }
 
-/* Measures the shared heights of the font on letters that define them. Returns their number. */
-static int find_zones(CTFontRef font, double scale, ct_zone zones[ZONE_MAX]) {
-    enum { X, O, UPPER_H, UPPER_O, D, P, G, SEVEN, ZERO, LETTERS };
-    static const UniChar letters[LETTERS] = { 'x', 'o', 'H', 'O', 'd', 'p', 'g', '7', '0' };
-    static const struct { int flat, round, side; } sources[ZONE_MAX] = {
-        { X, O, -1 }, { X, O, 1 }, { UPPER_H, UPPER_O, 1 }, { D, D, 1 }, { P, G, -1 }, { SEVEN, ZERO, 1 },
+enum {
+    DRAWN_MAX = 5,
+    DRAWN_EM = 32, /* The largest size in device pixels per em whose heights are measured. */
+    DRAWN_CELL = DRAWN_EM * 5 / 4 + 2,
+    DRAWN_ROWS = DRAWN_EM * 2,
+    DRAWN_BASE = DRAWN_EM * 5 / 4, /* Rows above the baseline. */
+};
+
+/* Returns how far the ink of one letter reaches from the baseline, upward for side 1 and downward
+ * for side -1. The outermost row is usually covered in part. For a stem, the next row shows how
+ * strong full coverage is. A horizontal bar covers as much as it is thick. */
+static double drawn_height(const uint8_t *cell, int side, bool stem) {
+    int step = side > 0 ? 1 : -1, first = side > 0 ? 0 : DRAWN_ROWS - 1;
+    for (int y = first; y >= 0 && y < DRAWN_ROWS; y += step) {
+        const uint8_t *row = cell + y * DRAWN_MAX * DRAWN_CELL;
+        int at = 0;
+        for (int x = 1; x < DRAWN_CELL; x++) {
+            if (row[x] > row[at]) at = x;
+        }
+        if (row[at] < 10) continue;
+        if (y + step < 0 || y + step >= DRAWN_ROWS) return 0.0;
+        const uint8_t *next = row + step * DRAWN_MAX * DRAWN_CELL;
+        double ink = row[at], full = ink;
+        if (stem) {
+            for (int x = 0; x < DRAWN_CELL; x++) full = fmax(full, next[x]);
+        } else {
+            full = fmin(255.0, ink + next[at]);
+        }
+        int rows = side > 0 ? DRAWN_BASE - y - 1 : y - DRAWN_BASE;
+        return rows + ink / full;
+    }
+    return 0.0;
+}
+
+void wui_tk_ct_measure_heights(CTFontRef font, CGFloat scale, wui_tk_ct_heights *out) {
+    enum { X, O, UPPER_H, UPPER_O, D, P, G, SEVEN, ZERO, Z, UPPER_E, LETTERS };
+    static const UniChar letters[LETTERS] = { 'x', 'o', 'H', 'O', 'd', 'p', 'g', '7', '0', 'z', 'E' };
+    static const struct { int flat, round, side, drawn; } sources[WUI_TK_CT_HEIGHT_MAX] = {
+        { X, O, -1, -1 }, { X, O, 1, 0 }, { UPPER_H, UPPER_O, 1, 1 },
+        { D, D, 1, 2 }, { P, G, -1, 3 }, { SEVEN, ZERO, 1, 4 },
     };
+    static const int drawn_letters[DRAWN_MAX] = { Z, UPPER_E, D, P, SEVEN };
     CGGlyph glyphs[LETTERS] = {0};
     CGRect boxes[LETTERS];
     CTFontGetGlyphsForCharacters(font, letters, glyphs, LETTERS);
     CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, glyphs, boxes, LETTERS);
-    int count = 0;
-    for (int i = 0; i < ZONE_MAX; i++) {
-        int flat = sources[i].flat, round = sources[i].round, side = sources[i].side;
-        if (!glyphs[flat] || !glyphs[round]) continue;
-        zones[count++] = (ct_zone){
+
+    uint8_t pixels[DRAWN_ROWS * DRAWN_MAX * DRAWN_CELL];
+    CGContextRef ctx = NULL;
+    if (CTFontGetSize(font) * scale <= DRAWN_EM) {
+        memset(pixels, 0, sizeof(pixels));
+        ctx = CGBitmapContextCreate(pixels, DRAWN_MAX * DRAWN_CELL, DRAWN_ROWS, 8, DRAWN_MAX * DRAWN_CELL,
+                                    NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+    }
+    if (ctx) {
+        CGContextSetShouldSmoothFonts(ctx, false);
+        CGContextScaleCTM(ctx, scale, scale);
+        for (int i = 0; i < DRAWN_MAX; i++) {
+            CGPoint at = { (i * DRAWN_CELL + 1) / scale, (DRAWN_ROWS - DRAWN_BASE) / scale };
+            if (glyphs[drawn_letters[i]]) CTFontDrawGlyphs(font, &glyphs[drawn_letters[i]], &at, 1, ctx);
+        }
+        CGContextRelease(ctx);
+    }
+
+    out->count = 0;
+    for (int i = 0; i < WUI_TK_CT_HEIGHT_MAX; i++) {
+        int flat = sources[i].flat, over = sources[i].round, side = sources[i].side, drawn = sources[i].drawn;
+        if (!glyphs[flat] || !glyphs[over]) continue;
+        wui_tk_ct_height h = {
             .flat = scale * (side > 0 ? CGRectGetMaxY(boxes[flat]) : CGRectGetMinY(boxes[flat])),
-            .round = scale * (side > 0 ? CGRectGetMaxY(boxes[round]) : CGRectGetMinY(boxes[round])),
+            .round = scale * (side > 0 ? CGRectGetMaxY(boxes[over]) : CGRectGetMinY(boxes[over])),
             .side = side,
         };
+        h.row = round(h.flat);
+        if (ctx && drawn >= 0 && glyphs[drawn_letters[drawn]]) {
+            bool stem = drawn_letters[drawn] == D || drawn_letters[drawn] == P;
+            double row = side * round(drawn_height(pixels + drawn * DRAWN_CELL, side, stem));
+            /* A larger difference means that the letter does not have the expected shape. */
+            if (fabs(row - h.flat) < 1.0) h.row = row;
+        }
+        out->items[out->count++] = h;
     }
-    return count;
 }
 
 /* Returns the new height of y. Points between two fixed edges keep their relative position, and
@@ -199,17 +256,17 @@ static void pair_edges(ct_outline *o, double limit) {
 }
 
 /* Fixes the edges at shared heights, so that all letters of a line agree on them. */
-static void fit_zones(ct_outline *o, const ct_zone *zones, int count, double tolerance) {
+static void fit_heights(ct_outline *o, const wui_tk_ct_heights *heights, double tolerance) {
     for (int i = 0; i < o->count; i++) {
         ct_edge *e = &o->edges[i];
         double nearest = INFINITY;
-        for (int z = 0; z < count; z++) {
-            double flat = zones[z].flat, distance = fabs(e->y - flat);
-            if (zones[z].side != e->side || distance >= nearest ||
-                e->y < fmin(flat, zones[z].round) - tolerance ||
-                e->y > fmax(flat, zones[z].round) + tolerance) continue;
+        for (int k = 0; k < heights->count; k++) {
+            const wui_tk_ct_height *h = &heights->items[k];
+            double distance = fabs(e->y - h->flat);
+            if (h->side != e->side || distance >= nearest || e->y < fmin(h->flat, h->round) - tolerance ||
+                e->y > fmax(h->flat, h->round) + tolerance) continue;
             nearest = distance;
-            e->fitted = round(flat);
+            e->fitted = h->row;
             e->fixed = true;
         }
     }
@@ -295,8 +352,8 @@ static void append_fitted(void *context, const CGPathElement *element) {
     }
 }
 
-CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, CGGlyph glyph, CGFloat scale, CGFloat phase,
-                                       CGFloat width) {
+CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, const wui_tk_ct_heights *heights, CGGlyph glyph,
+                                       CGFloat scale, CGFloat phase, CGFloat width) {
     CGAffineTransform to_pixels = CGAffineTransformMakeScale(scale, scale);
     CGPathRef path = CTFontCreatePathForGlyph(font, glyph, &to_pixels);
     if (!path) return NULL;
@@ -330,10 +387,8 @@ CGPathRef wui_tk_ct_create_fitted_path(CTFontRef font, CGGlyph glyph, CGFloat sc
     if (fit_rows) {
         /* PostScript outlines run counterclockwise around ink. */
         for (int i = 0; i < o.count && o.area > 0.0; i++) o.edges[i].side = -o.edges[i].side;
-        ct_zone zones[ZONE_MAX];
-        int zone_count = find_zones(font, scale, zones);
         pair_edges(&o, o.em * 0.25);
-        fit_zones(&o, zones, zone_count, o.em * 0.012);
+        fit_heights(&o, heights, o.em * 0.012);
         fit_strokes(&o);
     }
     ct_rebuild r = { .outline = &o, .path = CGPathCreateMutable(), .shift = shift };

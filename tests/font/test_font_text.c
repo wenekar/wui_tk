@@ -1839,7 +1839,7 @@ static void test_core_text_rows(void) {
     void *face = source_at(sys, 1u)->shared_face->be_face;
     sys->aa_mode = WUI_TK_FONT_AA_GRAYSCALE;
 
-    for (float size_px = 11.0f; size_px <= 16.0f; size_px += 1.0f) {
+    for (float size_px = 11.0f; size_px <= 18.0f; size_px += 1.0f) {
         static const struct { const char *letters; bool solid; } groups[] = {
             { "EZTFHIKLMNPRUVWXY", false }, { "EZ", true }, { "zxvuwnmrsaceo", false }, { "z", true },
         };
@@ -1867,6 +1867,17 @@ static void test_core_text_rows(void) {
         }
         assert(solid == 2u);
         wui_tk_raster_bitmap_destroy(&bm);
+
+        /* The letters keep the height that macOS draws, which can differ from the outline by most
+         * of a pixel. */
+        for (const char *p = "Ez"; *p; p++) {
+            (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, WUI_TK_FONT_HINT_NONE, &bm);
+            float drawn = (float)bm.top - 1.0f + (float)row_peak(&bm, 0u) / 255.0f;
+            wui_tk_raster_bitmap_destroy(&bm);
+            (void)core_text_bitmap(sys, face, (uint32_t)*p, size_px, 1.0f, WUI_TK_FONT_HINT_AUTO, &bm);
+            assert(fabsf((float)bm.top - drawn) < 0.51f);
+            wui_tk_raster_bitmap_destroy(&bm);
+        }
 
         assert(core_text_hint_changes(sys, face, 'E', size_px, 1.0f));
         assert(!core_text_hint_changes(sys, face, 'E', size_px, 2.0f));

@@ -55,11 +55,11 @@ FreeType applies the following settings to both scene text and terminal cells wh
 
 The adjustment runs when the renderer rasterizes a missing glyph. Both CPU and GPU renderers reuse the resulting coverage. Scene text with automatic antialiasing follows the platform LCD order near 100% scale and uses grayscale on fractional and high-density displays. Explicit LCD modes select horizontal (`rgb`, `bgr`) or vertical (`vrgb`, `vbgr`) subpixel order. On Linux, scene text and cell glyphs use the Fontconfig LCD filter even when the application specifies both hinting and subpixel order.
 
-Core Text does not hint outlines. At one device pixel per logical pixel, the toolkit fits the outlines itself when `hinting` is `auto` or `full`. The fit applies to scene text and terminal cells of every font.
+macOS rounds the heights of letters at some sizes but does not align their crossbars, accents, or stems with device pixels. At one device pixel per logical pixel, the toolkit aligns them itself when `hinting` is `auto` or `full`. The fit applies to scene text and terminal cells of every font.
 
 | Setting | Behavior |
 | --- | --- |
-| Vertical fitting | The baseline, the lowercase and capital heights, crossbars, and accents move to whole device pixels. Strokes within a quarter pixel of a whole thickness get that thickness. Every letter of a font moves to the same heights. |
+| Vertical fitting | The baseline, the lowercase and capital heights, crossbars, and accents move to whole device pixels. Strokes within a quarter pixel of a whole thickness get that thickness. Letters keep the height that macOS draws, rounded to a whole pixel, and every letter of a font uses the same heights. |
 | Horizontal fitting | Glyphs shift by up to half a device pixel so that their vertical stems cover whole pixels as closely as their spacing allows. Glyphs with less than half a pixel of space at either side, and glyphs whose stem edges call for opposing shifts, keep their subpixel position. |
 | Layout | Advances, kerning, line heights, and caret positions keep their full precision. |
 | Exceptions | Color glyphs, icons, `mono` antialiasing, and high-density displays keep the original outlines. So do joining scripts and box drawing characters, which have to meet their neighbors. Terminal cells keep them when `smoothing` is on or a bold style is synthetic, and scene text when a slant is synthetic. Use `hinting = WUI_TK_FONT_HINT_NONE` for unfitted outlines. |

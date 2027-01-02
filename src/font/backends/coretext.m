@@ -290,6 +290,7 @@ struct ct_font_props {
     CGFontRef cg_font;
     _Atomic(struct ct_cov *) cov;
     _Atomic(CFDictionaryRef) ct_attrs;
+    _Atomic(wui_tk_ct_heights *) heights;
     CGAffineTransform matrix;
     CGFloat font_size;
     bool matrix_identity;
@@ -357,6 +358,7 @@ static void ct_init_font_props(struct ct_font_props *p, CTFontRef font) {
     p->font = font;
     atomic_init(&p->cov, NULL);
     atomic_init(&p->ct_attrs, NULL);
+    atomic_init(&p->heights, NULL);
     p->is_color = (traits & kCTFontTraitColorGlyphs) != 0;
     p->is_bold = (traits & kCTFontTraitBold) != 0;
     p->font_size = CTFontGetSize(font);
@@ -379,6 +381,8 @@ static void ct_font_props_release(struct ct_font_props *p) {
     }
     ct_cov_destroy(atomic_load_explicit(&p->cov, memory_order_relaxed));
     atomic_store_explicit(&p->cov, NULL, memory_order_relaxed);
+    free(atomic_load_explicit(&p->heights, memory_order_relaxed));
+    atomic_store_explicit(&p->heights, NULL, memory_order_relaxed);
     if (p->cg_font) {
         CGFontRelease(p->cg_font);
         p->cg_font = NULL;
@@ -1690,6 +1694,27 @@ static inline bool ct_is_private_use(uint32_t cp) {
     return (cp >= 0xE000u && cp <= 0xF8FFu) || cp >= 0xF0000u;
 }
 
+/* Returns the shared heights of the font of p in device pixels, or NULL if allocation fails. */
+static const wui_tk_ct_heights *ct_props_ensure_heights(const struct ct_font_props *p, CGFloat scale) {
+    _Atomic(wui_tk_ct_heights *) *slot = (_Atomic(wui_tk_ct_heights *) *)&p->heights;
+    wui_tk_ct_heights *heights = atomic_load_explicit(slot, memory_order_acquire);
+    if (heights) {
+        return heights;
+    }
+    heights = malloc(sizeof(*heights));
+    if (!heights) {
+        return NULL;
+    }
+    wui_tk_ct_measure_heights(p->font, scale, heights);
+    wui_tk_ct_heights *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(slot, &expected, heights,
+            memory_order_release, memory_order_acquire)) {
+        free(heights);
+        heights = expected;
+    }
+    return heights;
+}
+
 /* Returns the fitted outline of gid in device pixels, or NULL to draw the glyph as it is. Font
  * smoothing thickens glyphs only when Core Text draws them, so it takes precedence. */
 static CGPathRef ct_create_fitted_path(const wui_tk_cell_font_handle *face, CTFontRef font,
@@ -1699,9 +1724,13 @@ static CGPathRef ct_create_fitted_path(const wui_tk_cell_font_handle *face, CTFo
         (ct_get_render_options(face->session) & (CT_SMOOTH | CT_MONO | CT_NO_FIT))) {
         return NULL;
     }
+    const wui_tk_ct_heights *heights = ct_props_ensure_heights(props, face->scale);
+    if (!heights) {
+        return NULL;
+    }
     CGSize advance = CGSizeZero;
     CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &gid, &advance, 1);
-    return wui_tk_ct_create_fitted_path(font, gid, face->scale, (CGFloat)phase * 0.25 * face->scale,
+    return wui_tk_ct_create_fitted_path(font, heights, gid, face->scale, (CGFloat)phase * 0.25 * face->scale,
                                         round(advance.width * face->scale));
 }
 
