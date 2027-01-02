@@ -1768,11 +1768,11 @@ static bool slot_update_incremental(
     }
 
     if (out.all) {
-        wui_tk_damage_add(out_damage, entry->slot_clip);
+        wui_tk_damage_add(out_damage, fill);
         if (has_overlay) {
             wui_tk_render_scene_cpu_clipped_ex(
                 frame->ui, gr->fonts, &frame->ui_font, images, px, canvas.x, canvas.y, stride,
-                entry->slot_clip, entry->op_index + 1u, slot_draw_cb, cb_ctx);
+                fill, entry->op_index + 1u, slot_draw_cb, cb_ctx);
         }
     } else {
         for (int32_t r = 0; r < vis_rows;) {
@@ -1789,7 +1789,7 @@ static bool slot_update_incremental(
                                    wui_tk_sat_i32((int64_t)aligned_grid.y + (int64_t)r * ch),
                                    aligned_grid.width,
                                    wui_tk_sat_i32((int64_t)(end - r) * ch)),
-                entry->slot_clip);
+                fill);
             if (!wui_tk_rect2i_is_empty(band)) {
                 wui_tk_damage_add(out_damage, band);
                 if (has_overlay) {

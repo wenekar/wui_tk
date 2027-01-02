@@ -473,18 +473,24 @@ static void test_slot_state(wui_tk_renderer *r, int32_t cw, int32_t ch) {
     assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, (float)w, (float)h)) == WUI_TK_OK);
     wui_tk_rect2i bounds = wui_tk_rect2i_make(0, 0, w, h);
     assert(wui_tk_scene_add_grid_slot_px(&scene, bounds, 0u) == WUI_TK_OK);
+    assert(wui_tk_scene_add_blend_rect_px(&scene, bounds, wui_tk_rgb(64, 240, 128), 128u) == WUI_TK_OK);
     wui_tk_damage empty = {0};
     wui_tk_grid_frame frame = {
         .ui = &scene, .ui_damage = &empty, .base = 0xFF223344u, .cpu_only = true,
         .grid_slots = &view, .grid_slot_count = 1u,
     };
-    for (int step = 0; step < 6; ++step) {
+    for (int step = 0; step < 7; ++step) {
         switch (step) {
         case 1: frame.base = 0xFF334455u; break;
         case 2:
         case 4: frame.grid_slot_count = 0u; break;
         case 3:
         case 5: frame.grid_slot_count = 1u; break;
+        case 6:
+            g.bg = 0xFF406080u;
+            view.default_bg = g.bg;
+            ++view.palette_gen;
+            break;
         }
         wui_tk_grid_result result = wui_tk_renderer_draw_grid(r, &fb, &frame);
         fb.fresh = false;
