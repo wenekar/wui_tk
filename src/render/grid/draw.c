@@ -1372,6 +1372,7 @@ struct slot_entry {
     uint32_t slot;
     wui_tk_rect2i slot_clip;
     bool has_rclip;
+    bool overlaps;
     bool covered_by_ui;
     bool duplicate;
     bool touched_by_ui;
@@ -1914,6 +1915,15 @@ static wui_tk_grid_result grid_draw_exec_slots(
     }
 
     for (uint32_t k = 0u; k < entry_count; k++) {
+        for (uint32_t j = k + 1u; j < entry_count; j++) {
+            if (entries[k].slot == entries[j].slot ||
+                wui_tk_rect2i_overlaps(entries[k].slot_clip, entries[j].slot_clip)) {
+                entries[k].overlaps = true;
+                entries[j].overlaps = true;
+            }
+        }
+    }
+    for (uint32_t k = 0u; k < entry_count; k++) {
         struct slot_entry *e = &entries[k];
         if (ui_all) {
             e->covered_by_ui = true;
@@ -1931,7 +1941,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
             }
         }
         /* Rounded-clip slots delegate dirty redraws to Phase 2 so rclip_save masks corners. */
-        if (e->has_rclip && !e->covered_by_ui && gh && !e->duplicate) {
+        if ((e->has_rclip || e->overlaps) && !e->covered_by_ui && gh) {
             struct slot_history *sh = grid_slot_history_of(gh, e->slot);
             const wui_tk_grid_view *gv = &frame->grid_slots[e->slot];
             wui_tk_font_instance *gfont = NULL;
@@ -1975,7 +1985,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
 
     for (uint32_t k = 0u; k < entry_count; k++) {
         const struct slot_entry *e = &entries[k];
-        if (e->covered_by_ui || e->has_rclip || e->duplicate) {
+        if (e->covered_by_ui || e->has_rclip || e->overlaps || e->duplicate) {
             continue;
         }
         struct slot_history *sh = gh ? grid_slot_history_of(gh, e->slot) : NULL;

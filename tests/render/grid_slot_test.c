@@ -360,6 +360,73 @@ static void test_two_independent_slots_and_overlay_scroll(
 }
 
 #ifdef WUI_TK_ENABLE_VULKAN
+/* A later slot covers part of an earlier one. Each frame drawn over the previous one has to
+ * equal a full repaint when a slot appears, when only the lower slot changes, and when only the
+ * upper slot scrolls. */
+static void test_overlapping_slots(wui_tk_renderer *r, int32_t cw, int32_t ch) {
+    enum { LOWER = 0, UPPER = 15, N_VIEWS = 16 };
+    const int32_t W = 24 * cw;
+    const int32_t H = 12 * ch;
+    size_t bytes = (size_t)W * (size_t)H * sizeof(uint32_t);
+    uint32_t *px = (uint32_t *)malloc(bytes);
+    uint32_t *ref = (uint32_t *)malloc(bytes);
+    assert(px && ref);
+    memset(px, 0, bytes);
+    wui_tk_framebuffer_history hist = {0};
+    wui_tk_framebuffer fb = { .pixels = px, .history = &hist, .size = wui_tk_vec2i_make(W, H) };
+    wui_tk_framebuffer ref_fb = { .pixels = ref, .size = wui_tk_vec2i_make(W, H), .fresh = true };
+
+    struct test_grid grids[2];
+    test_grid_init(&grids[0], 16, 8, 0xFFEAEFF5u, 0xFF10141Au, 0);
+    test_grid_init(&grids[1], 16, 8, 0xFFF5E6C8u, 0xFF3A1410u, 7);
+    wui_tk_grid_view views[N_VIEWS] = {0};
+    views[LOWER] = make_view(&grids[0], wui_tk_rect2i_make(0, 0, 16 * cw, 8 * ch));
+    views[UPPER] = make_view(&grids[1], wui_tk_rect2i_make(8 * cw, 3 * ch, 16 * cw, 8 * ch));
+
+    wui_tk_scene scene = {0};
+    wui_tk_damage_tracker tracker = {0};
+    for (int f = 0; f < 6; f++) {
+        bool upper = f != 0 && f != 5;
+        assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0.0f, 0.0f, (float)W, (float)H)) == WUI_TK_OK);
+        assert(wui_tk_scene_add_grid_slot_px(&scene, views[LOWER].rect, LOWER) == WUI_TK_OK);
+        if (upper) {
+            assert(wui_tk_scene_add_grid_slot_px(&scene, views[UPPER].rect, UPPER) == WUI_TK_OK);
+        }
+        if (f == 1 || f == 2) {
+            for (int32_t row = 0; row < grids[0].rows; row++) {
+                test_grid_set_row(&grids[0], row, (char)('a' + f), (uint64_t)(1000 * f + row + 1));
+            }
+        } else if (f == 3) {
+            test_grid_scroll_up_1(&grids[1], 1u);
+        } else if (f == 4) {
+            test_grid_scroll_up_1(&grids[0], 2u);
+            test_grid_scroll_up_1(&grids[1], 2u);
+        }
+        wui_tk_damage damage = {0};
+        wui_tk_damage_track(&tracker, &scene, &damage);
+        wui_tk_grid_frame frame = {
+            .ui = &scene,
+            .ui_damage = &damage,
+            .base = 0xFF1E222Au,
+            .cpu_only = true,
+            .grid_slots = views,
+            .grid_slot_count = N_VIEWS,
+        };
+        fb.fresh = f == 0;
+        (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+        frame.ui_damage = NULL;
+        frame.repaint = true;
+        (void)wui_tk_renderer_draw_grid(r, &ref_fb, &frame);
+        assert_buf_eq(px, ref, W, H);
+    }
+
+    wui_tk_damage_tracker_destroy(&tracker);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_framebuffer_history_release(&hist);
+    free(ref);
+    free(px);
+}
+
 static void test_slot_damage(
     wui_tk_gpu_context *ctx, wui_tk_gpu_grid_frame frame, wui_tk_vec2i size,
     struct test_grid *g0, struct test_grid *g1, int32_t ch, uint32_t *kept, uint32_t *full) {
@@ -763,6 +830,7 @@ int main(void) {
 
     test_zorder_and_clip(r, fonts, m->cell_w, m->cell_h);
     test_two_independent_slots_and_overlay_scroll(r, m->cell_w, m->cell_h);
+    test_overlapping_slots(r, m->cell_w, m->cell_h);
 
     wui_tk_renderer_destroy(r);
 
