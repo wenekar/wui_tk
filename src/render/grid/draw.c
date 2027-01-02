@@ -1239,8 +1239,15 @@ static bool slot_paint_region(
     uint64_t font_version = wui_tk_font_instance_cache_key(gfont);
     const struct wui_tk_decor_set *decor =
         wui_tk_decor_get(gr->decor, wui_tk_font_instance_metrics(gfont));
-    bool have_reach = sh && sh->has_meta && sh->surface.valid &&
-                      sh->r0 <= r0 && sh->r1 >= r1 && sh->surface.reach;
+    bool have_reach = !full_x && sh && sh->has_meta && sh->surface.valid &&
+                      sh->r0 <= r0 && sh->r1 >= r1 &&
+                      wui_tk_rect2i_eq(sh->grid_rect, gv->rect);
+    if (have_reach) {
+        /* The damage clip can be smaller than the slot used to measure the row. */
+        wui_tk_grid_surface_key key = wui_tk_grid_surface_key_make(
+            canvas, gv, sh->slot_clip, gfont, cw, ch, sh->surface.key.base);
+        have_reach = wui_tk_grid_surface_key_eq(&key, &sh->surface.key);
+    }
 
     int n_direct = 0;
     int n_clipped = 0;
@@ -1250,8 +1257,13 @@ static bool slot_paint_region(
 
     for (int32_t row = r0; row < r1; row++) {
         int64_t row_y = (int64_t)gv->rect.y + (int64_t)row * ch;
-        int reach = full_x ? 0
-                  : (have_reach ? (int)sh->surface.reach[row - sh->r0] : grid_w);
+        int reach = full_x ? 0 : grid_w;
+        if (have_reach) {
+            uint64_t key = gv->ops->row_key(gv->source, row);
+            if (key && key == sh->surface.keys[row - sh->r0]) {
+                reach = sh->surface.reach[row - sh->r0];
+            }
+        }
         struct wui_tk_raster_job job = {
             .row = row, .x0 = x0, .x1 = x1, .reach = reach,
         };
@@ -1283,7 +1295,7 @@ static bool slot_paint_region(
             }
         } else {
             gr->jobs[n_direct++] = job;
-            cells += full_x ? cols : ((x1 - x0 + 2 * reach) / cw + 2);
+            cells += (full_x || reach == grid_w) ? cols : ((x1 - x0 + 2 * reach) / cw + 2);
         }
     }
 
@@ -1651,7 +1663,10 @@ static bool slot_update_incremental(
             continue;
         }
         int64_t row_y = (int64_t)gv->rect.y + (int64_t)row * ch;
-        struct wui_tk_raster_job job = { .row = row, .x0 = x0, .x1 = x1 };
+        /* A changed row can introduce ink from outside either edge of the clip. */
+        struct wui_tk_raster_job job = {
+            .row = row, .x0 = x0, .x1 = x1, .reach = full_x ? 0 : grid_w,
+        };
         if (slot_row_needs_scratch(gv->rect, grid_w, row_y, ch, fill, canvas)) {
             bool failed = false;
             int32_t r = slot_render_clipped_row(
@@ -1666,7 +1681,7 @@ static bool slot_update_incremental(
             gr->reach[i] = (uint16_t)(r > UINT16_MAX ? UINT16_MAX : r);
         } else {
             gr->jobs[n_direct++] = job;
-            cells += full_x ? cols : ((x1 - x0) / cw + 2);
+            cells += cols;
         }
     }
     n_full = n_direct;

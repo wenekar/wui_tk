@@ -359,6 +359,56 @@ static void test_two_independent_slots_and_overlay_scroll(
     free(px);
 }
 
+/* Only the center cell is visible after the first frame. Ink from either neighbor can
+ * cross the clip edge even when the center cell is blank and the previous row had no ink. */
+static void test_clipped_slot_spill(wui_tk_renderer *r, int32_t cw, int32_t ch) {
+    const int32_t w = 3 * cw;
+    size_t n = (size_t)w * (size_t)ch;
+    uint32_t *px = (uint32_t *)calloc(n, sizeof(*px));
+    uint32_t *ref = (uint32_t *)calloc(n, sizeof(*ref));
+    assert(px && ref);
+    wui_tk_framebuffer_history hist = {0};
+    wui_tk_framebuffer fb = { .pixels = px, .history = &hist, .size = wui_tk_vec2i_make(w, ch) };
+    wui_tk_framebuffer ref_fb = { .pixels = ref, .size = fb.size, .fresh = true };
+
+    struct test_grid g;
+    test_grid_init(&g, 3, 1, 0xFFFFFFFFu, 0xFF101820u, 0);
+    wui_tk_grid_view view = make_view(&g, wui_tk_rect2i_make(0, 0, w, ch));
+    wui_tk_scene scene = {0};
+    wui_tk_damage_tracker tracker = {0};
+    for (int i = 0; i < 4; ++i) {
+        test_grid_set_row(&g, 0, ' ', (uint64_t)i + 1u);
+        if (i % 2) {
+            g.text[0][0] = '%';
+            g.text[0][2] = '%';
+        }
+        assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, (float)w, (float)ch)) == WUI_TK_OK);
+        if (i) {
+            assert(wui_tk_scene_push_clip_px(&scene, wui_tk_rect2i_make(cw, 0, cw, ch)) == WUI_TK_OK);
+        }
+        assert(wui_tk_scene_add_grid_slot_px(&scene, view.rect, 0u) == WUI_TK_OK);
+        if (i) {
+            assert(wui_tk_scene_pop_clip_px(&scene) == WUI_TK_OK);
+        }
+        wui_tk_damage damage = {0};
+        wui_tk_damage_track(&tracker, &scene, &damage);
+        wui_tk_grid_frame frame = {
+            .ui = &scene, .ui_damage = &damage, .base = 0xFF224466u, .cpu_only = true,
+            .grid_slots = &view, .grid_slot_count = 1u,
+        };
+        fb.fresh = i == 0;
+        (void)wui_tk_renderer_draw_grid(r, &fb, &frame);
+        frame.repaint = true;
+        (void)wui_tk_renderer_draw_grid(r, &ref_fb, &frame);
+        assert_buf_eq(px, ref, w, ch);
+    }
+    wui_tk_damage_tracker_destroy(&tracker);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_framebuffer_history_release(&hist);
+    free(ref);
+    free(px);
+}
+
 /* A later slot covers part of an earlier one. Each frame drawn over the previous one has to
  * equal a full repaint when a slot appears, when only the lower slot changes, and when only the
  * upper slot scrolls. */
@@ -861,6 +911,7 @@ int main(void) {
 
     test_zorder_and_clip(r, fonts, m->cell_w, m->cell_h);
     test_two_independent_slots_and_overlay_scroll(r, m->cell_w, m->cell_h);
+    test_clipped_slot_spill(r, m->cell_w, m->cell_h);
     test_overlapping_slots(r, m->cell_w, m->cell_h);
 
     wui_tk_renderer_destroy(r);
