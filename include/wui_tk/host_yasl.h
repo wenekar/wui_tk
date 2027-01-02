@@ -545,8 +545,10 @@ WUI_TK_EXPORT const wui_tk_input_keyboard_state *wui_tk_yasl_window_keyboard(
 /* Returns a pointer to the keymap of w, or NULL when w is NULL. The returned
  * pointer stays valid while w exists. */
 WUI_TK_EXPORT const wui_tk_keymap *wui_tk_yasl_window_keymap(const wui_tk_yasl_window *w);
-/* Sets the text of the clipboard selection sel to text through YASL. Ignores w. */
-WUI_TK_EXPORT void wui_tk_yasl_window_copy(
+/* Sets the text of the clipboard selection sel to text through YASL. Ignores w.
+ * Returns WUI_TK_ERR_IO when the platform does not accept the text, for example while another
+ * program keeps the Windows clipboard open. Keep the source of a cut in that case. */
+WUI_TK_EXPORT wui_tk_status wui_tk_yasl_window_copy(
     wui_tk_yasl_window *w,
     wui_tk_yasl_selection sel,
     const char *text);

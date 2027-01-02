@@ -1766,13 +1766,13 @@ void wui_tk_yasl_host_release_scope(wui_tk_yasl_host *host, uint8_t scope)
     wui_tk_command_scope_release(scope);
 }
 
-void wui_tk_yasl_window_copy(
+wui_tk_status wui_tk_yasl_window_copy(
     wui_tk_yasl_window *w,
     wui_tk_yasl_selection sel,
     const char *text)
 {
     (void)w;
-    yasl_clipboard_set((enum yasl_selection)sel, text);
+    return yasl_clipboard_set((enum yasl_selection)sel, text) == 0 ? WUI_TK_OK : WUI_TK_ERR_IO;
 }
 
 void wui_tk_yasl_window_paste(wui_tk_yasl_window *w, wui_tk_yasl_selection sel)
