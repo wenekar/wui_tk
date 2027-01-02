@@ -240,6 +240,44 @@ wsap-debug screenshot -w N ./example.png
 
 `tree` reports widget bounds, flags, pending invalidation, and the scroll offset of scroll containers. `widget` reports resolved CSS styles and `debug_parts` sub-regions, including the `scrollbar` and `scrollbar-thumb` parts of a scroll container. Run `lint` on modified screens to verify zero findings. Consumers such as `wsap_term` also document headless inspection, input injection, and scene capture workflows built on `wui_tk/host_yasl_inspector.h`.
 
+## Follow desktop colors on Linux
+
+For a single window, set `wui_tk_app_desc.theme` to the fallback preset and
+assign this function to `start`. When the app has its own theme preference,
+call it only for the desktop option.
+
+```c
+#include <wui_tk/app.h>
+
+static void follow_colors(wui_tk_app *app, void *userdata) {
+    (void)userdata;
+    if (!wui_tk_platform_prefers_high_contrast()) {
+        (void)wui_tk_app_follow_desktop_theme(app);
+    }
+}
+```
+
+Use variables such as `var(--bg)`, `var(--text)`, and `var(--accent)` in
+application CSS. For custom drawing, read `wui_tk_widget_palette(widget)`
+in the paint callback. Calling `wui_tk_app_set_theme()` returns the window
+to a fixed theme. The YASL host tracks changes automatically. On other
+Linux hosts, call `wui_tk_app_follow_desktop_theme()` again to refresh.
+
+A desktop publishes a complete, resolved palette with
+`wui_tk_desktop_theme_publish()` from [desktop.h](../include/wui_tk/desktop.h).
+It replaces `$XDG_CONFIG_HOME/wui_tk/desktop.css` atomically, using
+`~/.config` when the configuration directory is unset. The reader imports
+only named colors and the light or dark setting. The application controls
+its own selectors, spacing, fonts, and layout.
+
+For a custom YASL event loop, register `wui_tk_yasl_watch_desktop_theme()`
+before the first load. Call `wui_tk_desktop_theme_load()` at startup and
+in the callback. On success, use the palette directly or call
+`wui_tk_css_append_desktop_theme()` on a fresh copy of the app stylesheet.
+Keep the last good colors on a read or validation error. Restore the app
+defaults on `WUI_TK_ERR_NOT_FOUND`. Remove the watch with
+`wui_tk_fs_watch_remove()` before destroying the loop or callback context.
+
 ## Custom widgets in a view
 
 Use `WUI_TK_NODE_WIDGET` to embed a caller-initialized custom widget. This color swatch leaves a gap of 2 logical pixels around the fill. It shows a tooltip over the fill but not in the gap. `wui_tk_custom_contains()` tests the edges that the canvas rounds to device pixels, so the tooltip matches the fill at fractional scales.

@@ -42,6 +42,7 @@
 #include "wui_tk/accessibility.h"
 #include "wui_tk/ui.h"
 #include "wui_tk/css.h"
+#include "wui_tk/desktop.h"
 #include "wui_tk/look.h"
 #include "wui_tk/view.h"
 #include "wui_tk/custom.h"
