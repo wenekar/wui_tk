@@ -6,10 +6,15 @@
 #include "../common/session_trace.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 static uint64_t begin_submit(wui_tk_session_track *t, bool input) {
     if (input) {
@@ -327,6 +332,19 @@ static void test_input_retry(void) {
     wui_tk_session_destroy(s);
 }
 
+#if defined(__linux__)
+/* Stands in for a file system without hard links while no_links is set. */
+static bool no_links;
+
+int link(const char *from, const char *to) {
+    if (no_links) {
+        errno = EPERM;
+        return -1;
+    }
+    return linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+}
+#endif
+
 static void test_save(const char *path) {
     wui_tk_session *s = wui_tk_session_create();
     assert(s);
@@ -409,6 +427,21 @@ static void test_save(const char *path) {
     assert(strstr(buf, "\"dropped\":2") && strstr(buf, "Middle") && strstr(buf, "Newest"));
     assert(strstr(buf, "Middle") < strstr(buf, "Newest"));
     assert(remove(path) == 0);
+#if defined(__linux__)
+    /* FAT and exFAT reject link(). Saving still works there and still keeps an existing file. */
+    no_links = true;
+    assert(wui_tk_session_save(s, path) == WUI_TK_OK);
+    char again[sizeof(buf)];
+    f = fopen(path, "rb");
+    assert(f && fread(again, 1, sizeof(again), f) == n && memcmp(again, buf, n) == 0);
+    fclose(f);
+    assert(wui_tk_session_save(s, path) == WUI_TK_ERR_IO);
+    f = fopen(path, "rb");
+    assert(f && fread(again, 1, sizeof(again), f) == n);
+    fclose(f);
+    no_links = false;
+    assert(remove(path) == 0);
+#endif
     wui_tk_session_clear(s);
     assert(!wui_tk_session_get_stats(s).capacity);
     assert(wui_tk_session_save(s, path) == WUI_TK_ERR_INVALID_ARG);

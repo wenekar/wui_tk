@@ -16,6 +16,7 @@
 #include "base/platform/win32/utf8.h"
 #include <wchar.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -149,6 +150,33 @@ static bool write_recording(FILE *out, const struct session_recording *r) {
     return fputs("\n]}\n", out) >= 0 && !ferror(out);
 }
 
+#ifndef _WIN32
+/* Gives the finished file temp the name path unless path exists. */
+static bool publish_new(const char *temp, const char *path) {
+    if (link(temp, path) == 0) {
+        unlink(temp);
+        return true;
+    }
+    if (errno != EPERM && errno != EOPNOTSUPP && errno != ENOSYS) {
+        return false;
+    }
+    /* FAT, exFAT, and some network file systems have no hard links. Reserve the name first, so
+     * that the rename can only replace the empty file created here. */
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    close(fd);
+    if (rename(temp, path) == 0) {
+        return true;
+    }
+    int error = errno;
+    unlink(path);
+    errno = error;
+    return false;
+}
+#endif
+
 /* Publish the complete file in its destination directory without a
  * check-then-replace race. A failed write leaves the recording available. */
 static bool save_new(const char *path, char *temp, const struct session_recording *r) {
@@ -186,11 +214,13 @@ static bool save_new(const char *path, char *temp, const struct session_recordin
             _wremove(part);
         }
 #else
-        if (ok && link(temp, path) != 0) {
+        if (ok && !publish_new(temp, path)) {
             ok = false;
             error = errno;
         }
-        unlink(temp);
+        if (!ok) {
+            unlink(temp);
+        }
 #endif
         if (!ok) {
             errno = error;
