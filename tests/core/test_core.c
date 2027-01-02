@@ -199,6 +199,11 @@ static void test_handle_pool(void) {
     assert(h1.index != h2.index);
     assert(wui_tk_slot_pool_count(&pool) == 2u);
     assert(wui_tk_slot_pool_lookup(&pool, h1) == h1.index);
+    wui_tk_slot_pool other = {0};
+    wui_tk_image_handle foreign = wui_tk_slot_pool_alloc(&other);
+    assert(foreign.index == h1.index);
+    assert(!wui_tk_slot_pool_is_valid(&pool, foreign));
+    assert(!wui_tk_slot_pool_free(&other, h1));
 
     assert(wui_tk_slot_pool_free(&pool, h1));
     assert(!wui_tk_slot_pool_is_valid(&pool, h1));
@@ -212,6 +217,8 @@ static void test_handle_pool(void) {
     assert(h1_reused.generation != h1.generation);
     assert(!wui_tk_slot_pool_is_valid(&pool, h1));
     assert(wui_tk_slot_pool_is_valid(&pool, h1_reused));
+    assert(!wui_tk_slot_pool_is_valid(&pool, foreign));
+    wui_tk_slot_pool_destroy(&other);
 
     /* Grow past default capacity (16) */
     wui_tk_image_handle extra[40];
@@ -225,6 +232,11 @@ static void test_handle_pool(void) {
     assert(wui_tk_slot_pool_count(&pool) == 0u);
     assert(!wui_tk_slot_pool_is_valid(&pool, h1_reused));
     assert(!wui_tk_slot_pool_is_valid(&pool, h2));
+    wui_tk_image_handle clear1 = wui_tk_slot_pool_alloc(&pool);
+    wui_tk_image_handle clear2 = wui_tk_slot_pool_alloc(&pool);
+    assert(clear1.index == h1.index && clear1.generation != h1_reused.generation);
+    assert(clear2.index == h2.index && clear2.generation != h2.generation);
+    assert(!(clear1.generation & WUI_TK_RENDERER_IMAGE_TAG));
 
     wui_tk_slot_pool_destroy(&pool);
 }

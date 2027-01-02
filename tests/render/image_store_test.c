@@ -370,6 +370,36 @@ static int test_update(void) {
     return run_cpu_and_optional_gpu("update", check_updates);
 }
 
+static void check_owner(wui_tk_renderer *r, bool gpu, const char *backend) {
+    wui_tk_renderer *other = create_cpu_renderer();
+    wui_tk_image_handle local = create_solid_image(r, k_top_left);
+    wui_tk_image_handle foreign = create_solid_image(other, k_top_right);
+    assert(local.index == foreign.index);
+    wui_tk_scene scene = {0};
+    record_image(&scene, foreign);
+    uint8_t out[VIEW_BYTES];
+    render_cpu(r, &scene, out);
+    expect_rect(out, k_white, backend);
+    if (gpu) {
+        render_offscreen(r, &scene, out);
+        expect_rect(out, k_white, backend);
+    }
+    uint8_t px[4];
+    put_px(px, 0u, WUI_TK_IMAGE_FORMAT_RGBA8, k_bottom_right);
+    wui_tk_image_desc desc = image_desc(1u, 4u, WUI_TK_IMAGE_FORMAT_RGBA8, px);
+    assert(wui_tk_renderer_update_image(r, foreign, &desc) == WUI_TK_ERR_INVALID_ARG);
+    wui_tk_renderer_retire_image(r, foreign);
+    render_cpu(other, &scene, out);
+    expect_solid(out, k_top_right, "foreign image remains live on its owner");
+    record_image(&scene, local);
+    render_cpu(r, &scene, out);
+    expect_solid(out, k_top_left, "the matching local slot remains intact");
+    wui_tk_scene_destroy(&scene);
+    wui_tk_renderer_retire_image(r, local);
+    wui_tk_renderer_retire_image(other, foreign);
+    wui_tk_renderer_destroy(other);
+}
+
 static void check_retire(wui_tk_renderer *r, bool gpu, const char *backend) {
     char what[96];
     wui_tk_image_handle retired = create_solid_image(r, k_top_left);
@@ -425,6 +455,7 @@ static void check_retire(wui_tk_renderer *r, bool gpu, const char *backend) {
  * before and after a new image reuses the retired index, because retained scenes outlive the
  * images they name. */
 static int test_retire(void) {
+    run_cpu_and_optional_gpu("owner", check_owner);
     return run_cpu_and_optional_gpu("retire", check_retire);
 }
 

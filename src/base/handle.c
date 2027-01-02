@@ -2,14 +2,22 @@
 
 #include "base/spi/handle.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define WUI_TK_SLOT_POOL_DEFAULT_CAP 16u
 
-static uint32_t next_generation(uint32_t gen) {
-    gen += 1u;
-    return gen == 0u ? 1u : gen;
+/* Independent pools use the same slot indices. Share a generation sequence so
+ * an image from a different renderer cannot refer to a local slot. */
+static uint32_t next_generation(uint32_t previous) {
+    static _Atomic uint32_t sequence = 0u;
+    uint32_t generation;
+    do {
+        generation = (atomic_fetch_add_explicit(&sequence, 1u, memory_order_relaxed) + 1u) &
+                     ~WUI_TK_RENDERER_IMAGE_TAG;
+    } while (!generation || generation == previous);
+    return generation;
 }
 
 static bool slot_pool_ensure_capacity(wui_tk_slot_pool *pool, uint32_t min_cap) {
@@ -74,10 +82,7 @@ void wui_tk_slot_pool_clear(wui_tk_slot_pool *pool) {
     }
     pool->free_head = 0u;
     for (uint32_t i = pool->high_water - 1u; i >= 1u; i--) {
-        if (pool->slots[i].occupied) {
-            pool->slots[i].occupied = 0u;
-            pool->slots[i].generation = next_generation(pool->slots[i].generation);
-        }
+        pool->slots[i].occupied = 0u;
         pool->slots[i].next_free = pool->free_head;
         pool->free_head = i;
     }
@@ -105,9 +110,11 @@ wui_tk_image_handle wui_tk_slot_pool_alloc(wui_tk_slot_pool *pool) {
         pool->high_water += 1u;
     }
 
-    if (pool->slots[idx].generation == 0u) {
-        pool->slots[idx].generation = 1u;
+    /* Different indices can share the pool generation until an index repeats. */
+    if (pool->slots[idx].generation == pool->generation) {
+        pool->generation = next_generation(pool->generation);
     }
+    pool->slots[idx].generation = pool->generation;
     pool->slots[idx].occupied = 1u;
     pool->count += 1u;
 
@@ -123,7 +130,6 @@ bool wui_tk_slot_pool_free(wui_tk_slot_pool *pool, wui_tk_image_handle handle) {
     }
     wui_tk_slot_meta *meta = &pool->slots[handle.index];
     meta->occupied = 0u;
-    meta->generation = next_generation(meta->generation);
     meta->next_free = pool->free_head;
     pool->free_head = handle.index;
     pool->count -= 1u;
