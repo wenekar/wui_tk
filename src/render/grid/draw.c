@@ -102,6 +102,7 @@ struct grid_history {
     struct slot_history *slots;
     uint32_t slot_cap;
     uint32_t slot_count;
+    uint64_t image_revision;
 };
 
 static void grid_history_destroy(void *data) {
@@ -2291,6 +2292,21 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     bool invalid = !will_commit || !s->valid || fb->fresh || frame->repaint || gr->force_full ||
                    (gh && gh->slot_count != slot_count) || !wui_tk_grid_surface_key_eq(&s->key, &key);
 
+#ifdef WUI_TK_ENABLE_CPU_RENDER
+    wui_tk_damage combined;
+    if (!invalid && gh && images && gh->image_revision != images->revision &&
+        scene_draws && !(scene->scene_flags & WUI_TK_SCENE_FLAG_NO_GPU_IMAGES) &&
+        ui_damage && !wui_tk_damage_is_all(ui_damage)) {
+        combined = *ui_damage;
+        combined.count = wui_tk_clamp_i32(combined.count, 0, WUI_TK_DAMAGE_MAX_RECTS);
+        for (uint32_t i = 0; i < scene->op_count; i++) {
+            if (scene->ops[i].kind == WUI_TK_OP_IMAGE) {
+                wui_tk_render_damage_image(&scene->ops[i], canvas, &combined);
+            }
+        }
+        ui_damage = &combined;
+    }
+#endif
     wui_tk_plan_input in = {
         .canvas = canvas,
         .grid = grid,
@@ -2324,6 +2340,7 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     }
     if (gh) {
         gh->slot_count = slot_count;
+        gh->image_revision = images ? images->revision : 0u;
     }
     if (slot_count) {
         wui_tk_grid_result res = grid_draw_exec_slots(

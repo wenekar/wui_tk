@@ -17,6 +17,7 @@
 #include "render/internal/grid_draw.h"
 #endif
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,6 +43,7 @@ struct wui_tk_renderer {
     ptrdiff_t cache_bytes;
     wui_tk_slot_pool images;
     renderer_image *image_data;
+    uint64_t image_revision;
     uint32_t image_cap;
     /* Some live image has no GPU image on gpu yet, after start_gpu or a failed upload. */
     bool images_need_gpu;
@@ -49,6 +51,17 @@ struct wui_tk_renderer {
     struct wui_tk_grid_renderer *grid;
 #endif
 };
+
+/* Each retained framebuffer can be drawn through multiple renderers. Use a
+ * shared sequence so identical edit counts cannot hide a change of owner. */
+static void renderer_image_changed(wui_tk_renderer *r) {
+#if defined(WUI_TK_ENABLE_CELL_GRID) && defined(WUI_TK_ENABLE_CPU_RENDER)
+    static _Atomic uint64_t sequence = 0u;
+    r->image_revision = atomic_fetch_add_explicit(&sequence, 1u, memory_order_relaxed) + 1u;
+#else
+    (void)r;
+#endif
+}
 
 static renderer_image *renderer_image_get(wui_tk_renderer *r, wui_tk_image_handle h) {
     if (!r || (h.generation & WUI_TK_RENDERER_IMAGE_TAG) == 0u) {
@@ -175,6 +188,7 @@ wui_tk_image_handle wui_tk_renderer_create_image(
         img->gpu = wui_tk_gpu_create_image(r->gpu, &gdesc);
         r->images_need_gpu = r->images_need_gpu || wui_tk_image_handle_is_nil(img->gpu);
     }
+    renderer_image_changed(r);
     return (wui_tk_image_handle){
         .index = sh.index,
         .generation = sh.generation | WUI_TK_RENDERER_IMAGE_TAG,
@@ -205,6 +219,7 @@ wui_tk_status wui_tk_renderer_update_image(
     } else if (r->gpu) {
         r->images_need_gpu = true;
     }
+    renderer_image_changed(r);
     return WUI_TK_OK;
 }
 
@@ -222,6 +237,7 @@ void wui_tk_renderer_retire_image(wui_tk_renderer *r, wui_tk_image_handle image)
         .index = image.index,
         .generation = image.generation & ~WUI_TK_RENDERER_IMAGE_TAG,
     });
+    renderer_image_changed(r);
 }
 
 #ifdef WUI_TK_ENABLE_CPU_RENDER
@@ -701,7 +717,9 @@ wui_tk_grid_result wui_tk_renderer_draw_grid(
         return res;
     }
 #ifdef WUI_TK_ENABLE_CPU_RENDER
-    wui_tk_cpu_image_source source = { .lookup = renderer_image_lookup, .user = r };
+    wui_tk_cpu_image_source source = {
+        .lookup = renderer_image_lookup, .user = r, .revision = r->image_revision,
+    };
     const wui_tk_cpu_image_source *images = &source;
 #else
     const struct wui_tk_cpu_image_source *images = NULL;

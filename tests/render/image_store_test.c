@@ -9,6 +9,7 @@
 #endif
 
 #include "wui_tk/gpu.h"
+#include "wui_tk/grid.h"
 #include "wui_tk/render.h"
 #include "wui_tk/scene.h"
 
@@ -364,9 +365,78 @@ static int run_cpu_and_optional_gpu(
     return 0;
 }
 
+#ifdef WUI_TK_ENABLE_CELL_GRID
+static void check_retained_images(void) {
+    wui_tk_renderer *owner = create_cpu_renderer();
+    wui_tk_renderer *other = create_cpu_renderer();
+    wui_tk_image_handle image = create_solid_image(owner, k_top_left);
+    wui_tk_image_handle foreign = create_solid_image(other, k_top_right);
+    wui_tk_scene scene = {0};
+    wui_tk_rect2i bounds = wui_tk_rect2i_make(4, 4, 24, 24);
+    assert(wui_tk_scene_reset(&scene, wui_tk_rect2f_make(0, 0, VIEW, VIEW)) == WUI_TK_OK);
+    assert(wui_tk_scene_add_image_px(&scene, bounds, image, (wui_tk_rect2f){0},
+                                     wui_tk_rgb(255, 255, 255), 0, false) == WUI_TK_OK);
+    const wui_tk_damage empty = {0};
+    const wui_tk_grid_view slot = {0};
+    wui_tk_grid_frame frame = {
+        .ui = &scene, .ui_damage = &empty, .grid_slots = &slot,
+        .base = wui_tk_color_to_argb32(k_clear), .cpu_only = true,
+    };
+    wui_tk_framebuffer_history history[2] = {0};
+    uint32_t pixels[2][VIEW * VIEW];
+    uint8_t out[VIEW_BYTES];
+    wui_tk_framebuffer fb[2];
+    for (unsigned i = 0; i < 2; i++) {
+        fb[i] = (wui_tk_framebuffer){
+            .size = { VIEW, VIEW }, .history = &history[i], .pixels = pixels[i], .fresh = true,
+        };
+        frame.grid_slot_count = i;
+        wui_tk_renderer_draw_grid(owner, &fb[i], &frame);
+        xrgb_to_rgba(pixels[i], out);
+        expect_rect(out, k_top_left, "initial retained image");
+        fb[i].fresh = false;
+        wui_tk_grid_result idle = wui_tk_renderer_draw_grid(owner, &fb[i], &frame);
+        assert(wui_tk_damage_is_empty(&idle.damage));
+    }
+
+    uint8_t px[4];
+    put_px(px, 0u, WUI_TK_IMAGE_FORMAT_RGBA8, k_bottom_right);
+    wui_tk_image_desc desc = image_desc(1u, 4u, WUI_TK_IMAGE_FORMAT_RGBA8, px);
+    assert(wui_tk_renderer_update_image(owner, image, &desc) == WUI_TK_OK);
+    assert(wui_tk_renderer_update_image(other, foreign, &desc) == WUI_TK_OK);
+    for (unsigned i = 0; i < 2; i++) {
+        frame.grid_slot_count = i;
+        wui_tk_grid_result update = wui_tk_renderer_draw_grid(owner, &fb[i], &frame);
+        xrgb_to_rgba(pixels[i], out);
+        expect_rect(out, k_bottom_right, "updated retained image");
+        assert(update.damage.count == 1 && wui_tk_rect2i_eq(update.damage.rects[0], bounds));
+        wui_tk_grid_result idle = wui_tk_renderer_draw_grid(owner, &fb[i], &frame);
+        assert(wui_tk_damage_is_empty(&idle.damage));
+    }
+
+    frame.grid_slot_count = 0;
+    wui_tk_renderer_draw_grid(other, &fb[0], &frame);
+    xrgb_to_rgba(pixels[0], out);
+    expect_rect(out, k_white, "foreign renderer reusing a framebuffer");
+    wui_tk_renderer_retire_image(owner, image);
+    frame.grid_slot_count = 1;
+    wui_tk_renderer_draw_grid(owner, &fb[1], &frame);
+    xrgb_to_rgba(pixels[1], out);
+    expect_rect(out, k_white, "retired retained image");
+    wui_tk_framebuffer_history_release(&history[0]);
+    wui_tk_framebuffer_history_release(&history[1]);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_renderer_destroy(other);
+    wui_tk_renderer_destroy(owner);
+}
+#endif
+
 /* An update, including one that changes the image size, changes what later renders draw on both
  * paths. */
 static int test_update(void) {
+#ifdef WUI_TK_ENABLE_CELL_GRID
+    check_retained_images();
+#endif
     return run_cpu_and_optional_gpu("update", check_updates);
 }
 

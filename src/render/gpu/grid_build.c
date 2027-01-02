@@ -1832,16 +1832,8 @@ void wui_tk_gpu_external_damage(
     /* A scene can omit a slot or reference it through several clips. */
     for (uint32_t i = 0u; i < frame->ui->op_count; i++) {
         const wui_tk_scene_op *op = &frame->ui->ops[i];
-        if (op->kind == WUI_TK_OP_IMAGE && !(op->flags & WUI_TK_OP_FLAG_IMAGE_CPU_PIXELS)) {
-            /* An upload changes the sampled pixels without changing the scene. */
-            if (!(op->flags & WUI_TK_OP_FLAG_PIXEL_COORDS)) {
-                wui_tk_damage_add_all(damage);
-            } else {
-                wui_tk_rect2i bounds = op->bounds_px;
-                if (wui_tk_rect2i_clip(&bounds, canvas)) {
-                    wui_tk_damage_add(damage, bounds);
-                }
-            }
+        if (op->kind == WUI_TK_OP_IMAGE) {
+            wui_tk_render_damage_image(op, canvas, damage);
         } else if (op->kind == WUI_TK_OP_GRID_SLOT && op->data_offset < n) {
             wui_tk_rect2i clip = op->bounds_px;
             if (wui_tk_rect2i_clip(&clip, canvas)) {

@@ -21,6 +21,7 @@ typedef bool (*wui_tk_cpu_image_lookup_fn)(
 typedef struct wui_tk_cpu_image_source {
     wui_tk_cpu_image_lookup_fn lookup;
     void *user;
+    uint64_t revision;
 } wui_tk_cpu_image_source;
 
 /* Paints an embedded WUI_TK_OP_GRID_SLOT op clipped to clip_px onto out_xrgb. */
