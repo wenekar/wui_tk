@@ -1,7 +1,7 @@
-/* Live test of GPU loss recovery. Opens two YASL windows that share one Vulkan device, makes the
+/* Live test of GPU loss recovery. Opens YASL windows that share one Vulkan device, makes the
  * driver entry points report a lost surface and then a lost device, and requires the host to
- * attach new GPU surfaces until both windows present again. Returns 77 without a display or a
- * presentable Vulkan surface. */
+ * attach new surfaces for windows with a device provider. Returns 77 without a display or
+ * a presentable Vulkan surface. */
 
 #ifdef NDEBUG
 #  undef NDEBUG
@@ -90,6 +90,7 @@ static void wrap_context(wui_tk_gpu_context *ctx) {
 
 typedef struct loss_state {
     wui_tk_renderer *renderer;
+    wui_tk_renderer *replacement;
     wui_tk_gpu_native_handles device;
     wui_tk_scene scene;
     unsigned attached; /* Windows that took the device since the last injection. */
@@ -124,7 +125,11 @@ static void release_device(void *ud) {
     /* One window can already be drawing with the replacement when another retries. */
     assert(st->attached == 0u);
     st->released++;
-    wui_tk_renderer_drop_gpu(st->renderer);
+    if (st->replacement) {
+        st->renderer = st->replacement;
+    } else {
+        wui_tk_renderer_drop_gpu(st->renderer);
+    }
 }
 
 static void on_compose(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void *ud) {
@@ -223,6 +228,7 @@ int main(void) {
 
     wui_tk_yasl_window *windows[N_WINDOWS] = {0};
     window_state states[N_WINDOWS];
+    wui_tk_renderer *retired = NULL;
     bool ready = true;
     for (int i = 0; i < N_WINDOWS && ready; i++) {
         states[i] = (window_state){ .st = &st, .index = i };
@@ -264,9 +270,31 @@ int main(void) {
                 assert(wui_tk_yasl_window_has_gpu(windows[k]));
             }
         }
+
+        /* Keep the old instance alive so a mistaken reattachment fails the
+         * assertion below instead of calling Vulkan through a dead handle. */
+        wui_tk_yasl_window *fixed = wui_tk_yasl_window_open(&host, &(wui_tk_yasl_open_spec){
+            .title = "fixed device",
+            .graphics_device = &st.device,
+            .size = { 320, 200 },
+            .windowed = true,
+        });
+        assert(fixed && wui_tk_yasl_window_has_gpu(fixed));
+        retired = st.renderer;
+        st.replacement = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+            .gpu = { .allow_software_vulkan = true },
+            .fonts = fonts,
+        });
+        assert(st.replacement);
+        st.attached = st.released = 0u;
+        device_result = VK_ERROR_DEVICE_LOST;
+        expect_frames(loop, &st, windows);
+        assert(st.renderer == st.replacement);
+        assert(!wui_tk_yasl_window_has_gpu(fixed));
     }
 
     wui_tk_yasl_host_destroy(&host);
+    wui_tk_renderer_destroy(retired);
     wui_tk_scene_destroy(&st.scene);
     wui_tk_renderer_destroy(st.renderer);
     wui_tk_font_done_session(fonts);

@@ -518,9 +518,9 @@ static uint64_t window_gpu_recover(void *userdata, uint64_t id, uint64_t interva
             } else if (step == RELEASE && device_lost && x->release_device) {
                 x->release_device(x->device_ud);
             } else if (step == ATTACH) {
-                if (device_lost && x->release_device) {
-                    /* A later retry must not release a replacement device that another
-                     * window already uses. Only the surface still needs attaching. */
+                if (device_lost) {
+                    /* Another window can own the lost device. Discard every copy
+                     * before attaching, and retry only the surface on failure. */
                     x->gpu_device = (wui_tk_gpu_native_handles){0};
                     x->has_gpu_device = false;
                     x->gpu_loss = WUI_TK_GPU_LOSS_SURFACE;
@@ -545,7 +545,8 @@ static uint64_t window_gpu_recover(void *userdata, uint64_t id, uint64_t interva
  * doubling up to 3.2 s while no frame reaches the display. */
 static void window_gpu_schedule(wui_tk_yasl_window *w)
 {
-    if (w->gpu_timer || w->closed || w->display_lost || !w->host || !w->host->loop) {
+    if (w->gpu_timer || w->closed || w->display_lost || !w->host || !w->host->loop ||
+        (!w->has_gpu_device && !w->acquire_device)) {
         return;
     }
     const unsigned n = w->gpu_attempts;

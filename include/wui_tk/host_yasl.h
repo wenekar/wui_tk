@@ -236,7 +236,8 @@ typedef void (*wui_tk_yasl_frame_composer)(
 
 typedef struct wui_tk_yasl_open_spec {
     const char *title;
-    /* Borrowed wui_tk_gpu_native_handles of the GPU for the main surface, or NULL. */
+    /* Borrowed wui_tk_gpu_native_handles for the main surface, or NULL. Without
+     * acquire_device, the window stays detached after the device is lost. */
     void *graphics_device;
     /* Supplies those handles when graphics_device is NULL. The host calls it while the window
      * opens and each time it attaches the surface again after a loss. Return NULL for no GPU. */
@@ -244,8 +245,8 @@ typedef struct wui_tk_yasl_open_spec {
     /* Destroys the GPU context behind the last acquire_device result, for example with
      * wui_tk_renderer_drop_gpu(). The host calls it after a device loss, once no window holds a
      * surface of that context, and then calls acquire_device for a new one. Windows can share a
-     * context, so a repeated call must do nothing. Without this callback a window cannot draw
-     * again after a device loss. */
+     * context, so a repeated call must do nothing. At least one window must release a
+     * shared context before the others can acquire its replacement. */
     void (*release_device)(void *ud);
     void *device_ud;
     wui_tk_yasl_frame_composer compose;
