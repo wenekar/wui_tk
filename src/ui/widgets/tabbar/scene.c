@@ -611,7 +611,7 @@ bool tb_scene_emit(
                 if (b_w <= r.width) {
                     int32_t bx = close_box.x + (close_box.width - b_w) / 2;
                     if (bx < r.x) bx = r.x;
-                    if (bx + b_w > wui_tk_rect2i_end(r).x) {
+                    if (bx > wui_tk_rect2i_end(r).x - b_w) {
                         bx = wui_tk_rect2i_end(r).x - b_w;
                     }
                     float badge_y_off = 0.0f;
@@ -787,8 +787,8 @@ bool tb_scene_emit(
 
         const char *label = tb_tab_text(tb, tabs[drag_idx].text);
         wui_tk_rect2i close_box = tb_close_box(r, l.close_w, l.close_h, l.close_pad);
-        int32_t text_x = r.x + l.tab_pad;
-        int32_t avail = close_box.x - l.close_gap - text_x;
+        int32_t text_x = wui_tk_sat_i32((int64_t)r.x + l.tab_pad);
+        int32_t avail = wui_tk_sat_i32((int64_t)close_box.x - l.close_gap - text_x);
         float drag_title_y_off = 0.0f;
         int32_t drag_title_y = wui_tk_ui_text_center_y_offset(
             &fonts.bold, r.y, r.height, false, &drag_title_y_off);

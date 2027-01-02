@@ -57,7 +57,7 @@ static int32_t trailing_icon_width(
     const wui_tk_button *button, const wui_tk_ui_font *font, int32_t *agap) {
     int32_t width = wui_tk_svg_icon_width(
         (wui_tk_svg_icon_id)button->state.trailing_icon, font->line_h);
-    *agap = width > 0 ? (font->line_h + 1) / 2 : 0;
+    *agap = width > 0 ? font->line_h / 2 + font->line_h % 2 : 0;
     return width;
 }
 
