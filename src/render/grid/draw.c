@@ -101,6 +101,7 @@ struct grid_history {
     wui_tk_grid_surface main;
     struct slot_history *slots;
     uint32_t slot_cap;
+    uint32_t slot_count;
 };
 
 static void grid_history_destroy(void *data) {
@@ -1815,8 +1816,9 @@ static bool slot_update_incremental(
 static wui_tk_grid_result grid_draw_exec_slots(
     struct wui_tk_grid_renderer *gr, const wui_tk_cpu_image_source *images,
     wui_tk_framebuffer *fb,
-    struct grid_history *gh, const wui_tk_grid_frame *frame, uint64_t ufont_version,
-    struct wui_tk_grid_trace *trace) {
+    struct grid_history *gh, const wui_tk_grid_frame *frame,
+    const wui_tk_grid_surface_key *surface_key, uint64_t ufont_version,
+    wui_tk_damage *ui_dmg, struct wui_tk_grid_trace *trace) {
     const wui_tk_vec2i canvas = fb->size;
     const int32_t stride = canvas.x;
     const wui_tk_rect2i canvas_rect = wui_tk_rect2i_from_pos_size(wui_tk_vec2i_splat(0), canvas);
@@ -1900,23 +1902,10 @@ static wui_tk_grid_result grid_draw_exec_slots(
         };
     }
 
-    wui_tk_damage ui_dmg = {0};
-    bool ui_all = frame->repaint || fb->fresh || !frame->ui_damage ||
-                  wui_tk_damage_is_all(frame->ui_damage) || !gh ||
-                  ufont_version != gh->main.ui_font_version || gr->force_full;
+    bool ui_all = wui_tk_damage_is_all(ui_dmg);
     if (ui_all) {
-        wui_tk_damage_add(&ui_dmg, canvas_rect);
-    } else {
-        int32_t n = frame->ui_damage->count;
-        if (n > WUI_TK_DAMAGE_MAX_RECTS) {
-            n = WUI_TK_DAMAGE_MAX_RECTS;
-        }
-        for (int32_t i = 0; i < n; i++) {
-            wui_tk_rect2i q = frame->ui_damage->rects[i];
-            if (wui_tk_rect2i_clip(&q, canvas)) {
-                wui_tk_damage_add(&ui_dmg, q);
-            }
-        }
+        wui_tk_damage_reset(ui_dmg);
+        wui_tk_damage_add(ui_dmg, canvas_rect);
     }
 
     for (uint32_t k = 0u; k < entry_count; k++) {
@@ -1935,13 +1924,13 @@ static wui_tk_grid_result grid_draw_exec_slots(
             e->touched_by_ui = true;
             continue;
         }
-        for (int32_t i = 0; i < ui_dmg.count; i++) {
-            if (rect_contains_rect(ui_dmg.rects[i], e->slot_clip)) {
+        for (int32_t i = 0; i < ui_dmg->count; i++) {
+            if (rect_contains_rect(ui_dmg->rects[i], e->slot_clip)) {
                 e->covered_by_ui = true;
                 e->touched_by_ui = true;
                 break;
             }
-            if (!wui_tk_rect2i_is_empty(wui_tk_rect2i_intersect(ui_dmg.rects[i], e->slot_clip))) {
+            if (!wui_tk_rect2i_is_empty(wui_tk_rect2i_intersect(ui_dmg->rects[i], e->slot_clip))) {
                 e->touched_by_ui = true;
             }
         }
@@ -1972,7 +1961,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
                 }
             }
             if (dirty) {
-                wui_tk_damage_add(&ui_dmg, e->slot_clip);
+                wui_tk_damage_add(ui_dmg, e->slot_clip);
                 e->covered_by_ui = true;
                 e->touched_by_ui = true;
             }
@@ -1999,12 +1988,12 @@ static wui_tk_grid_result grid_draw_exec_slots(
         }
     }
 
-    for (int32_t i = 0; i < ui_dmg.count; i++) {
-        wui_tk_rect2i q = ui_dmg.rects[i];
+    for (int32_t i = 0; i < ui_dmg->count; i++) {
+        wui_tk_rect2i q = ui_dmg->rects[i];
         if (!wui_tk_rect2i_clip(&q, canvas)) {
             continue;
         }
-        cb_ctx.record_reach = (ui_dmg.count == 1 && ui_all) ||
+        cb_ctx.record_reach = (ui_dmg->count == 1 && ui_all) ||
                               rect_contains_rect(q, canvas_rect);
         fill_rect(gr, px, stride, q, frame->base);
         wui_tk_render_scene_cpu_clipped_ex(
@@ -2052,8 +2041,8 @@ static wui_tk_grid_result grid_draw_exec_slots(
                           e->slot_clip, gr->ui, &has_overlay);
         (void)has_overlay;
         if (e->covered_by_ui) {
-            bool had_exact_reach = ((ui_dmg.count == 1 && ui_all) ||
-                                    (ui_dmg.count > 0 && rect_contains_rect(ui_dmg.rects[0], canvas_rect))) &&
+            bool had_exact_reach = ((ui_dmg->count == 1 && ui_all) ||
+                                    (ui_dmg->count > 0 && rect_contains_rect(ui_dmg->rects[0], canvas_rect))) &&
                                    fill.x <= gv->rect.x &&
                                    (int64_t)fill.x + fill.width >= (int64_t)gv->rect.x + gv->rect.width;
             if (!had_exact_reach) {
@@ -2092,6 +2081,7 @@ static wui_tk_grid_result grid_draw_exec_slots(
         return result_all(canvas);
     }
     if (gh) {
+        wui_tk_grid_surface_commit(&gh->main, surface_key, 0, NULL, NULL, NULL);
         gh->main.ui_font_version = ufont_version;
     }
     if (ui_all) {
@@ -2286,8 +2276,9 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
     if ((scene && !scene_ok) || ufont_version != s->ui_font_version) {
         ui_damage = NULL;
     }
+    uint32_t slot_count = !has_grid && frame->grid_slots && scene_draws ? frame->grid_slot_count : 0u;
     bool invalid = !will_commit || !s->valid || fb->fresh || frame->repaint || gr->force_full ||
-                   !wui_tk_grid_surface_key_eq(&s->key, &key);
+                   (gh && gh->slot_count != slot_count) || !wui_tk_grid_surface_key_eq(&s->key, &key);
 
     wui_tk_plan_input in = {
         .canvas = canvas,
@@ -2320,9 +2311,12 @@ wui_tk_grid_result wui_tk_grid_draw_exec(
                                             ? NULL : &out.ui;
         fb->restore_pixels(fb->acquire_pixels_ud, overwrite);
     }
-    if (!has_grid && frame->grid_slots && frame->grid_slot_count > 0u && scene_draws) {
+    if (gh) {
+        gh->slot_count = slot_count;
+    }
+    if (slot_count) {
         wui_tk_grid_result res = grid_draw_exec_slots(
-            gr, images, fb, gh, frame, ufont_version, trace);
+            gr, images, fb, gh, frame, &key, ufont_version, &out.ui, trace);
         present_cpu_grid(r, s, fb, &res, trace);
         return res;
     }
